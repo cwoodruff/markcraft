@@ -806,6 +806,16 @@ impl App {
                     self.flash(ctx, "Saved");
                 }
             }
+            Cmd::About => {
+                let _ = rfd::MessageDialog::new()
+                    .set_level(rfd::MessageLevel::Info)
+                    .set_title("About MarkCraft")
+                    .set_description(format!(
+                        "MarkCraft {}\n\nA calm Markdown editor that formats as you write.\n\n© 2026 MarkCraft",
+                        env!("CARGO_PKG_VERSION")
+                    ))
+                    .show();
+            }
             Cmd::MakeDefault => {
                 let (level, title, text) = match default_app::make_default() {
                     Ok(msg) => (rfd::MessageLevel::Info, "MarkCraft and Markdown files", msg),

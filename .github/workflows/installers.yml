@@ -4,7 +4,7 @@
 #   Linux  -> markcraft_<version>_amd64.deb and MarkCraft-<version>-Linux-x86_64.tar.gz
 #
 # Run it from the repository's Actions tab ("Build installers" > "Run workflow"),
-# or push a tag such as v0.1.0 to also publish them as a GitHub Release.
+# or push a tag such as v1.0.0 to also publish them as a GitHub Release.
 name: Build installers
 
 on:
@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   macos:
-    runs-on: macos-15
+    runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

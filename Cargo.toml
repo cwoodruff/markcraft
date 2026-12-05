@@ -1,6 +1,6 @@
 [package]
 name = "markcraft"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 description = "MarkCraft: a calm Markdown editor that formats as you write"
 license = "LicenseRef-Proprietary"

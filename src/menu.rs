@@ -8,6 +8,7 @@ pub enum Cmd {
     NextTab,
     PrevTab,
     Welcome,
+    About,
     Open,
     OpenFolder,
     CloseFolder,
@@ -79,6 +80,7 @@ pub const ALL: &[Cmd] = &[
     Cmd::NextTab,
     Cmd::PrevTab,
     Cmd::Welcome,
+    Cmd::About,
     Cmd::Open,
     Cmd::OpenFolder,
     Cmd::CloseFolder,
@@ -280,6 +282,11 @@ pub fn layout() -> Vec<(&'static str, Vec<Entry>)> {
             "Help",
             vec![
                 Item(Cmd::Welcome, "Welcome Guide", ""),
+                // On macOS, About lives in the app menu (the system About panel).
+                #[cfg(not(target_os = "macos"))]
+                Sep,
+                #[cfg(not(target_os = "macos"))]
+                Item(Cmd::About, "About MarkCraft", ""),
             ],
         ),
     ]
@@ -298,6 +305,24 @@ pub mod native {
         checks: Vec<(Cmd, CheckMenuItem)>,
     }
 
+    /// What the macOS About panel shows: name, version (from Cargo.toml), icon.
+    fn about_metadata() -> muda::AboutMetadata {
+        let icon = image::load_from_memory(include_bytes!("../assets/icons/256.png")).ok().and_then(|img| {
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            muda::Icon::from_rgba(rgba.into_raw(), w, h).ok()
+        });
+        muda::AboutMetadata {
+            name: Some("MarkCraft".into()),
+            version: Some(env!("CARGO_PKG_VERSION").into()),
+            short_version: Some(env!("CARGO_PKG_VERSION").into()),
+            comments: Some("A calm Markdown editor that formats as you write.".into()),
+            copyright: Some("© 2026 MarkCraft".into()),
+            icon,
+            ..Default::default()
+        }
+    }
+
     fn accel(s: &str) -> Option<Accelerator> {
         if s.is_empty() { None } else { s.parse().ok() }
     }
@@ -310,7 +335,7 @@ pub mod native {
                 "MarkCraft",
                 true,
                 &[
-                    &PredefinedMenuItem::about(Some("About MarkCraft"), None),
+                    &PredefinedMenuItem::about(Some("About MarkCraft"), Some(about_metadata())),
                     &PredefinedMenuItem::separator(),
                     &PredefinedMenuItem::services(None),
                     &PredefinedMenuItem::separator(),

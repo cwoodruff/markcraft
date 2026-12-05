@@ -38,3 +38,4 @@ builds the Windows and Linux installers.
 | `assets/` | The app icon in every size (`cargo run --example make_icon` redraws it) |
 | `packaging/` | Mac, Windows and Linux installer files |
 | `tools/copy-source.sh` | Copies this source code to another folder |
+| `tools/update-github.sh` | Copies it to `~/Git/markcraft`, commits and pushes to GitHub (`--release` also publishes installers) |
