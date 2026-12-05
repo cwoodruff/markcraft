@@ -16,9 +16,19 @@ cargo run --release
 
 ## Installers
 
-See [INSTALLERS.md](INSTALLERS.md): `bash packaging/macos/build-dmg.sh` makes the
-Mac disk image, and the GitHub workflow in `.github/workflows/installers.yml`
-builds the Windows and Linux installers.
+The first release, [MarkCraft 1.0.0](https://github.com/cwoodruff/markcraft/releases/tag/version-1.0),
+includes these installers:
+
+| Platform | Installer |
+| --- | --- |
+| macOS (Apple Silicon and Intel) | [MarkCraft-0.1.0-macOS.dmg](https://github.com/cwoodruff/markcraft/releases/download/version-1.0/MarkCraft-0.1.0-macOS.dmg) |
+| Windows 10 / 11 | [MarkCraft-0.1.0-Windows-Setup.exe](https://github.com/cwoodruff/markcraft/releases/download/version-1.0/MarkCraft-0.1.0-Windows-Setup.exe) |
+| Debian, Ubuntu and similar | [markcraft_0.1.0-1_amd64.deb](https://github.com/cwoodruff/markcraft/releases/download/version-1.0/markcraft_0.1.0-1_amd64.deb) |
+| Other Linux | [MarkCraft-0.1.0-Linux-x86_64.tar.gz](https://github.com/cwoodruff/markcraft/releases/download/version-1.0/MarkCraft-0.1.0-Linux-x86_64.tar.gz) |
+
+The installer filenames reflect the package version used to build them (`0.1.0`).
+See [INSTALLERS.md](INSTALLERS.md) for installation instructions and details on
+building installers locally.
 
 ## What's where
 
