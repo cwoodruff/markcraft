@@ -391,6 +391,50 @@ fn render(md: &str, title: &str, base: Option<&Path>, builtin: bool, out: &mut V
 #[cfg(test)]
 mod tests {
     #[test]
+    fn builtin_font_text_uses_single_byte_winansi() {
+        let mut bytes = Vec::new();
+        super::render("Café €", "test", None, true, &mut bytes).expect("renders");
+        let pdf = lopdf::Document::load_mem(&bytes).expect("valid PDF");
+        let page = *pdf.get_pages().values().next().expect("page");
+        let content = pdf.get_page_content(page).expect("page content");
+        let content = lopdf::content::Content::decode(&content).expect("valid content");
+        let text: Vec<u8> = content.operations.iter()
+            .filter(|op| op.operator == "Tj")
+            .flat_map(|op| op.operands.iter().filter_map(|operand| operand.as_str().ok()))
+            .flatten()
+            .copied()
+            .collect();
+        assert!(text.windows(6).any(|window| window == b"Caf\xe9 \x80"));
+    }
+
+    #[test]
+    fn unsupported_builtin_text_falls_back_to_embedded_fonts() {
+        let mut bytes = Vec::new();
+        assert!(super::render("Привет", "test", None, true, &mut bytes).is_err());
+        bytes.clear();
+        super::render("Привет", "test", None, false, &mut bytes).expect("renders with embedded fonts");
+        let pdf = lopdf::Document::load_mem(&bytes).expect("valid PDF");
+        assert!(pdf.objects.values().any(|object| {
+            object.as_dict().ok().is_some_and(|dict| dict.get(b"FontFile2").is_ok())
+        }));
+        assert!(pdf.extract_text(&[1]).expect("extract text").contains("Привет"));
+    }
+
+    #[test]
+    fn pdf_keeps_embedded_images() {
+        let mut bytes = Vec::new();
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        super::render("![icon](assets/icon.png)", "test", Some(base), true, &mut bytes).expect("renders");
+        let pdf = lopdf::Document::load_mem(&bytes).expect("valid PDF");
+        assert!(pdf.objects.values().any(|object| {
+            object.as_stream().ok().is_some_and(|stream| {
+                stream.dict.get(b"Subtype").and_then(|subtype| subtype.as_name())
+                    .is_ok_and(|name| name == b"Image")
+            })
+        }));
+    }
+
+    #[test]
     fn writes_a_pdf_file() {
         let md = "# Title\n\nSome **bold**, *it*, `code`, ==mark==, H~2~O and a [link](https://a.b).\n\n- one\n  - nested\n- [x] task\n\n1. first\n2. second\n\n> quote\n\n```rust\nfn x() {\n    1\n}\n```\n\n| a | b |\n|:-:|--:|\n| 1 | 2 |\n\n---\n\nTerm\n: Def\n\nNote[^1].\n\n[^1]: Footnote.\n";
         let dir = std::env::temp_dir().join("markcraft-pdf-test");
