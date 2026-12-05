@@ -1,0 +1,291 @@
+//! Text changes behind the Paragraph and Format menus. Positions are in
+//! characters (what the editor's cursor uses), converted to bytes here.
+
+use crate::live::{heading_level, list_marker};
+use crate::menu::Cmd;
+
+pub fn char_to_byte(s: &str, ci: usize) -> usize {
+    s.char_indices().nth(ci).map(|(b, _)| b).unwrap_or(s.len())
+}
+
+fn byte_to_char(s: &str, bi: usize) -> usize {
+    s[..bi.min(s.len())].chars().count()
+}
+
+/// Headings in the document: (level, title, char index of the line).
+pub fn headings(text: &str) -> Vec<(usize, String, usize)> {
+    let mut out = Vec::new();
+    let mut ci = 0;
+    let mut in_code = false;
+    for raw in text.split_inclusive('\n') {
+        let l = raw.trim_end_matches('\n');
+        let t = l.trim_start();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            in_code = !in_code;
+        } else if !in_code {
+            if let Some(h) = heading_level(l) {
+                let title = l[h..].trim().replace(['*', '`', '_'], "");
+                if !title.is_empty() {
+                    out.push((h, title, ci));
+                }
+            }
+        }
+        ci += raw.chars().count();
+    }
+    out
+}
+
+/// Byte range of the whole lines touched by bytes a..b.
+fn line_span(s: &str, a: usize, b: usize) -> (usize, usize) {
+    let start = s[..a].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let end = s[b..].find('\n').map(|i| b + i).unwrap_or(s.len());
+    (start, end)
+}
+
+/// Removes a heading, quote or list prefix from a line.
+fn strip_block(l: &str) -> &str {
+    if let Some(h) = heading_level(l) {
+        return l[h..].trim_start();
+    }
+    let t = l.trim_start();
+    if let Some(r) = t.strip_prefix('>') {
+        return r.strip_prefix(' ').unwrap_or(r);
+    }
+    if let Some(m) = list_marker(l) {
+        let end = m.task.map(|t| t.1).unwrap_or(m.marker_end);
+        return &l[end..];
+    }
+    l
+}
+
+/// Applies a command. Returns the new selection (chars) if the text changed.
+pub fn apply(text: &mut String, cmd: Cmd, a: usize, b: usize) -> Option<(usize, usize)> {
+    let ba = char_to_byte(text, a);
+    let bb = char_to_byte(text, b);
+    match cmd {
+        Cmd::Bold => Some(wrap(text, ba, bb, "**")),
+        Cmd::Italic => Some(wrap(text, ba, bb, "*")),
+        Cmd::InlineCode => Some(wrap(text, ba, bb, "`")),
+        Cmd::Strike => Some(wrap(text, ba, bb, "~~")),
+        Cmd::Link | Cmd::Image => {
+            let sel = text[ba..bb].to_string();
+            let (open, label) = if cmd == Cmd::Image { ("![", "image") } else { ("[", "link text") };
+            let label = if sel.is_empty() { label.to_string() } else { sel };
+            let url = if cmd == Cmd::Image { "image.png" } else { "https://" };
+            let ins = format!("{open}{label}]({url})");
+            text.replace_range(ba..bb, &ins);
+            let url_start = byte_to_char(text, ba) + open.chars().count() + label.chars().count() + 2;
+            Some((url_start, url_start + url.chars().count()))
+        }
+        Cmd::Heading(_) | Cmd::Paragraph | Cmd::Quote | Cmd::BulletList | Cmd::NumberList | Cmd::TaskList => {
+            let (ls, le) = line_span(text, ba, bb);
+            let lines: Vec<&str> = text[ls..le].split('\n').collect();
+            let has = |l: &str| match cmd {
+                Cmd::Heading(n) => heading_level(l) == Some(n as usize),
+                Cmd::Quote => l.trim_start().starts_with('>'),
+                Cmd::BulletList => list_marker(l).is_some_and(|m| !m.ordered && m.task.is_none()),
+                Cmd::NumberList => list_marker(l).is_some_and(|m| m.ordered),
+                Cmd::TaskList => list_marker(l).is_some_and(|m| m.task.is_some()),
+                _ => false,
+            };
+            let all_have = lines.iter().all(|l| has(l));
+            let mut out = Vec::new();
+            let mut n = 0;
+            for l in &lines {
+                let body = strip_block(l);
+                if all_have || cmd == Cmd::Paragraph || (l.trim().is_empty() && lines.len() > 1) {
+                    out.push(body.to_string());
+                    continue;
+                }
+                n += 1;
+                let prefix = match cmd {
+                    Cmd::Heading(h) => format!("{} ", "#".repeat(h as usize)),
+                    Cmd::Quote => "> ".into(),
+                    Cmd::BulletList => "- ".into(),
+                    Cmd::NumberList => format!("{n}. "),
+                    Cmd::TaskList => "- [ ] ".into(),
+                    _ => String::new(),
+                };
+                out.push(format!("{prefix}{body}"));
+            }
+            let new = out.join("\n");
+            text.replace_range(ls..le, &new);
+            let end = byte_to_char(text, ls + new.len());
+            Some((end, end))
+        }
+        Cmd::CapTitleAs(i) => {
+            let style = crate::titlecase::STYLES.get(i as usize).map(|s| s.0).unwrap_or(crate::titlecase::Style::Apa);
+            if ba < bb {
+                // The selection.
+                let new = crate::titlecase::title_case(&text[ba..bb], style);
+                text.replace_range(ba..bb, &new);
+                let a2 = byte_to_char(text, ba);
+                return Some((a2, a2 + new.chars().count()));
+            }
+            // No selection: the line the cursor is on, without its heading /
+            // list / quote marks, closing #'s or {#id}.
+            let (ls, le) = line_span(text, ba, ba);
+            let line = &text[ls..le];
+            let body = strip_block(line);
+            let start = ls + (line.len() - body.len());
+            let mut body_end = body.trim_end().len();
+            if body[..body_end].ends_with('}') {
+                if let Some(k) = body[..body_end].rfind("{#") {
+                    body_end = body[..k].trim_end().len();
+                }
+            }
+            if heading_level(line).is_some() {
+                let without = body[..body_end].trim_end_matches('#');
+                if without.len() < body_end && (without.is_empty() || without.ends_with(' ')) {
+                    body_end = without.trim_end().len();
+                }
+            }
+            let end = start + body_end;
+            let new = crate::titlecase::title_case(&text[start..end], style);
+            if new == text[start..end] {
+                return None;
+            }
+            text.replace_range(start..end, &new);
+            Some((a, a))
+        }
+        Cmd::CodeBlock => {
+            let (ls, le) = line_span(text, ba, bb);
+            let inner = text[ls..le].to_string();
+            let new = format!("```\n{inner}\n```");
+            text.replace_range(ls..le, &new);
+            let c = byte_to_char(text, ls) + 4 + inner.chars().count();
+            Some((c, c))
+        }
+        Cmd::Table => {
+            let (_, le) = line_span(text, bb, bb);
+            let lead = if text[..le].trim().is_empty() || text[..le].ends_with("\n\n") { "" } else { "\n\n" };
+            let t = format!("{lead}| Column 1 | Column 2 | Column 3 |\n| --- | --- | --- |\n|  |  |  |\n");
+            text.insert_str(le, &t);
+            let c = byte_to_char(text, le) + lead.chars().count() + 2;
+            Some((c, c + 8))
+        }
+        Cmd::Rule => {
+            let (_, le) = line_span(text, bb, bb);
+            let ins = "\n\n---\n";
+            text.insert_str(le, ins);
+            let c = byte_to_char(text, le + ins.len());
+            Some((c, c))
+        }
+        _ => None,
+    }
+}
+
+/// Wraps (or unwraps) the selection with a mark like `**`.
+fn wrap(text: &mut String, ba: usize, bb: usize, m: &str) -> (usize, usize) {
+    let ml = m.len();
+    // Already wrapped just outside the selection? Remove the marks.
+    if ba >= ml && text[..ba].ends_with(m) && text[bb..].starts_with(m) {
+        text.replace_range(bb..bb + ml, "");
+        text.replace_range(ba - ml..ba, "");
+        let a = byte_to_char(text, ba - ml);
+        let b = byte_to_char(text, bb - ml);
+        return (a, b);
+    }
+    // Selection includes the marks? Remove them.
+    let sel = &text[ba..bb];
+    if sel.len() >= 2 * ml && sel.starts_with(m) && sel.ends_with(m) {
+        let inner = sel[ml..sel.len() - ml].to_string();
+        text.replace_range(ba..bb, &inner);
+        let a = byte_to_char(text, ba);
+        return (a, a + inner.chars().count());
+    }
+    text.insert_str(bb, m);
+    text.insert_str(ba, m);
+    let a = byte_to_char(text, ba + ml);
+    let b = byte_to_char(text, bb + ml);
+    (a, b)
+}
+
+/// Enter inside a list item: continue the list, or end it on an empty item.
+/// Returns the new cursor (chars) when it handled the key.
+pub fn list_enter(text: &mut String, cursor: usize) -> Option<usize> {
+    let bi = char_to_byte(text, cursor);
+    let ls = text[..bi].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let le = text[bi..].find('\n').map(|i| bi + i).unwrap_or(text.len());
+    let line = &text[ls..le];
+    let m = list_marker(line)?;
+    let marker_end = m.task.map(|t| t.1).unwrap_or(m.marker_end);
+    if bi < ls + marker_end {
+        return None;
+    }
+    if line[marker_end..].trim().is_empty() {
+        // Empty item: end the list.
+        text.replace_range(ls..le, "");
+        return Some(byte_to_char(text, ls));
+    }
+    let indent = &line[..m.indent];
+    let marker = &line[m.indent..m.marker_end];
+    let next_marker = if m.ordered {
+        let digits: String = marker.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let n: usize = digits.parse().unwrap_or(1);
+        let sep = marker.chars().nth(digits.len()).unwrap_or('.');
+        format!("{}{} ", n + 1, sep)
+    } else {
+        marker.to_string()
+    };
+    let task = if m.task.is_some() { "[ ] " } else { "" };
+    let ins = format!("\n{indent}{next_marker}{task}");
+    text.insert_str(bi, &ins);
+    Some(cursor + ins.chars().count())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bold_wraps_and_unwraps() {
+        let mut t = "hello world".to_string();
+        let r = apply(&mut t, Cmd::Bold, 0, 5).unwrap();
+        assert_eq!(t, "**hello** world");
+        apply(&mut t, Cmd::Bold, r.0, r.1).unwrap();
+        assert_eq!(t, "hello world");
+    }
+
+    #[test]
+    fn heading_toggles() {
+        let mut t = "a\nTitle\nb".to_string();
+        apply(&mut t, Cmd::Heading(2), 3, 3);
+        assert_eq!(t, "a\n## Title\nb");
+        apply(&mut t, Cmd::Heading(2), 4, 4);
+        assert_eq!(t, "a\nTitle\nb");
+    }
+
+    #[test]
+    fn enter_continues_lists() {
+        let mut t = "- one".to_string();
+        let c = list_enter(&mut t, 5).unwrap();
+        assert_eq!(t, "- one\n- ");
+        let c2 = list_enter(&mut t, c).unwrap();
+        assert_eq!(t, "- one\n");
+        assert_eq!(c2, 6);
+        let mut t = "1. a".to_string();
+        list_enter(&mut t, 4);
+        assert_eq!(t, "1. a\n2. ");
+    }
+}
+
+#[cfg(test)]
+mod title_tests {
+    use super::*;
+
+    #[test]
+    fn capitalizes_the_heading_under_the_cursor() {
+        let mut t = "intro\n## the art of war: a guide for beginners {#art}\nend".to_string();
+        apply(&mut t, Cmd::CapTitleAs(0), 10, 10);
+        assert_eq!(t, "intro\n## The Art of War: A Guide for Beginners {#art}\nend");
+    }
+
+    #[test]
+    fn capitalizes_a_selection() {
+        let mut t = "x a tale of two cities y".to_string();
+        let r = apply(&mut t, Cmd::CapTitleAs(2), 2, 22).unwrap();
+        assert_eq!(t, "x A Tale of Two Cities y");
+        assert_eq!(r, (2, 22));
+    }
+}
