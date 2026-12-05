@@ -299,6 +299,8 @@ pub fn write(md: &str, title: &str, base: Option<&Path>, path: &Path) -> Result<
 mod tests {
     #[test]
     fn writes_a_word_file() {
+        use std::io::Read;
+
         let md = "# Title\n\nSome **bold**, *it*, ==mark==, H~2~O and a [link](https://a.b).\n\n- one\n  - nested\n- [x] task\n\n1. first\n2. second\n\n> quote\n\n```rust\nfn x() {}\n```\n\n| a | b |\n|:-:|--:|\n| 1 | 2 |\n\n---\n\nTerm\n: Def\n\nNote[^1].\n\n[^1]: Footnote.\n";
         let dir = std::env::temp_dir().join("markcraft-docx-test");
         let _ = std::fs::create_dir_all(&dir);
@@ -307,5 +309,11 @@ mod tests {
         let bytes = std::fs::read(&path).unwrap();
         assert!(bytes.starts_with(b"PK"), "a .docx is a zip file");
         assert!(bytes.len() > 2000);
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).expect("valid DOCX archive");
+        let mut document = String::new();
+        archive.by_name("word/document.xml").expect("document XML")
+            .read_to_string(&mut document).expect("read document XML");
+        assert!(document.contains("Title"));
+        assert!(document.contains("Footnote"));
     }
 }

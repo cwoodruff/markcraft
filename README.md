@@ -34,7 +34,8 @@ builds the Windows and Linux installers.
 | `src/titlecase.rs` | Capitalize Title in APA, AP, Chicago, MLA, AMA, Bluebook, NYT |
 | `src/docmodel.rs`, `src/pdf_export.rs`, `src/docx_export.rs`, `src/export.rs` | Export to PDF, Word and HTML |
 | `src/macos_open.rs`, `src/default_app.rs` | Opening files from Finder; "Make MarkCraft the Default for Markdown" |
-| `vendor/genpdf` | A copy of the genpdf library with one fix (see `Cargo.toml`) |
+| `vendor/genpdf` | A copy of genpdf with PDF encoding and dependency compatibility fixes |
+| `vendor/printpdf` | A copy of printpdf 0.3.4 adapted to use a current lopdf |
 | `assets/` | The app icon in every size (`cargo run --example make_icon` redraws it) |
 | `packaging/` | Mac, Windows and Linux installer files |
 | `tools/copy-source.sh` | Copies this source code to another folder |

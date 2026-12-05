@@ -517,7 +517,7 @@ impl<'a, 'f, 'l> Drop for TextSection<'a, 'f, 'l> {
 /// Encodes the given string using the Windows-1252 encoding for use with built-in PDF fonts,
 /// returning an error if it contains unsupported characters.
 fn encode_win1252(s: &str) -> Result<Vec<u16>, Error> {
-    let bytes: Vec<_> = lopdf::Document::encode_text(Some("WinAnsiEncoding"), s)
+    let bytes: Vec<_> = lopdf::Document::encode_text(&lopdf::Encoding::SimpleEncoding(b"WinAnsiEncoding"), s)
         .into_iter()
         .map(u16::from)
         .collect();
