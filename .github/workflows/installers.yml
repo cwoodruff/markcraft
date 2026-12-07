@@ -18,7 +18,48 @@ permissions:
 jobs:
   macos:
     runs-on: macos-15
+    env:
+      # Keeps target/ smaller: no incremental cache, no debug info in release.
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
     steps:
+      # The standard macos-15 runner has a small disk. Clear out preinstalled
+      # SDKs this build never uses before compiling two Rust targets + a DMG.
+      - name: Free up macOS runner disk space
+        run: |
+          echo "Before cleanup:"
+          df -h /
+
+          # Android SDK/NDK
+          sudo rm -rf "$HOME/Library/Android/sdk" "${ANDROID_HOME:-/nonexistent}"
+
+          # .NET, Haskell (ghcup), CodeQL and other tool caches we don't use
+          sudo rm -rf /usr/local/share/dotnet "$HOME/.dotnet"
+          sudo rm -rf "$HOME/.ghcup"
+          sudo rm -rf "$HOME/hostedtoolcache/CodeQL" "${RUNNER_TOOL_CACHE:-/nonexistent}/CodeQL"
+
+          # Every Xcode except the active one (codesign/notarytool need it).
+          ACTIVE_XCODE="$(xcode-select -p | sed 's#/Contents/Developer##')"
+          echo "Keeping active Xcode: $ACTIVE_XCODE"
+          for x in /Applications/Xcode*.app; do
+            [ -e "$x" ] || continue
+            real="$(cd "$x" && pwd -P)"
+            if [ "$real" != "$(cd "$ACTIVE_XCODE" && pwd -P)" ] && [ ! -L "$x" ]; then
+              echo "Removing $x"
+              sudo rm -rf "$x"
+            fi
+          done
+
+          # iOS/watchOS/tvOS/visionOS simulator runtimes
+          xcrun simctl delete all || true
+          sudo rm -rf "$HOME/Library/Developer/CoreSimulator/Caches" || true
+
+          # Homebrew cache
+          brew cleanup -s || true
+          rm -rf "$(brew --cache)" || true
+
+          echo "After cleanup:"
+          df -h /
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -53,6 +94,12 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: bash packaging/macos/build-dmg.sh
+      # If it still fails, this shows whether disk really was the problem.
+      - name: Disk usage report (on failure)
+        if: failure()
+        run: |
+          df -h /
+          du -sh target target/* dist 2>/dev/null || true
       - uses: actions/upload-artifact@v4
         with:
           name: MarkCraft-macOS
