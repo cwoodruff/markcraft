@@ -29,6 +29,12 @@ lipo -create -output "$APP/Contents/MacOS/MarkCraft" "${BINS[@]}"
 strip -x "$APP/Contents/MacOS/MarkCraft" 2>/dev/null || true
 sed "s/@VERSION@/$VERSION/g" packaging/macos/Info.plist > "$APP/Contents/Info.plist"
 
+# CI runners have little free disk; the build output is no longer needed and
+# hdiutil fails with "No space left on device" otherwise.
+if [ -n "${CI:-}" ]; then
+    rm -rf target
+fi
+
 # The icon, in every size macOS uses.
 ICONSET="$STAGE/MarkCraft.iconset"
 mkdir -p "$ICONSET"
