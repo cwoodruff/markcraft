@@ -16,17 +16,16 @@ cargo run --release
 
 ## Installers
 
-The first release, [MarkCraft 1.0.0](https://github.com/cwoodruff/markcraft/releases/tag/version-1.0),
+The first release, [MarkCraft 1.0.0](https://github.com/cwoodruff/markcraft/releases/tag/v1.0.0),
 includes these installers:
 
 | Platform | Installer |
 | --- | --- |
-| macOS (Apple Silicon and Intel) | [MarkCraft-0.1.0-macOS.dmg](https://github.com/cwoodruff/markcraft/releases/download/version-1.0/MarkCraft-0.1.0-macOS.dmg) |
-| Windows 10 / 11 | [MarkCraft-0.1.0-Windows-Setup.exe](https://github.com/cwoodruff/markcraft/releases/download/version-1.0/MarkCraft-0.1.0-Windows-Setup.exe) |
-| Debian, Ubuntu and similar | [markcraft_0.1.0-1_amd64.deb](https://github.com/cwoodruff/markcraft/releases/download/version-1.0/markcraft_0.1.0-1_amd64.deb) |
-| Other Linux | [MarkCraft-0.1.0-Linux-x86_64.tar.gz](https://github.com/cwoodruff/markcraft/releases/download/version-1.0/MarkCraft-0.1.0-Linux-x86_64.tar.gz) |
+| macOS (Apple Silicon and Intel) | [MarkCraft-1.0.0-macOS.dmg](https://github.com/cwoodruff/markcraft/releases/download/v1.0.0/MarkCraft-1.0.0-macOS.dmg) |
+| Windows 10 / 11 | [MarkCraft-1.0.0-Windows-Setup.exe](https://github.com/cwoodruff/markcraft/releases/download/v1.0.0/MarkCraft-1.0.0-Windows-Setup.exe) |
+| Debian, Ubuntu and similar (x86_64) | [markcraft_1.0.0-1_amd64.deb](https://github.com/cwoodruff/markcraft/releases/download/v1.0.0/markcraft_1.0.0-1_amd64.deb) |
+| Other Linux (x86_64) | [MarkCraft-1.0.0-Linux-x86_64.tar.gz](https://github.com/cwoodruff/markcraft/releases/download/v1.0.0/MarkCraft-1.0.0-Linux-x86_64.tar.gz) |
 
-The installer filenames reflect the package version used to build them (`0.1.0`).
 See [INSTALLERS.md](INSTALLERS.md) for installation instructions and details on
 building installers locally.
 
