@@ -118,10 +118,34 @@ pub enum Deco {
     Check { at: usize, bracket: usize, checked: bool, dim: bool },
     /// One table row: line start/end and the char index of every `|`.
     TableRow { start: usize, end: usize, pipes: Vec<usize>, header: bool, dim: bool },
+    /// A row of a table too wide for the page, drawn as a grid whose cells
+    /// wrap inside their columns. The row's own text is hidden on a line
+    /// `height` tall starting at char `at`; `cols` are the x offsets of the
+    /// column borders from the text's left edge.
+    TableGrid { at: usize, height: f32, cols: Vec<f32>, cells: Vec<GridCell>, header: bool, dim: bool },
+    /// The row being edited in a too-wide table: its cells flow as text, and
+    /// a box `width` wide marks it.
+    TableEdit { start: usize, end: usize, width: f32, dim: bool },
     /// A picture shown on its own line (the line's first char is `at`).
     Image { at: usize, src: String, size: [f32; 2] },
     /// An emoji drawn where its :shortcode: is.
     Emoji { at: usize, glyph: &'static str, size: f32, dim: bool },
+}
+
+/// One cell of a [`Deco::TableGrid`] row.
+#[derive(Clone, Debug)]
+pub struct GridCell {
+    /// The cell's styled text (marks hidden), wrapped at its column's width.
+    pub job: LayoutJob,
+    /// Where the text goes: x offset from the text's left edge (already moved
+    /// for centred / right alignment), and y offset from the row's top.
+    pub x: f32,
+    pub y: f32,
+    /// The cell's area: x offsets of its column's left and right borders.
+    pub x0: f32,
+    pub x1: f32,
+    /// Char index (in the document) of the cell text's first character.
+    pub src: usize,
 }
 
 /// Measures how wide a piece of text is in a given font.
@@ -922,6 +946,65 @@ impl L<'_, '_> {
         w
     }
 
+    /// A table cell's text as its own layout job (marks hidden).
+    fn cell_job(&mut self, cell: &str, sty: Sty, at: usize) -> LayoutJob {
+        let saved_job = std::mem::take(&mut self.job);
+        let saved_decos = self.decos.len();
+        let saved_pending = std::mem::take(&mut self.pending);
+        self.inline(cell, sty, false, at);
+        let job = std::mem::replace(&mut self.job, saved_job);
+        self.decos.truncate(saved_decos);
+        self.pending = saved_pending;
+        job
+    }
+
+    /// Height of a job wrapped at `width`, found by breaking it into lines
+    /// the way the text engine does (at spaces, inside a word only when the
+    /// word is longer than a line). It errs towards one line more, never less.
+    fn job_height(&mut self, job: &LayoutJob, width: f32) -> f32 {
+        let width = (width - 4.0).max(8.0);
+        let mut lines = 1;
+        let mut line_h: f32 = 0.0;
+        let mut x = 0.0;
+        // Width of the line up to just after its last space, and from there on.
+        let mut since_space: Option<f32> = None;
+        let mut buf = [0u8; 4];
+        for s in &job.sections {
+            let t = &job.text[s.byte_range.start.0..s.byte_range.end.0];
+            let font = &s.format.font_id;
+            line_h = line_h.max(s.format.line_height.unwrap_or(font.size * 1.3));
+            let mut lead = s.leading_space;
+            for c in t.chars() {
+                let cw = lead + (self.measure)(c.encode_utf8(&mut buf), font);
+                lead = 0.0;
+                if c == '\n' {
+                    lines += 1;
+                    x = 0.0;
+                    since_space = None;
+                    continue;
+                }
+                if c == ' ' {
+                    x += cw;
+                    since_space = Some(0.0);
+                    continue;
+                }
+                if x + cw > width && x > 0.0 {
+                    lines += 1;
+                    x = match since_space {
+                        Some(w) if w + cw <= width => w,
+                        _ => 0.0,
+                    };
+                    since_space = None;
+                }
+                x += cw;
+                if let Some(w) = since_space.as_mut() {
+                    *w += cw;
+                }
+            }
+        }
+        lines as f32 * line_h
+    }
+
     /// Headings, rules, quotes, lists, footnotes, definitions and paragraphs.
     /// Returns the style the line's newline should use.
     fn block_line(&mut self, l: &str, start: usize, base: Sty, active: bool, next: Option<&str>, size: f32) -> Sty {
@@ -1037,6 +1120,49 @@ impl L<'_, '_> {
 }
 
 /// Lay out the document for the formatted (live) view.
+/// What a table's first row works out for all its rows.
+#[derive(Clone, Default)]
+struct Table {
+    /// Index of the table's last line.
+    last: usize,
+    /// Natural width of each column's widest cell.
+    widths: Vec<f32>,
+    aligns: Vec<u8>,
+    /// Text width of each column when the table is too wide for the page.
+    grid: Option<Vec<f32>>,
+}
+
+/// Column widths for a table whose cells don't fit on one line each, or None
+/// when they do. Like a browser: every column first gets its widest word
+/// (`words`), and the room left goes to the columns in proportion to how
+/// much more their longest text (`widths`) would need.
+fn fit_columns(widths: &[f32], words: &[f32], wrap: f32) -> Option<Vec<f32>> {
+    let n = widths.len();
+    if n == 0 {
+        return None;
+    }
+    let pads = n as f32 * 2.0 * CELL_PAD;
+    if widths.iter().sum::<f32>() + pads <= wrap - 4.0 {
+        return None;
+    }
+    let room = (wrap - pads - 4.0).max(n as f32 * 24.0);
+    // A very long word (a web address) may break rather than hog the row.
+    let min: Vec<f32> = words.iter().zip(widths).map(|(w, mx)| w.min(*mx).min(room * 0.35).max(24.0)).collect();
+    let min_sum: f32 = min.iter().sum();
+    if min_sum >= room {
+        return Some(min.iter().map(|m| m * room / min_sum).collect());
+    }
+    let extra = room - min_sum;
+    let want: Vec<f32> = widths.iter().zip(&min).map(|(mx, m)| (mx - m).max(0.0)).collect();
+    let want_sum: f32 = want.iter().sum();
+    Some(
+        min.iter()
+            .zip(&want)
+            .map(|(m, w)| if want_sum > 0.0 { m + extra * w / want_sum } else { m + extra / n as f32 })
+            .collect(),
+    )
+}
+
 pub fn layout(text: &str, o: &Opts, measure: &mut Measure<'_>) -> (LayoutJob, Vec<Deco>) {
     let pal = o.pal;
     let lines = split_lines(text);
@@ -1148,7 +1274,7 @@ pub fn layout(text: &str, o: &Opts, measure: &mut Measure<'_>) -> (LayoutJob, Ve
     let mut hl_state = highlight::State::default();
     let mut code_start: Option<usize> = None;
     let mut indent_start: Option<usize> = None;
-    let mut table: Option<(usize, Vec<f32>, Vec<u8>)> = None;
+    let mut table: Option<Table> = None;
     let cell_sty = |header: bool, dim: bool| Sty {
         bold: header,
         color: if header { pal.heading } else { pal.text },
@@ -1244,31 +1370,40 @@ pub fn layout(text: &str, o: &Opts, measure: &mut Measure<'_>) -> (LayoutJob, Ve
             }
             Kind::Normal if l.trim_start().starts_with('|') => {
                 // ---- table row: cells lined up in a drawn grid -------------
-                if table.as_ref().is_none_or(|t| t.0 < i) {
+                if table.as_ref().is_none_or(|t| t.last < i) {
                     let mut last = i;
                     while last + 1 < n && kind[last + 1] == Kind::Normal && lines[last + 1].text.trim_start().starts_with('|') {
                         last += 1;
                     }
                     let aligns = (i..=last).find(|&j| is_table_sep(lines[j].text)).map(|j| alignments(lines[j].text)).unwrap_or_default();
                     let mut widths: Vec<f32> = Vec::new();
+                    // Widest single word per column: narrower than that, words break.
+                    let mut words: Vec<f32> = Vec::new();
                     for j in i..=last {
                         let lt = lines[j].text;
                         if is_table_sep(lt) {
                             continue;
                         }
                         let header = lines.get(j + 1).is_some_and(|nx| is_table_sep(nx.text));
+                        let font = tf(&cell_sty(header, false)).font_id;
                         let p = pipe_positions(lt);
                         for (k, w) in p.windows(2).enumerate() {
-                            let cw = lo.cell_width(&lt[w[0] + 1..w[1]], cell_sty(header, false));
+                            let cell = &lt[w[0] + 1..w[1]];
+                            let cw = lo.cell_width(cell, cell_sty(header, false));
                             if widths.len() <= k {
                                 widths.push(0.0);
+                                words.push(0.0);
                             }
                             widths[k] = widths[k].max(cw);
+                            for word in cell.split_whitespace() {
+                                words[k] = words[k].max((lo.measure)(word, &font));
+                            }
                         }
                     }
-                    table = Some((last, widths, aligns));
+                    let grid = fit_columns(&widths, &words, o.wrap);
+                    table = Some(Table { last, widths, aligns, grid });
                 }
-                let (_, widths, aligns) = table.clone().unwrap_or_default();
+                let Table { widths, aligns, grid, .. } = table.clone().unwrap_or_default();
                 let header = lines.get(i + 1).is_some_and(|nx| is_table_sep(nx.text));
                 let ts = cell_sty(header, dim);
                 let pipes = pipe_positions(l);
@@ -1280,7 +1415,51 @@ pub fn layout(text: &str, o: &Opts, measure: &mut Measure<'_>) -> (LayoutJob, Ve
                     };
                     lo.push(l, &s);
                     nl_sty = s;
+                } else if let (Some(fit), false) = (&grid, active) {
+                    // ---- a too-wide table: each cell wraps in its column -----
+                    let mut cols = vec![0.0];
+                    for w in fit {
+                        cols.push(cols.last().copied().unwrap_or(0.0) + w + 2.0 * CELL_PAD);
+                    }
+                    let pad_y = (o.size * 0.5).round();
+                    let text_sty = Sty { line_h: (o.size * 1.5).round(), ..ts };
+                    let mut cells = Vec::new();
+                    let mut tallest: f32 = text_sty.line_h;
+                    for (k, w) in pipes.windows(2).enumerate().take(fit.len()) {
+                        let seg = &l[w[0] + 1..w[1]];
+                        let content = seg.trim();
+                        if content.is_empty() {
+                            continue;
+                        }
+                        let lead = seg.len() - seg.trim_start().len();
+                        let src = start + l[..w[0] + 1 + lead].chars().count();
+                        let mut job = lo.cell_job(content, text_sty, src);
+                        tallest = tallest.max(lo.job_height(&job, fit[k]));
+                        job.wrap.max_width = fit[k];
+                        let x0 = cols[k] + CELL_PAD;
+                        let x = match aligns.get(k).copied().unwrap_or(0) {
+                            1 => {
+                                job.halign = Align::Center;
+                                x0 + fit[k] / 2.0
+                            }
+                            2 => {
+                                job.halign = Align::RIGHT;
+                                x0 + fit[k]
+                            }
+                            _ => x0,
+                        };
+                        cells.push(GridCell { job, x, y: pad_y, x0: cols[k], x1: cols[k + 1], src });
+                    }
+                    let height = tallest + 2.0 * pad_y;
+                    let hid = Sty { color: Color32::TRANSPARENT, size: 0.1, line_h: height, ..ts };
+                    lo.push(l, &hid);
+                    lo.decos.push(Deco::TableGrid { at: start, height, cols, cells, header, dim });
+                    nl_sty = hid;
                 } else {
+                    // When the table is too wide, the row being edited flows as
+                    // text (with its pipes showing) instead of being padded.
+                    let flowing = grid.is_some();
+                    let ts = if flowing { Sty { line_h: (o.size * 1.65).round(), ..ts } } else { ts };
                     let pipe_sty = Sty { bold: false, color: if active { pal.faint } else { Color32::TRANSPARENT }, ..ts };
                     let ws_sty = Sty { color: Color32::TRANSPARENT, size: 0.1, ..ts };
                     let mut pos = 0;
@@ -1292,8 +1471,8 @@ pub fn layout(text: &str, o: &Opts, measure: &mut Measure<'_>) -> (LayoutJob, Ve
                             let content = seg.trim();
                             let lead = &seg[..seg.len() - seg.trim_start().len()];
                             let trail = &seg[lead.len() + content.len()..];
-                            let cw = lo.cell_width(content, ts);
-                            let extra = (widths.get(k).copied().unwrap_or(cw) - cw).max(0.0);
+                            let cw = if flowing { 0.0 } else { lo.cell_width(content, ts) };
+                            let extra = if flowing { 0.0 } else { (widths.get(k).copied().unwrap_or(cw) - cw).max(0.0) };
                             let (left, right) = match aligns.get(k).copied().unwrap_or(0) {
                                 1 => (extra / 2.0, extra / 2.0),
                                 2 => (extra, 0.0),
@@ -1314,8 +1493,14 @@ pub fn layout(text: &str, o: &Opts, measure: &mut Measure<'_>) -> (LayoutJob, Ve
                         pos = p + 1;
                     }
                     lo.push(&l[pos..], &ts);
-                    let pipe_chars = pipes.iter().map(|&p| start + l[..p].chars().count()).collect();
-                    lo.decos.push(Deco::TableRow { start, end: start + l.chars().count(), pipes: pipe_chars, header, dim });
+                    let end = start + l.chars().count();
+                    if let Some(fit) = &grid {
+                        let width = fit.iter().map(|w| w + 2.0 * CELL_PAD).sum();
+                        lo.decos.push(Deco::TableEdit { start, end, width, dim });
+                    } else {
+                        let pipe_chars = pipes.iter().map(|&p| start + l[..p].chars().count()).collect();
+                        lo.decos.push(Deco::TableRow { start, end, pipes: pipe_chars, header, dim });
+                    }
                     nl_sty = ts;
                 }
             }
@@ -1565,5 +1750,38 @@ Footnote[^1] here.\n\n[^1]: The note.\n\nTerm\n: Definition\n\n:joy: :tada: :not
         assert_eq!(image_only("text ![a](x.jpg)"), None);
         assert_eq!(link_at("see [here](https://a.b) ok", 6).as_deref(), Some("https://a.b"));
         assert_eq!(link_at("go https://c.d now", 5).as_deref(), Some("https://c.d"));
+    }
+
+    #[test]
+    fn wide_tables_wrap_inside_their_columns() {
+        let long = "a long sentence that will never fit on one line of the page at all";
+        let doc = format!("| A | B | C |\n| --- | :---: | ---: |\n| 1 | {long} | {long} |\n| 2 | x | y |\n\n| a | b |\n|---|---|\n| 1 | 2 |\n");
+        let row3 = doc.lines().take(2).map(|l| l.chars().count() + 1).sum::<usize>();
+        for cursor in [None, Some(row3 + 3)] {
+            let (job, decos) = layout(&doc, &opts(cursor, false), &mut |s: &str, _: &FontId| s.chars().count() as f32 * 8.0);
+            assert_eq!(job.text, doc, "every character kept");
+            let grids: Vec<_> = decos.iter().filter_map(|d| if let Deco::TableGrid { height, cols, cells, .. } = d { Some((*height, cols, cells)) } else { None }).collect();
+            let edits = decos.iter().filter(|d| matches!(d, Deco::TableEdit { .. })).count();
+            // The short table still uses the one-line grid.
+            assert_eq!(decos.iter().filter(|d| matches!(d, Deco::TableRow { .. })).count(), 2);
+            if cursor.is_none() {
+                assert_eq!((grids.len(), edits), (3, 0));
+            } else {
+                assert_eq!((grids.len(), edits), (2, 1), "the row being edited flows as text");
+            }
+            for (height, cols, cells) in grids {
+                assert!(*cols.last().unwrap() <= 600.0, "fits the page");
+                assert!(height >= 24.0);
+                for c in cells {
+                    // Each cell points at its text in the document.
+                    let src: String = doc.chars().skip(c.src).take(c.job.text.chars().count()).collect();
+                    assert_eq!(src, c.job.text);
+                }
+            }
+        }
+        let fit = fit_columns(&[30.0, 900.0, 300.0], &[30.0, 80.0, 60.0], 600.0).unwrap();
+        assert!((fit.iter().sum::<f32>() + 6.0 * CELL_PAD - 596.0).abs() < 0.5);
+        assert!(fit[0] >= 30.0 && fit[1] > fit[2]);
+        assert!(fit_columns(&[30.0, 40.0], &[30.0, 40.0], 600.0).is_none());
     }
 }

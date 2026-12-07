@@ -39,9 +39,26 @@ for s in 16 32 128 256 512; do
 done
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/MarkCraft.icns"
 
-# Sign it for this Mac ("ad-hoc"). Without an Apple Developer ID, other Macs
-# ask you to confirm the first time you open it (see INSTALLERS.md).
-codesign --force --deep --sign - "$APP"
+# Signing. With an Apple "Developer ID Application" certificate the app is
+# signed for real (and notarized below), so Macs open it without warnings.
+# Without one it's signed "ad-hoc" for this Mac, and other Macs ask you to
+# confirm the first time (see INSTALLERS.md, "The first-open warning").
+#   MARKCRAFT_SIGN_ID   the certificate to use; found automatically if unset
+SIGN_ID="${MARKCRAFT_SIGN_ID:-}"
+if [ -z "$SIGN_ID" ]; then
+    SIGN_ID=$(security find-identity -v -p codesigning 2>/dev/null \
+        | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -1)
+fi
+if [ -n "$SIGN_ID" ]; then
+    echo "==> Signing with: $SIGN_ID"
+    codesign --force --options runtime --timestamp \
+        --entitlements packaging/macos/entitlements.plist \
+        --sign "$SIGN_ID" "$APP"
+    codesign --verify --strict --verbose=1 "$APP"
+else
+    echo "==> Signing for this Mac only (no Developer ID certificate found)"
+    codesign --force --deep --sign - "$APP"
+fi
 
 echo "==> Making the disk image"
 DMG_DIR="$STAGE/dmg"
@@ -49,9 +66,39 @@ mkdir -p "$DMG_DIR"
 cp -R "$APP" "$DMG_DIR/"
 # A shortcut to Applications so you can drag the app across.
 ln -s /Applications "$DMG_DIR/Applications"
-hdiutil create -volname "MarkCraft" -srcfolder "$DMG_DIR" -ov -format UDZO "dist/MarkCraft-$VERSION-macOS.dmg" >/dev/null
+DMG="dist/MarkCraft-$VERSION-macOS.dmg"
+hdiutil create -volname "MarkCraft" -srcfolder "$DMG_DIR" -ov -format UDZO "$DMG" >/dev/null
+
+# Notarization: Apple checks the signed app, and the "ticket" it returns is
+# stapled to the disk image so Macs trust it even offline. Needs either
+#   MARKCRAFT_NOTARY_PROFILE  a saved login (xcrun notarytool store-credentials), or
+#   APPLE_ID, APPLE_TEAM_ID, APPLE_APP_PASSWORD  (an app-specific password)
+NOTARIZED=0
+if [ -n "$SIGN_ID" ]; then
+    codesign --force --timestamp --sign "$SIGN_ID" "$DMG"
+    NOTARY_ARGS=()
+    if [ -n "${MARKCRAFT_NOTARY_PROFILE:-}" ]; then
+        NOTARY_ARGS=(--keychain-profile "$MARKCRAFT_NOTARY_PROFILE")
+    elif [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ] && [ -n "${APPLE_APP_PASSWORD:-}" ]; then
+        NOTARY_ARGS=(--apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD")
+    fi
+    if [ ${#NOTARY_ARGS[@]} -gt 0 ]; then
+        echo "==> Sending to Apple for notarization (usually a few minutes)"
+        xcrun notarytool submit "$DMG" "${NOTARY_ARGS[@]}" --wait
+        xcrun stapler staple "$DMG"
+        xcrun stapler staple "$APP"
+        NOTARIZED=1
+    else
+        echo "(Signed but not notarized: set MARKCRAFT_NOTARY_PROFILE to notarize; see INSTALLERS.md)"
+    fi
+fi
 ditto "$APP" dist/MarkCraft.app
 
 echo "Done:"
 echo "  dist/MarkCraft.app"
-echo "  dist/MarkCraft-$VERSION-macOS.dmg"
+echo "  $DMG"
+if [ "$NOTARIZED" = 1 ]; then
+    echo "  Signed and notarized: Macs open it without any warning."
+else
+    echo "  Not notarized: other Macs show a first-open warning (see INSTALLERS.md)."
+fi

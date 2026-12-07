@@ -50,3 +50,4 @@ building installers locally.
 | `packaging/` | Mac, Windows and Linux installer files |
 | `tools/copy-source.sh` | Copies this source code to another folder |
 | `tools/update-github.sh` | Copies it to `~/Git/markcraft`, commits and pushes to GitHub (`--release` also publishes installers) |
+| `tools/trust-on-this-mac.sh` | Stops the first-open warning on your own Macs (see INSTALLERS.md section 5) |

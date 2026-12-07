@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "values": [
+    {"name": "views that can be edited", "group": "editing", "value": "formatted, source, side by side, focus, typewriter", "estimated": true},
+    {"name": "File menu has Open Folder", "group": "menus", "value": true, "estimated": true},
+    {"name": "table cell side padding", "group": "tables", "value": 13, "unit": "pt", "estimated": true},
+    {"name": "wide table cells wrap inside their column", "group": "tables", "value": true, "estimated": true},
+    {"name": "wide table column sizing", "group": "tables", "value": "widest word first, then the rest shared by how much each column's text needs", "estimated": true},
+    {"name": "wide table cell line height", "group": "tables", "value": 1.5, "unit": "x font size", "estimated": true},
+    {"name": "wide table cell top and bottom padding", "group": "tables", "value": 0.5, "unit": "x font size", "estimated": true},
+    {"name": "row being edited in a wide table", "group": "tables", "value": "flows as text with pipes shown, outlined", "estimated": true}
+  ]
+}
