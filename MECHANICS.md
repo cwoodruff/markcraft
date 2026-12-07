@@ -22,3 +22,10 @@ js_app_map, not in native functions.)
   - cell side padding 13 pt, cell line height 1.5× the font size, top and bottom padding 0.5× the font size;
   - header row bold on the sidebar colour; column alignment (`:---`, `:---:`, `---:`) is kept.
 - Clicking a cell puts the cursor on that character; the row being edited then shows as text with its `|` marks, outlined, and goes back into the grid when the cursor leaves it.
+
+## Side-by-side view scrolling (estimated)
+- Scrolling either pane moves the other so the same line of the document is at its top, including how far into that line (the formatted pane's lines are taller, so this is matched line by line, not by percentage).
+- At the very bottom of one pane, the other goes to its bottom too.
+- The pane you scrolled leads; if both move at once (a window resize), the pane under the mouse leads.
+
+Decompiling was asked for again on 2026-12-07 (twice). /Applications/Typora.app was still missing each time, so these values remain estimates.

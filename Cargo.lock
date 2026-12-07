@@ -2558,7 +2558,7 @@ dependencies = [
 
 [[package]]
 name = "markcraft"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "arboard",
  "docx-rs",

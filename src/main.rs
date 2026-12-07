@@ -211,6 +211,9 @@ struct App {
     last_editor: Id,
     /// Scroll the editor so this character is visible.
     scroll_to: Option<(Id, usize, Align)>,
+    /// Side-by-side view: where each pane (source, formatted) is scrolled,
+    /// so scrolling one keeps the other on the same line.
+    panes: [PaneScroll; 2],
     last_cursor: Option<(Id, usize)>,
     allow_close: bool,
     reset_editors: bool,
@@ -312,6 +315,7 @@ impl App {
             raw_events: Vec::new(),
             last_editor: Id::new(LIVE_ID),
             scroll_to: None,
+        panes: Default::default(),
             last_cursor: None,
             allow_close: false,
             reset_editors: false,
@@ -1645,7 +1649,14 @@ impl App {
         let mut out = None;
         let mut new_cursor = None;
         let mut open_link: Option<String> = None;
-        egui::ScrollArea::vertical().id_salt(("scroll", id)).auto_shrink([false, false]).show(ui, |ui| {
+        let pane = pane_of(id);
+        let mut area = egui::ScrollArea::vertical().id_salt(("scroll", id)).auto_shrink([false, false]);
+        if let Some(y) = self.panes[pane].force.take() {
+            area = area.vertical_scroll_offset(y);
+        }
+        let mut line_ys = Vec::new();
+        let sa = area.show(ui, |ui| {
+            let origin = ui.max_rect().top();
             let avail = ui.available_width();
             let col = (avail * 0.78).min(max_col).min(avail - 32.0).max(200.0);
             let side = ((avail - col) / 2.0).max(0.0);
@@ -1853,10 +1864,12 @@ impl App {
                         ui.scroll_to_rect(rect_of(c), Some(Align::Center));
                     }
                 }
+                line_ys = line_tops(&o, origin);
                 out = Some(o);
             });
             ui.add_space((ui.clip_rect().height() * if typewriter { 0.5 } else { 0.15 }).max(80.0));
         });
+        self.panes[pane].record(line_ys, &sa);
         if let Some(o) = out {
             self.after_editor(ui.ctx(), id, &o);
         }
@@ -1965,7 +1978,14 @@ impl App {
         let typewriter = self.typewriter;
         let text = &mut self.text;
         let mut out = None;
-        egui::ScrollArea::vertical().id_salt(("scroll", id)).auto_shrink([false, false]).show(ui, |ui| {
+        let pane = pane_of(id);
+        let mut area = egui::ScrollArea::vertical().id_salt(("scroll", id)).auto_shrink([false, false]);
+        if let Some(y) = self.panes[pane].force.take() {
+            area = area.vertical_scroll_offset(y);
+        }
+        let mut line_ys = Vec::new();
+        let sa = area.show(ui, |ui| {
+            let origin = ui.max_rect().top();
             let avail = ui.available_width();
             let col = (avail - 48.0).clamp(200.0, max_col);
             let side = ((avail - col) / 2.0).max(0.0);
@@ -1991,10 +2011,12 @@ impl App {
                         ui.scroll_to_rect(rect_of(r.primary.index.0), Some(Align::Center));
                     }
                 }
+                line_ys = line_tops(&o, origin);
                 out = Some(o);
             });
             ui.add_space((ui.clip_rect().height() * if typewriter { 0.5 } else { 0.15 }).max(80.0));
         });
+        self.panes[pane].record(line_ys, &sa);
         if let Some(o) = out {
             self.after_editor(ui.ctx(), id, &o);
         }
@@ -2134,6 +2156,10 @@ impl App {
         // Testing aid: MW_DEMO_OPEN=file.md opens that file at frame 10 (like File > Open).
         if let (Ok(f), 10) = (std::env::var("MW_DEMO_OPEN"), self.frames) {
             self.open_file(ctx, Path::new(&f));
+        }
+        // Testing aid: MW_DEMO_SCROLL=y scrolls the source pane there at frame 20.
+        if let (Some(y), 20) = (std::env::var("MW_DEMO_SCROLL").ok().and_then(|v| v.parse::<f32>().ok()), self.frames) {
+            self.panes[0].force = Some(y);
         }
         // Testing aid: MW_DEMO_CLICK=x,y clicks there (window points) at frame 20.
         if let Some((x, y)) = std::env::var("MW_DEMO_CLICK").ok().and_then(|v| {
@@ -2424,6 +2450,10 @@ impl eframe::App for App {
                     r.set_clip_rect(right);
                     self.live_editor(&mut r, Id::new(LIVE_ID), 700.0);
                     ui.advance_cursor_after_rect(full);
+                    let hover = ctx.pointer_hover_pos().map(|pos| usize::from(right.contains(pos)));
+                    if sync_panes(&mut self.panes, hover) {
+                        ctx.request_repaint();
+                    }
                 }
             }
         });
@@ -2432,6 +2462,91 @@ impl eframe::App for App {
         }
 
         self.screenshot_tick(&ctx);
+    }
+}
+
+/// How one pane of the side-by-side view is scrolled.
+#[derive(Default)]
+struct PaneScroll {
+    /// Top of every line of the document, in the pane's scrolled content.
+    lines: Vec<f32>,
+    offset: f32,
+    /// Furthest it can scroll.
+    max: f32,
+    /// The offset last seen or set; a different one means the person scrolled.
+    seen: f32,
+    /// Scroll here on the next frame (to follow the other pane).
+    force: Option<f32>,
+}
+
+impl PaneScroll {
+    fn record<R>(&mut self, lines: Vec<f32>, sa: &egui::scroll_area::ScrollAreaOutput<R>) {
+        self.lines = lines;
+        self.offset = sa.state.offset().y;
+        self.max = (sa.content_size.y - sa.inner_rect.height()).max(0.0);
+    }
+}
+
+fn pane_of(id: Id) -> usize {
+    usize::from(id == Id::new(LIVE_ID))
+}
+
+/// Top of each line of the text (not each wrapped row), measured from `origin`.
+fn line_tops(o: &egui::text_edit::TextEditOutput, origin: f32) -> Vec<f32> {
+    let top = o.galley_pos.y - origin;
+    let mut ys = Vec::new();
+    let mut new_line = true;
+    for r in &o.galley.rows {
+        if new_line {
+            ys.push(top + r.min_y());
+        }
+        new_line = r.ends_with_newline;
+    }
+    ys
+}
+
+/// Where the other pane should be scrolled to show the same line at its top
+/// as `off` shows in this one: the line at the top, and how far into it.
+fn follow_offset(off: f32, max: f32, from: &[f32], to: &[f32], to_max: f32) -> f32 {
+    if max > 0.0 && off >= max - 0.5 {
+        return to_max;
+    }
+    if from.is_empty() || from.len() != to.len() {
+        return if max > 0.0 { off / max * to_max } else { 0.0 };
+    }
+    let i = from.partition_point(|&y| y <= off);
+    let y = if i == 0 {
+        // Above the first line (the page's top margin).
+        off / from[0].max(1.0) * to[0]
+    } else if i == from.len() {
+        to[i - 1] + (off - from[i - 1])
+    } else {
+        let frac = (off - from[i - 1]) / (from[i] - from[i - 1]).max(1.0);
+        to[i - 1] + frac * (to[i] - to[i - 1])
+    };
+    y.clamp(0.0, to_max)
+}
+
+/// Keeps the two panes of the side-by-side view on the same line: the one the
+/// person scrolled leads, the other follows. True when the follower moves.
+fn sync_panes(panes: &mut [PaneScroll; 2], hover: Option<usize>) -> bool {
+    let moved = |p: &PaneScroll| (p.offset - p.seen).abs() > 0.5;
+    let lead = match (moved(&panes[0]), moved(&panes[1])) {
+        (true, false) => 0,
+        (false, true) => 1,
+        (true, true) => hover.unwrap_or(0),
+        (false, false) => return false,
+    };
+    let [a, b] = panes;
+    let (l, f) = if lead == 0 { (a, b) } else { (b, a) };
+    l.seen = l.offset;
+    let y = follow_offset(l.offset, l.max, &l.lines, &f.lines, f.max);
+    f.seen = y;
+    if (y - f.offset).abs() > 0.5 {
+        f.force = Some(y);
+        true
+    } else {
+        false
     }
 }
 
@@ -2531,6 +2646,30 @@ mod tests {
         egui::text_edit::TextEditState::load(ctx, id)
             .and_then(|s| s.cursor.char_range())
             .map(|r| (r.secondary.index.0, r.primary.index.0))
+    }
+
+    #[test]
+    fn side_by_side_panes_follow_each_other_by_line() {
+        // Source lines are 20 apart; formatted lines are taller and uneven.
+        let src: Vec<f32> = (0..5).map(|i| 24.0 + 20.0 * i as f32).collect();
+        let live = vec![44.0, 120.0, 150.0, 300.0, 330.0];
+        // Halfway into source line 1 shows halfway into formatted line 1.
+        assert_eq!(follow_offset(54.0, 500.0, &src, &live, 800.0), 135.0);
+        // ...and back the other way.
+        assert_eq!(follow_offset(135.0, 800.0, &live, &src, 500.0), 54.0);
+        // At the very bottom both are at the bottom.
+        assert_eq!(follow_offset(500.0, 500.0, &src, &live, 800.0), 800.0);
+        let mut panes: [PaneScroll; 2] = Default::default();
+        panes[0].lines = src;
+        panes[1].lines = live;
+        panes[0].max = 500.0;
+        panes[1].max = 800.0;
+        assert!(!sync_panes(&mut panes, None), "nothing scrolled");
+        panes[1].offset = 135.0;
+        assert!(sync_panes(&mut panes, Some(1)));
+        assert_eq!(panes[0].force, Some(54.0), "source follows the formatted pane");
+        panes[0].offset = panes[0].force.take().unwrap();
+        assert!(!sync_panes(&mut panes, None), "the follower's own move isn't a new scroll");
     }
 
     #[test]

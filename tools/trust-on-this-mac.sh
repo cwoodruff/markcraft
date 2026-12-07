@@ -8,7 +8,7 @@
 # nothing else.
 #
 #   bash trust-on-this-mac.sh                       # /Applications/MarkCraft.app
-#   bash trust-on-this-mac.sh ~/Downloads/MarkCraft-1.0.1-macOS.dmg
+#   bash trust-on-this-mac.sh ~/Downloads/MarkCraft-1.0.2-macOS.dmg
 set -euo pipefail
 TARGET="${1:-/Applications/MarkCraft.app}"
 
