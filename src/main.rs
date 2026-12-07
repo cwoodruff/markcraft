@@ -1670,6 +1670,8 @@ impl App {
                 let right = galley_pos.x + col;
                 let mut checks = Vec::new();
                 let mut grid_xs: Vec<f32> = Vec::new();
+                // Cells of too-wide tables: area, text position, text, source char.
+                let mut grid_cells: Vec<(Rect, Pos2, Arc<egui::Galley>, usize)> = Vec::new();
                 // Painted on top of the text: language labels, emoji, pictures.
                 let mut over: Vec<(Pos2, Align2, String, FontId, Color32)> = Vec::new();
                 let mut pictures: Vec<(egui::TextureId, Rect)> = Vec::new();
@@ -1750,6 +1752,35 @@ impl App {
                                 under.push(Shape::vline(x, row.y_range(), Stroke::new(1.0, line)));
                             }
                         }
+                        Deco::TableGrid { at, height, ref cols, ref cells, header, dim } => {
+                            if cols.len() < 2 {
+                                continue;
+                            }
+                            let top = rect_of(at).top();
+                            let (x0, x1) = (left + cols[0], left + cols[cols.len() - 1]);
+                            let row = Rect::from_min_max(Pos2::new(x0, top), Pos2::new(x1, top + height));
+                            let line = if dim { p.border.gamma_multiply(0.4) } else { p.line };
+                            if header {
+                                under.push(Shape::rect_filled(row, CornerRadius::ZERO, p.sidebar));
+                            }
+                            under.push(Shape::hline(x0..=x1, row.top(), Stroke::new(1.0, line)));
+                            under.push(Shape::hline(x0..=x1, row.bottom(), Stroke::new(1.0, line)));
+                            for &x in cols {
+                                under.push(Shape::vline(left + x, row.y_range(), Stroke::new(1.0, line)));
+                            }
+                            for c in cells {
+                                let galley = ui.ctx().fonts_mut(|f| f.layout_job(c.job.clone()));
+                                let anchor = Pos2::new(left + c.x, top + c.y);
+                                let area = Rect::from_min_max(Pos2::new(left + c.x0, top), Pos2::new(left + c.x1, top + height));
+                                grid_cells.push((area, anchor, galley, c.src));
+                            }
+                        }
+                        Deco::TableEdit { start, end, width, dim } => {
+                            let (a, b) = (rect_of(start), rect_of(end));
+                            let r = Rect::from_min_max(Pos2::new(left, a.top()), Pos2::new(left + width, b.bottom()));
+                            let line = if dim { p.border.gamma_multiply(0.4) } else { p.accent.gamma_multiply(0.6) };
+                            under.push(Shape::rect_stroke(r, CornerRadius::same(2), Stroke::new(1.0, line), egui::StrokeKind::Inside));
+                        }
                         Deco::Check { at, bracket, checked, dim } => {
                             let r = rect_of(at);
                             let c = if dim { p.muted.gamma_multiply(0.28) } else { p.muted };
@@ -1773,6 +1804,24 @@ impl App {
                 }
                 for (pos, align, text, font, color) in over {
                     ui.painter().text(pos, align, text, font, color);
+                }
+                for (_, anchor, galley, _) in &grid_cells {
+                    ui.painter().galley(*anchor, galley.clone(), p.text);
+                }
+                // A press in a wrapped table cell puts the cursor on that
+                // character (the row then opens up as text to edit).
+                let pressed = ui.input(|i| i.pointer.primary_pressed() && !i.modifiers.shift && !i.modifiers.command);
+                if pressed && o.response.response.hovered() {
+                    if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                        if let Some((_, anchor, galley, src)) = grid_cells.iter().find(|c| c.0.contains(pos)) {
+                            let cc = galley.cursor_from_pos(pos - *anchor);
+                            let at = src + cc.index.0;
+                            let mut st = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
+                            st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(at))));
+                            st.store(ui.ctx(), id);
+                            ui.ctx().request_repaint();
+                        }
+                    }
                 }
 
                 // Cmd-click on a link opens it.
@@ -2085,6 +2134,20 @@ impl App {
         // Testing aid: MW_DEMO_OPEN=file.md opens that file at frame 10 (like File > Open).
         if let (Ok(f), 10) = (std::env::var("MW_DEMO_OPEN"), self.frames) {
             self.open_file(ctx, Path::new(&f));
+        }
+        // Testing aid: MW_DEMO_CLICK=x,y clicks there (window points) at frame 20.
+        if let Some((x, y)) = std::env::var("MW_DEMO_CLICK").ok().and_then(|v| {
+            let (x, y) = v.split_once(',')?;
+            Some((x.trim().parse::<f32>().ok()?, y.trim().parse::<f32>().ok()?))
+        }) {
+            let at = egui::pos2(x, y);
+            let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            match self.frames {
+                20 => self.raw_events.push(egui::Event::PointerMoved(at)),
+                22 => self.raw_events.push(press(true)),
+                24 => self.raw_events.push(press(false)),
+                _ => {}
+            }
         }
         // Testing aid: MW_DEMO_MINIMIZE minimizes the window at frame 30.
         if std::env::var_os("MW_DEMO_MINIMIZE").is_some() && self.frames == 30 {

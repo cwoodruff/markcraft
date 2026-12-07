@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Extra permissions for the signed app (Apple's "hardened runtime").
+  MarkCraft needs none: it doesn't use JIT, plug-ins or other exceptions.
+-->
+<plist version="1.0">
+<dict>
+</dict>
+</plist>
