@@ -244,7 +244,16 @@ impl W<'_> {
 
 /// Writes `md` as a Word document to `path`. `base` is the document's folder (for pictures).
 pub fn write(md: &str, title: &str, base: Option<&Path>, path: &Path) -> Result<(), String> {
-    let doc: Doc = docmodel::parse(md, true);
+    let mut doc: Doc = docmodel::parse(md, true);
+    // Mermaid diagrams go in as pictures.
+    let diagrams = crate::diagram::export_dir();
+    crate::diagram::into_pictures(&mut doc.blocks, &diagrams, &mut 0);
+    let r = write_doc(&doc, title, base, path);
+    let _ = std::fs::remove_dir_all(&diagrams);
+    r
+}
+
+fn write_doc(doc: &Doc, title: &str, base: Option<&Path>, path: &Path) -> Result<(), String> {
     let mut w = W { out: Vec::new(), abstracts: Vec::new(), numberings: Vec::new(), next_num: 2, base };
     w.blocks(&doc.blocks, 0, false, None);
     if !doc.notes.is_empty() {

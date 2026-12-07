@@ -4,6 +4,7 @@
 mod edit;
 mod export;
 mod default_app;
+mod diagram;
 mod docmodel;
 mod docx_export;
 mod files;
@@ -214,6 +215,10 @@ struct App {
     /// Side-by-side view: where each pane (source, formatted) is scrolled,
     /// so scrolling one keeps the other on the same line.
     panes: [PaneScroll; 2],
+    /// Mermaid diagrams, drawn in the background.
+    diagrams: diagram::Diagrams,
+    /// Frames the --screenshot picture waited for diagrams.
+    shot_waits: u32,
     last_cursor: Option<(Id, usize)>,
     allow_close: bool,
     reset_editors: bool,
@@ -316,6 +321,8 @@ impl App {
             last_editor: Id::new(LIVE_ID),
             scroll_to: None,
         panes: Default::default(),
+        diagrams: Default::default(),
+        shot_waits: 0,
             last_cursor: None,
             allow_close: false,
             reset_editors: false,
@@ -1618,6 +1625,8 @@ impl App {
     fn live_editor(&mut self, ui: &mut egui::Ui, id: Id, max_col: f32) {
         let p = self.pal();
         self.handle_enter(ui.ctx(), id);
+        let mermaid = live::mermaid_ranges(&self.text);
+        self.step_over_diagrams(ui.ctx(), id, &mermaid);
         let focused = ui.ctx().memory(|m| m.has_focus(id));
         let cursor = if focused {
             egui::text_edit::TextEditState::load(ui.ctx(), id)
@@ -1628,7 +1637,29 @@ impl App {
         };
         let images = self.image_sizes(ui.ctx());
         let textures = self.image_textures();
-        let opts = live::Opts { cursor, focus: self.focus_mode && focused, size: self.size, pal: p, wrap: 600.0, images };
+        // Mermaid diagrams: start drawing new ones, show the finished ones.
+        let blocks = live::mermaid_blocks(&self.text);
+        self.diagrams.update(ui.ctx(), &blocks);
+        let mut diagram_tex: Vec<Option<egui::TextureId>> = Vec::new();
+        let views: Vec<live::DiagramView> = blocks
+            .iter()
+            .enumerate()
+            .map(|(k, src)| match self.diagrams.get(k, src) {
+                diagram::State::Ready { tex, size } => {
+                    diagram_tex.push(Some(tex.id()));
+                    live::DiagramView { size: Some(*size), msg: None }
+                }
+                diagram::State::Drawing => {
+                    diagram_tex.push(None);
+                    live::DiagramView { size: None, msg: Some("Drawing diagram…".into()) }
+                }
+                diagram::State::Failed(e) => {
+                    diagram_tex.push(None);
+                    live::DiagramView { size: None, msg: Some(format!("This Mermaid diagram can't be drawn: {e}")) }
+                }
+            })
+            .collect();
+        let opts = live::Opts { cursor, focus: self.focus_mode && focused, size: self.size, pal: p, wrap: 600.0, images, diagrams: Arc::new(views) };
         let decos = std::cell::RefCell::new(Vec::new());
         let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
             ui.ctx().fonts_mut(|f| {
@@ -1649,6 +1680,7 @@ impl App {
         let mut out = None;
         let mut new_cursor = None;
         let mut open_link: Option<String> = None;
+        let mut edit_diagram: Option<usize> = None;
         let pane = pane_of(id);
         let mut area = egui::ScrollArea::vertical().id_salt(("scroll", id)).auto_shrink([false, false]);
         if let Some(y) = self.panes[pane].force.take() {
@@ -1686,6 +1718,9 @@ impl App {
                 // Painted on top of the text: language labels, emoji, pictures.
                 let mut over: Vec<(Pos2, Align2, String, FontId, Color32)> = Vec::new();
                 let mut pictures: Vec<(egui::TextureId, Rect)> = Vec::new();
+                // Notes in place of diagrams ("Drawing…", errors), wrapped to fit.
+                let mut notes: Vec<(Rect, String, Color32)> = Vec::new();
+                let mut diagram_cards: Vec<(Rect, usize)> = Vec::new();
                 for d in decos.borrow().iter() {
                     match *d {
                         Deco::Code { start, end } => {
@@ -1717,6 +1752,21 @@ impl App {
                             let r = Rect::from_min_size(Pos2::new(a.left(), a.top() + 6.0), Vec2::new(size[0], size[1]));
                             if let Some(tex) = textures.get(src) {
                                 pictures.push((tex.id(), r));
+                            }
+                        }
+                        Deco::Diagram { at, block, size, ref msg, dim } => {
+                            let top = rect_of(at).top() + live::DIAGRAM_PAD;
+                            let x = left + ((col - size[0]) / 2.0).max(0.0);
+                            let r = Rect::from_min_size(Pos2::new(x, top), Vec2::new(size[0], size[1]));
+                            let card = r.expand(8.0);
+                            diagram_cards.push((card, block));
+                            let fade = |c: Color32| if dim { c.gamma_multiply(0.4) } else { c };
+                            // Diagrams are drawn on white, like Mermaid's own pages.
+                            under.push(Shape::rect_filled(card, CornerRadius::same(6), fade(Color32::WHITE)));
+                            under.push(Shape::rect_stroke(card, CornerRadius::same(6), Stroke::new(1.0, fade(p.border)), egui::StrokeKind::Inside));
+                            match (diagram_tex.get(block).copied().flatten(), msg) {
+                                (Some(tex), None) => pictures.push((tex, r)),
+                                (_, m) => notes.push((r, m.clone().unwrap_or_default(), fade(Color32::from_gray(110)))),
                             }
                         }
                         Deco::Rule { at, dim } => {
@@ -1813,6 +1863,11 @@ impl App {
                     let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
                     ui.painter().image(tex, r, uv, Color32::WHITE);
                 }
+                for (r, text, color) in notes {
+                    let g = ui.painter().layout(text, FontId::proportional(13.0), color, (r.width() - 24.0).max(40.0));
+                    let pos = r.center() - g.rect.size() / 2.0;
+                    ui.painter().galley(pos, g, color);
+                }
                 for (pos, align, text, font, color) in over {
                     ui.painter().text(pos, align, text, font, color);
                 }
@@ -1835,6 +1890,17 @@ impl App {
                     }
                 }
 
+                // Double-click a diagram to edit its text side by side; a hint
+                // says so while the mouse is over it.
+                if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
+                    if let Some((card, block)) = diagram_cards.iter().find(|c| c.0.contains(pos)) {
+                        if o.response.response.double_clicked() {
+                            edit_diagram = Some(*block);
+                        } else {
+                            ui.painter().text(card.right_top() + Vec2::new(-10.0, 8.0), Align2::RIGHT_TOP, "Double-click to edit", FontId::proportional(11.0), Color32::from_gray(150));
+                        }
+                    }
+                }
                 // Cmd-click on a link opens it.
                 if o.response.response.clicked() && ui.input(|i| i.modifiers.command) {
                     if let Some(r) = o.cursor_range {
@@ -1875,6 +1941,11 @@ impl App {
         }
         if new_cursor.is_some() {
             ui.ctx().memory_mut(|m| m.surrender_focus(id));
+        }
+        if let Some(&(_, body, _)) = edit_diagram.and_then(|b| mermaid.get(b)) {
+            // Open the diagram's text in the source pane of the side-by-side view.
+            self.last_cursor = Some((Id::new(SOURCE_ID), body));
+            self.set_mode(Mode::Split);
         }
         if let Some(url) = open_link {
             self.follow_link(ui.ctx(), &url);
@@ -2022,6 +2093,29 @@ impl App {
         }
     }
 
+    /// The formatted view shows Mermaid blocks only as diagrams, so the
+    /// cursor never stays inside one: it moves on past the block, the way it
+    /// was going (clicking a diagram puts it just after).
+    fn step_over_diagrams(&mut self, ctx: &egui::Context, id: Id, ranges: &[(usize, usize, usize)]) {
+        if !ctx.memory(|m| m.has_focus(id)) {
+            return;
+        }
+        let Some(mut st) = egui::text_edit::TextEditState::load(ctx, id) else { return };
+        let Some(r) = st.cursor.char_range() else { return };
+        let (c, other) = (r.primary.index.0, r.secondary.index.0);
+        if c != other {
+            return; // a selection (e.g. Select All) may cover diagrams
+        }
+        let Some(&(start, _, end)) = ranges.iter().find(|&&(a, _, b)| a <= c && c <= b) else { return };
+        let len = self.text.chars().count();
+        let prev = self.last_cursor.filter(|l| l.0 == id).map(|l| l.1);
+        let going_up = prev.is_some_and(|p| p > end);
+        let to = if (going_up && start > 0) || end + 1 > len { start.saturating_sub(1) } else { end + 1 };
+        st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(to))));
+        st.store(ctx, id);
+        self.last_cursor = Some((id, to));
+    }
+
     fn after_editor(&mut self, ctx: &egui::Context, id: Id, o: &egui::text_edit::TextEditOutput) {
         if ctx.memory(|m| m.has_focus(id)) {
             self.last_editor = id;
@@ -2162,17 +2256,24 @@ impl App {
             self.panes[0].force = Some(y);
         }
         // Testing aid: MW_DEMO_CLICK=x,y clicks there (window points) at frame 20.
-        if let Some((x, y)) = std::env::var("MW_DEMO_CLICK").ok().and_then(|v| {
-            let (x, y) = v.split_once(',')?;
-            Some((x.trim().parse::<f32>().ok()?, y.trim().parse::<f32>().ok()?))
+        // (MW_DEMO_CLICK=x,y,frame clicks at that frame instead.)
+        if let Some((x, y, f)) = std::env::var("MW_DEMO_CLICK").ok().and_then(|v| {
+            let mut it = v.split(',').map(|p| p.trim().parse::<f32>().ok());
+            Some((it.next()??, it.next()??, it.next().flatten().unwrap_or(20.0) as u32))
         }) {
             let at = egui::pos2(x, y);
             let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
-            match self.frames {
-                20 => self.raw_events.push(egui::Event::PointerMoved(at)),
-                22 => self.raw_events.push(press(true)),
-                24 => self.raw_events.push(press(false)),
-                _ => {}
+            if self.frames == f {
+                self.raw_events.push(egui::Event::PointerMoved(at));
+            } else if self.frames == f + 2 {
+                self.raw_events.push(press(true));
+            } else if self.frames == f + 4 {
+                self.raw_events.push(press(false));
+            } else if std::env::var_os("MW_DEMO_DOUBLE").is_some() && self.frames == f + 5 {
+                // MW_DEMO_DOUBLE makes it a double-click.
+                self.raw_events.push(press(true));
+            } else if std::env::var_os("MW_DEMO_DOUBLE").is_some() && self.frames == f + 6 {
+                self.raw_events.push(press(false));
             }
         }
         // Testing aid: MW_DEMO_MINIMIZE minimizes the window at frame 30.
@@ -2259,6 +2360,14 @@ impl App {
         #[cfg(target_os = "macos")]
         if self.frames % 50 == 0 {
             macos_open::debug_log(&format!("frame {}", self.frames));
+        }
+        // Wait (up to about 15 s) for Mermaid diagrams still being drawn.
+        if self.frames + 1 == shot_at && self.diagrams.is_busy() && self.shot_waits < 900 {
+            self.shot_waits += 1;
+            self.frames -= 1;
+            std::thread::sleep(std::time::Duration::from_millis(16));
+            ctx.request_repaint();
+            return;
         }
         if self.frames == shot_at {
             let slot = self.shot_slot.clone();

@@ -98,7 +98,21 @@ pub struct Opts {
     pub wrap: f32,
     /// Natural sizes of images that could be loaded, by their source text.
     pub images: Arc<HashMap<String, [f32; 2]>>,
+    /// Each ```mermaid block's diagram, in document order.
+    pub diagrams: Arc<Vec<DiagramView>>,
 }
+
+/// What the formatted view shows for one Mermaid block.
+#[derive(Clone, Debug, Default)]
+pub struct DiagramView {
+    /// The drawn diagram's natural size in points, once it's ready.
+    pub size: Option<[f32; 2]>,
+    /// A note shown instead ("Drawing diagram…" or what's wrong with it).
+    pub msg: Option<String>,
+}
+
+/// Space above and below a diagram.
+pub const DIAGRAM_PAD: f32 = 14.0;
 
 #[derive(Clone, Debug)]
 pub enum Deco {
@@ -126,6 +140,9 @@ pub enum Deco {
     /// The row being edited in a too-wide table: its cells flow as text, and
     /// a box `width` wide marks it.
     TableEdit { start: usize, end: usize, width: f32, dim: bool },
+    /// A Mermaid diagram (block number `block`) drawn on the line starting at
+    /// `at`, `size` points big, or `msg` in its place.
+    Diagram { at: usize, block: usize, size: [f32; 2], msg: Option<String>, dim: bool },
     /// A picture shown on its own line (the line's first char is `at`).
     Image { at: usize, src: String, size: [f32; 2] },
     /// An emoji drawn where its :shortcode: is.
@@ -893,6 +910,8 @@ enum Kind {
     IndentCode,
     Setext(u8),
     SetextLine,
+    /// A line of a ```mermaid block shown as its diagram.
+    Diagram,
 }
 
 /// The picture source when a line holds nothing but an image
@@ -1163,6 +1182,87 @@ fn fit_columns(widths: &[f32], words: &[f32], wrap: f32) -> Option<Vec<f32>> {
     )
 }
 
+/// Which lines open, close or sit inside fenced code blocks, and each
+/// block line's language.
+fn classify_fences(lines: &[Line<'_>]) -> (Vec<Kind>, Vec<String>) {
+    let n = lines.len();
+    let mut kind = vec![Kind::Normal; n];
+    let mut langs: Vec<String> = vec![String::new(); n];
+    let mut fence: Option<(char, usize, String)> = None;
+    for i in 0..n {
+        let t = lines[i].text;
+        if let Some((fc, cnt, lang)) = &fence {
+            let tt = t.trim_start();
+            let run = tt.chars().take_while(|c| c == fc).count();
+            langs[i] = lang.clone();
+            if t.len() - tt.len() < 4 && run >= *cnt && tt[run * fc.len_utf8()..].trim().is_empty() {
+                kind[i] = Kind::FenceClose;
+                fence = None;
+            } else {
+                kind[i] = Kind::Code;
+            }
+            continue;
+        }
+        if let Some((fc, cnt, lang)) = fence_open(t) {
+            kind[i] = Kind::FenceOpen;
+            langs[i] = lang.clone();
+            fence = Some((fc, cnt, lang));
+        }
+    }
+    (kind, langs)
+}
+
+/// The text of every ```mermaid block (without its fences), in the order
+/// the formatted view numbers them.
+pub fn mermaid_blocks(text: &str) -> Vec<String> {
+    let lines = split_lines(text);
+    let (kind, langs) = classify_fences(&lines);
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        if kind[i] == Kind::FenceOpen && crate::diagram::is_mermaid(&langs[i]) {
+            let mut j = i + 1;
+            let mut body: Vec<&str> = Vec::new();
+            while j < lines.len() && kind[j] != Kind::FenceClose {
+                body.push(lines[j].text);
+                j += 1;
+            }
+            out.push(body.join("\n"));
+            i = j + 1;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Where each ```mermaid block sits, in chars: the start of its opening
+/// line, the start of its first line of diagram text, and the end of its
+/// last line (before the newline).
+pub fn mermaid_ranges(text: &str) -> Vec<(usize, usize, usize)> {
+    let lines = split_lines(text);
+    let (kind, langs) = classify_fences(&lines);
+    let n = lines.len();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < n {
+        if kind[i] == Kind::FenceOpen && crate::diagram::is_mermaid(&langs[i]) {
+            let mut j = i + 1;
+            while j < n && kind[j] != Kind::FenceClose {
+                j += 1;
+            }
+            let last = j.min(n - 1);
+            let end = lines[last].start + lines[last].text.chars().count();
+            let body = lines.get(i + 1).map_or(end, |l| l.start);
+            out.push((lines[i].start, body, end));
+            i = last + 1;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
 pub fn layout(text: &str, o: &Opts, measure: &mut Measure<'_>) -> (LayoutJob, Vec<Deco>) {
     let pal = o.pal;
     let lines = split_lines(text);
@@ -1206,29 +1306,7 @@ pub fn layout(text: &str, o: &Opts, measure: &mut Measure<'_>) -> (LayoutJob, Ve
     };
 
     // Sort lines into code fences, code, Setext headings and the rest.
-    let mut kind = vec![Kind::Normal; n];
-    let mut langs: Vec<String> = vec![String::new(); n];
-    let mut fence: Option<(char, usize, String)> = None;
-    for i in 0..n {
-        let t = lines[i].text;
-        if let Some((fc, cnt, lang)) = &fence {
-            let tt = t.trim_start();
-            let run = tt.chars().take_while(|c| c == fc).count();
-            langs[i] = lang.clone();
-            if t.len() - tt.len() < 4 && run >= *cnt && tt[run * fc.len_utf8()..].trim().is_empty() {
-                kind[i] = Kind::FenceClose;
-                fence = None;
-            } else {
-                kind[i] = Kind::Code;
-            }
-            continue;
-        }
-        if let Some((fc, cnt, lang)) = fence_open(t) {
-            kind[i] = Kind::FenceOpen;
-            langs[i] = lang.clone();
-            fence = Some((fc, cnt, lang));
-        }
-    }
+    let (mut kind, langs) = classify_fences(&lines);
     for i in 0..n {
         if kind[i] != Kind::Normal || blank(i) {
             continue;
@@ -1267,6 +1345,31 @@ pub fn layout(text: &str, o: &Opts, measure: &mut Measure<'_>) -> (LayoutJob, Ve
                     kind[i] = Kind::Setext(level);
                     kind[i + 1] = Kind::SetextLine;
                 }
+            }
+        }
+    }
+
+    // Mermaid blocks show only their diagram (their text is edited in the
+    // source or side-by-side view).
+    let mut diagram_at: Vec<Option<usize>> = vec![None; n];
+    {
+        let mut block = 0;
+        let mut i = 0;
+        while i < n {
+            if kind[i] == Kind::FenceOpen && crate::diagram::is_mermaid(&langs[i]) {
+                let mut j = i + 1;
+                while j < n && kind[j] != Kind::FenceClose {
+                    j += 1;
+                }
+                let last = j.min(n - 1);
+                for k in kind.iter_mut().take(last + 1).skip(i) {
+                    *k = Kind::Diagram;
+                }
+                diagram_at[i] = Some(block);
+                block += 1;
+                i = last + 1;
+            } else {
+                i += 1;
             }
         }
     }
@@ -1323,6 +1426,33 @@ pub fn layout(text: &str, o: &Opts, measure: &mut Measure<'_>) -> (LayoutJob, Ve
                 lo.decos.push(Deco::Code { start: code_start.take().unwrap_or(start), end: start });
                 lo.push(l, &fence_sty);
                 nl_sty = fence_sty;
+            }
+            Kind::Diagram => {
+                let s = match diagram_at[i] {
+                    Some(block) => {
+                        let v = o.diagrams.get(block).cloned().unwrap_or_default();
+                        let room = (o.wrap - 2.0 * DIAGRAM_PAD).max(40.0);
+                        let size = match v.size {
+                            Some([w, h]) if w > room => [room, h * room / w],
+                            Some(sz) => sz,
+                            None => {
+                                // Room for the note, wrapped (about 7 points a letter).
+                                let len = v.msg.as_deref().map_or(0, |m| m.chars().count()) as f32;
+                                let rows = (len * 7.0 / (room - 24.0).max(40.0)).ceil().max(1.0);
+                                [room, (rows * 18.0 + 30.0).max(56.0)]
+                            }
+                        };
+                        // The block being edited: its code box ends here.
+                        if let Some(s0) = code_start.take() {
+                            lo.decos.push(Deco::Code { start: s0, end: start });
+                        }
+                        lo.decos.push(Deco::Diagram { at: start, block, size, msg: if v.size.is_some() { None } else { v.msg.clone() }, dim });
+                        Sty { color: Color32::TRANSPARENT, size: 0.1, line_h: size[1] + 2.0 * DIAGRAM_PAD, ..base }
+                    }
+                    None => Sty { color: Color32::TRANSPARENT, size: 0.1, line_h: 1.0, ..base },
+                };
+                lo.push(l, &s);
+                nl_sty = s;
             }
             Kind::Code => {
                 match highlight::spec(&langs[i]) {
@@ -1678,7 +1808,7 @@ mod tests {
     fn opts(cursor: Option<usize>, focus: bool) -> Opts {
         let mut images = HashMap::new();
         images.insert("pic.png".to_string(), [200.0, 100.0]);
-        Opts { cursor, focus, size: 16.0, pal: pal(), wrap: 600.0, images: Arc::new(images) }
+        Opts { cursor, focus, size: 16.0, pal: pal(), wrap: 600.0, images: Arc::new(images), diagrams: Arc::new(vec![DiagramView { size: Some([300.0, 200.0]), msg: None }]) }
     }
 
     const SAMPLE: &str = "Heading One\n===========\n\nHeading Two\n---\n\n# Title {#custom-id}\n## Closed ##\n\n\
@@ -1750,6 +1880,19 @@ Footnote[^1] here.\n\n[^1]: The note.\n\nTerm\n: Definition\n\n:joy: :tada: :not
         assert_eq!(image_only("text ![a](x.jpg)"), None);
         assert_eq!(link_at("see [here](https://a.b) ok", 6).as_deref(), Some("https://a.b"));
         assert_eq!(link_at("go https://c.d now", 5).as_deref(), Some("https://c.d"));
+    }
+
+    #[test]
+    fn mermaid_blocks_show_only_their_diagram() {
+        let doc = "Intro\n\n```mermaid\nflowchart LR\n  A --> B\n```\nAfter\n";
+        assert_eq!(mermaid_ranges(doc), vec![(7, 18, 44)]);
+        // Even with the cursor inside, the text stays hidden: one diagram, no code box.
+        for cursor in [None, Some(20)] {
+            let (job, decos) = layout(doc, &opts(cursor, false), &mut |s: &str, _: &FontId| s.len() as f32 * 8.0);
+            assert_eq!(job.text, doc);
+            assert_eq!(decos.iter().filter(|d| matches!(d, Deco::Diagram { .. })).count(), 1);
+            assert!(!decos.iter().any(|d| matches!(d, Deco::Code { .. })));
+        }
     }
 
     #[test]

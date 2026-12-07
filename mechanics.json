@@ -57,6 +57,38 @@
       "group": "views",
       "value": "same line at the top of both panes",
       "estimated": true
+    },
+    {
+      "name": "Mermaid code blocks drawn as diagrams",
+      "group": "diagrams",
+      "value": "mermaid, mmd",
+      "estimated": true
+    },
+    {
+      "name": "C4 diagram kinds",
+      "group": "diagrams",
+      "value": "C4Context, C4Container, C4Component, C4Dynamic, C4Deployment",
+      "estimated": true
+    },
+    {
+      "name": "diagram drawing scale",
+      "group": "diagrams",
+      "value": 2,
+      "unit": "pixels per point",
+      "estimated": true
+    },
+    {
+      "name": "largest diagram",
+      "group": "diagrams",
+      "value": "1600 x 4000",
+      "unit": "points",
+      "estimated": true
+    },
+    {
+      "name": "diagrams in exports",
+      "group": "diagrams",
+      "value": "PDF and Word as pictures, HTML as SVG",
+      "estimated": true
     }
   ]
 }

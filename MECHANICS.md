@@ -29,3 +29,10 @@ js_app_map, not in native functions.)
 - The pane you scrolled leads; if both move at once (a window resize), the pane under the mouse leads.
 
 Decompiling was asked for again on 2026-12-07 (twice). /Applications/Typora.app was still missing each time, so these values remain estimates.
+
+## Mermaid diagrams (person's request; behaviour estimated)
+- A fenced code block whose language is `mermaid` (or `mmd`) is drawn as a diagram in the formatted view, using the merman library (Mermaid 12 syntax, no browser): flowcharts, sequence, class, state, ER, Gantt, pie, journey, mind maps, timelines, Git graphs, quadrant/XY charts, and C4 (`C4Context`, `C4Container`, `C4Component`, `C4Dynamic`, `C4Deployment`).
+- Drawn at 2× for sharp Retina display, at most 1600 × 4000 points, on a white card (Mermaid's default theme), centred; wider than the page shrinks to fit.
+- The formatted view never shows a diagram's Mermaid text, even while editing nearby: the cursor steps over the block. Double-click a diagram (the hint "Double-click to edit" shows on hover) to open the side-by-side view with its text in the source pane; the diagram redraws as you type.
+- While a diagram is being drawn: "Drawing diagram…" (or the block's previous drawing, so the page doesn't jump). A diagram with a mistake shows the first line of the error instead.
+- Exports: PDF and Word get each diagram as a picture; HTML gets it as SVG (sharp at any size).

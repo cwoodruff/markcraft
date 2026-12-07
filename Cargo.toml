@@ -1,6 +1,6 @@
 [package]
 name = "markcraft"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2024"
 description = "MarkCraft: a calm Markdown editor that formats as you write"
 license = "LicenseRef-Proprietary"
@@ -17,6 +17,7 @@ eframe = "0.37.0"
 genpdf = { version = "0.2", features = ["images"] }
 htmd = "0.6"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp", "ico"] }
+merman = { version = "0.12.2", features = ["png", "bundled-fonts", "system-fonts"] }
 printpdf = { version = "=0.3.4", default-features = false }
 pulldown-cmark = { version = "0.13", default-features = false }
 rfd = "0.18.0"

@@ -36,6 +36,7 @@ building installers locally.
 | `src/main.rs` | The window: title bar, tabs, sidebar, editors, menus' actions, settings |
 | `src/live.rs` | The formatted (live) view: Markdown styling that stays editable |
 | `src/highlight.rs` | Syntax colours for code blocks (127+ languages) |
+| `src/diagram.rs` | Mermaid diagrams (C4 too), drawn with the merman library |
 | `src/edit.rs` | Text changes behind the Paragraph and Format menus |
 | `src/menu.rs` | The commands and the native macOS menu bar |
 | `src/files.rs` | The sidebar's folder / article list |

@@ -357,8 +357,23 @@ pub fn write(md: &str, title: &str, base: Option<&Path>, path: &Path) -> Result<
 fn render(md: &str, title: &str, base: Option<&Path>, builtin: bool, out: &mut Vec<u8>) -> Result<(), String> {
     let body = body_fonts(builtin).ok_or("Couldn't find the Arial font needed for PDF export.")?;
     let mono = mono_fonts(builtin).ok_or("Couldn't find the Courier New font needed for PDF export.")?;
-    let doc: Doc = docmodel::parse(md, false);
+    let mut doc: Doc = docmodel::parse(md, false);
+    // Mermaid diagrams go in as pictures.
+    let diagrams = crate::diagram::export_dir();
+    crate::diagram::into_pictures(&mut doc.blocks, &diagrams, &mut 0);
+    let r = render_doc(&doc, title, base, body, mono, out);
+    let _ = std::fs::remove_dir_all(&diagrams);
+    r
+}
 
+fn render_doc(
+    doc: &Doc,
+    title: &str,
+    base: Option<&Path>,
+    body: genpdf::fonts::FontFamily<genpdf::fonts::FontData>,
+    mono: genpdf::fonts::FontFamily<genpdf::fonts::FontData>,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
     let mut pdf = genpdf::Document::new(body);
     let mono = pdf.add_font_family(mono);
     pdf.set_title(title);
