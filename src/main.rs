@@ -3,6 +3,8 @@
 
 mod edit;
 mod export;
+mod agent;
+mod agent_panel;
 mod default_app;
 mod diagram;
 mod docmodel;
@@ -15,6 +17,7 @@ mod macos_open;
 mod menu;
 mod paste;
 mod pdf_export;
+mod print;
 mod titlecase;
 
 use eframe::egui;
@@ -217,6 +220,8 @@ struct App {
     panes: [PaneScroll; 2],
     /// Mermaid diagrams, drawn in the background.
     diagrams: diagram::Diagrams,
+    /// The AI agent panel on the right.
+    agent: agent_panel::Panel,
     /// Frames the --screenshot picture waited for diagrams.
     shot_waits: u32,
     last_cursor: Option<(Id, usize)>,
@@ -322,6 +327,7 @@ impl App {
             scroll_to: None,
         panes: Default::default(),
         diagrams: Default::default(),
+        agent: Default::default(),
         shot_waits: 0,
             last_cursor: None,
             allow_close: false,
@@ -843,6 +849,16 @@ impl App {
                 };
                 self.flash(ctx, msg);
             }
+            Cmd::Print => {
+                // The system print dialog (pages laid out as for PDF export, always light).
+                let stem = self.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Untitled".into());
+                let base = self.path.as_ref().and_then(|p| p.parent()).map(Path::to_path_buf);
+                match print::print(&self.text, &stem, base.as_deref()) {
+                    Ok(Some(note)) => self.flash(ctx, note),
+                    Ok(None) => {}
+                    Err(e) => self.flash(ctx, format!("Printing failed: {e}")),
+                }
+            }
             Cmd::ExportPdf | Cmd::ExportDocx => {
                 let pdf = cmd == Cmd::ExportPdf;
                 let stem = self
@@ -930,6 +946,7 @@ impl App {
             Cmd::ToggleFocus => self.focus_mode = !self.focus_mode,
             Cmd::ToggleTypewriter => self.typewriter = !self.typewriter,
             Cmd::ToggleSidebar => self.sidebar = !self.sidebar,
+            Cmd::ToggleAgent => self.toggle_agent_panel(),
             Cmd::ToggleToolbar => self.toolbar = !self.toolbar,
             Cmd::ShowFiles => {
                 self.sidebar = true;
@@ -1062,6 +1079,7 @@ impl App {
             Cmd::ToggleFocus => self.focus_mode,
             Cmd::ToggleTypewriter => self.typewriter,
             Cmd::ToggleSidebar => self.sidebar,
+            Cmd::ToggleAgent => self.agent.settings.open,
             Cmd::ToggleToolbar => self.toolbar,
             Cmd::ThemeSystem => self.theme == Theme::System,
             Cmd::ThemeLight => self.theme == Theme::Light,
@@ -1354,6 +1372,16 @@ impl App {
             }
             (r, resp)
         };
+        // Assistant switch: a window with its right pane filled in.
+        let (r, resp) = icon(ui, x, "Show / hide assistant (⌘J)");
+        let b = Rect::from_center_size(r.center(), Vec2::new(12.0, 11.0));
+        let c = if self.agent.settings.open { p.accent } else { p.text };
+        ui.painter().rect_stroke(b, CornerRadius::same(1), Stroke::new(1.2, c), egui::StrokeKind::Inside);
+        ui.painter().rect_filled(Rect::from_min_max(Pos2::new(b.right() - 4.5, b.top()), b.max), CornerRadius::ZERO, c);
+        if resp.clicked() {
+            self.cmds.push(Cmd::ToggleAgent);
+        }
+        x -= 24.0;
         // Sidebar switch: a window with its left pane filled in.
         let (r, resp) = icon(ui, x, "Show / hide sidebar (⇧⌘L)");
         let b = Rect::from_center_size(r.center(), Vec2::new(12.0, 11.0));
@@ -1638,7 +1666,8 @@ impl App {
         let images = self.image_sizes(ui.ctx());
         let textures = self.image_textures();
         // Mermaid diagrams: start drawing new ones, show the finished ones.
-        let blocks = live::mermaid_blocks(&self.text);
+        // Each block with Typora's Mermaid settings (dark theme in a dark app theme).
+        let blocks: Vec<String> = live::mermaid_blocks(&self.text).iter().map(|b| diagram::with_typora_settings(b, p.dark)).collect();
         self.diagrams.update(ui.ctx(), &blocks);
         let mut diagram_tex: Vec<Option<egui::TextureId>> = Vec::new();
         let views: Vec<live::DiagramView> = blocks
@@ -1762,7 +1791,9 @@ impl App {
                             diagram_cards.push((card, block));
                             let fade = |c: Color32| if dim { c.gamma_multiply(0.4) } else { c };
                             // Diagrams are drawn on white, like Mermaid's own pages.
-                            under.push(Shape::rect_filled(card, CornerRadius::same(6), fade(Color32::WHITE)));
+                            let [dr, dg, db] = diagram::DARK_BG;
+                            let card_bg = if p.dark { Color32::from_rgb(dr, dg, db) } else { Color32::WHITE };
+                            under.push(Shape::rect_filled(card, CornerRadius::same(6), fade(card_bg)));
                             under.push(Shape::rect_stroke(card, CornerRadius::same(6), Stroke::new(1.0, fade(p.border)), egui::StrokeKind::Inside));
                             match (diagram_tex.get(block).copied().flatten(), msg) {
                                 (Some(tex), None) => pictures.push((tex, r)),
@@ -1789,7 +1820,7 @@ impl App {
                                 under.push(Shape::circle_stroke(center, 2.6, Stroke::new(1.0, c)));
                             }
                         }
-                        Deco::TableRow { start, end, ref pipes, header, dim } => {
+                        Deco::TableRow { start, end, ref pipes, header, stripe, dim } => {
                             if pipes.len() < 2 {
                                 continue;
                             }
@@ -1804,7 +1835,8 @@ impl App {
                             let (x0, x1) = (xs[0], *xs.last().unwrap());
                             let row = Rect::from_min_max(Pos2::new(x0, a.top()), Pos2::new(x1, b.bottom()));
                             let line = if dim { p.border.gamma_multiply(0.4) } else { p.line };
-                            if header {
+                            // Header and every other body row shaded, as in Typora.
+                            if header || stripe {
                                 under.push(Shape::rect_filled(row, CornerRadius::ZERO, p.sidebar));
                             }
                             under.push(Shape::hline(x0..=x1, row.top(), Stroke::new(1.0, line)));
@@ -1813,7 +1845,7 @@ impl App {
                                 under.push(Shape::vline(x, row.y_range(), Stroke::new(1.0, line)));
                             }
                         }
-                        Deco::TableGrid { at, height, ref cols, ref cells, header, dim } => {
+                        Deco::TableGrid { at, height, ref cols, ref cells, header, stripe, dim } => {
                             if cols.len() < 2 {
                                 continue;
                             }
@@ -1821,7 +1853,7 @@ impl App {
                             let (x0, x1) = (left + cols[0], left + cols[cols.len() - 1]);
                             let row = Rect::from_min_max(Pos2::new(x0, top), Pos2::new(x1, top + height));
                             let line = if dim { p.border.gamma_multiply(0.4) } else { p.line };
-                            if header {
+                            if header || stripe {
                                 under.push(Shape::rect_filled(row, CornerRadius::ZERO, p.sidebar));
                             }
                             under.push(Shape::hline(x0..=x1, row.top(), Stroke::new(1.0, line)));
@@ -2218,6 +2250,7 @@ impl App {
             (K::new(ca, Key::S), Cmd::SaveAll),
             (K::new(ca, Key::V), Cmd::PasteFormatted),
             (K::new(cs, Key::E), Cmd::ExportPdf),
+            (K::new(c, Key::P), Cmd::Print),
             (K::new(c, Key::N), Cmd::NewFile),
             (K::new(c, Key::T), Cmd::New),
             (K::new(c, Key::W), Cmd::CloseTab),
@@ -2236,6 +2269,7 @@ impl App {
             (K::new(Modifiers::NONE, Key::F8), Cmd::ToggleFocus),
             (K::new(Modifiers::NONE, Key::F9), Cmd::ToggleTypewriter),
             (K::new(cs, Key::L), Cmd::ToggleSidebar),
+            (K::new(c, Key::J), Cmd::ToggleAgent),
         ];
         for (k, cmd) in table {
             if ctx.input_mut(|i| i.consume_shortcut(&k)) {
@@ -2250,6 +2284,32 @@ impl App {
         // Testing aid: MW_DEMO_OPEN=file.md opens that file at frame 10 (like File > Open).
         if let (Ok(f), 10) = (std::env::var("MW_DEMO_OPEN"), self.frames) {
             self.open_file(ctx, Path::new(&f));
+        }
+        // Testing aids: MW_AGENT_OPEN opens the assistant panel; MW_AGENT=name
+        // picks an agent; MW_AGENT_SAY=message sends it at frame 40 (the
+        // picture then waits for the reply).
+        if self.frames == 2 {
+            if std::env::var_os("MW_AGENT_OPEN").is_some() {
+                self.agent.settings.open = true;
+            }
+            if let Ok(n) = std::env::var("MW_AGENT_RENAMING") {
+                self.agent.start_rename();
+                self.agent.renaming = Some(n);
+            }
+            if std::env::var_os("MW_AGENT_SETTINGS").is_some() {
+                self.agent.show_settings = true;
+            }
+            if std::env::var_os("MW_AGENT_AUTO_EDITS").is_some() {
+                self.agent.settings.auto_edits = true;
+            }
+            if let Ok(name) = std::env::var("MW_AGENT") {
+                if let Some(k) = self.agent.settings.agents.iter().position(|a| a.name.eq_ignore_ascii_case(&name)) {
+                    self.agent.settings.selected = k;
+                }
+            }
+        }
+        if let (Ok(msg), 40) = (std::env::var("MW_AGENT_SAY"), self.frames) {
+            self.agent_say(ctx, &msg);
         }
         // Testing aid: MW_DEMO_SCROLL=y scrolls the source pane there at frame 20.
         if let (Some(y), 20) = (std::env::var("MW_DEMO_SCROLL").ok().and_then(|v| v.parse::<f32>().ok()), self.frames) {
@@ -2362,7 +2422,7 @@ impl App {
             macos_open::debug_log(&format!("frame {}", self.frames));
         }
         // Wait (up to about 15 s) for Mermaid diagrams still being drawn.
-        if self.frames + 1 == shot_at && self.diagrams.is_busy() && self.shot_waits < 900 {
+        if self.frames + 1 == shot_at && (self.diagrams.is_busy() || self.agent_busy()) && self.shot_waits < 9000 {
             self.shot_waits += 1;
             self.frames -= 1;
             std::thread::sleep(std::time::Duration::from_millis(16));
@@ -2540,6 +2600,21 @@ impl eframe::App for App {
                 .show(ui, |ui| self.sidebar_ui(ui));
         }
 
+        self.agent_poll(&ctx);
+        if self.agent.settings.open {
+            let r = egui::Panel::right("agent")
+                .resizable(true)
+                .default_size(self.agent.settings.width)
+                .size_range(300.0..=640.0)
+                .frame(egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).inner_margin(egui::Margin::symmetric(8, 0)))
+                .show(ui, |ui| self.agent_panel_ui(ui));
+            let w = r.response.rect.width();
+            if (w - self.agent.settings.width).abs() > 1.0 && !ctx.input(|i| i.pointer.any_down()) {
+                self.agent.settings.width = w;
+                self.agent.settings.save();
+            }
+        }
+
         let mut page = Rect::NOTHING;
         egui::CentralPanel::no_frame().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| {
             page = ui.max_rect();
@@ -2681,6 +2756,15 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
+    // Testing aid: --print-test IN.md
+    if let Some(k) = all.iter().position(|a| a == "--print-test") {
+        std::process::exit(print::cli_test(Path::new(all.get(k + 1).map_or("", |s| s.as_str()))));
+    }
+    // Testing aid: --agent-test "<agent name>" "<message>"
+    if let Some(k) = all.iter().position(|a| a == "--agent-test") {
+        let code = agent::cli_test(all.get(k + 1).map_or("", |s| s.as_str()), all.get(k + 2).map_or("Hello", |s| s.as_str()));
+        std::process::exit(code);
+    }
     let mut args = std::env::args().skip(1);
     let mut shot = None;
     let mut file = None;
@@ -2698,6 +2782,8 @@ fn main() -> eframe::Result {
         }
     }
 
+    // A screenshot check mustn't touch the person's saved assistant sessions.
+    agent::NO_SAVE.store(shot.is_some(), std::sync::atomic::Ordering::Relaxed);
     let mut vp = egui::ViewportBuilder::default()
         .with_title("MarkCraft")
         .with_app_id("markcraft")

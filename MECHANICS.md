@@ -1,38 +1,68 @@
 # Mechanics sheet
 
-The original program wasn't on this computer when it was studied
-(/Applications/Typora.app was missing), so nothing here comes from its code:
-every value is **estimated** from the person's pictures and requests.
-
-Decompiling was tried again on 2026-12-07: opening /Applications/Typora.app
-failed with "not found", and nowhere else on the computer has it. The person
-chose to keep these estimates instead of reinstalling it. (Typora is an
-Electron app, so its table rules would be in its JavaScript and CSS, read with
-js_app_map, not in native functions.)
+Read from Typora 1.14.18 (`/Applications/Typora.app`, studied 2026-12-07). On the Mac,
+Typora is a native program (`Contents/MacOS/Typora`, Objective-C) around a web editor
+(`Contents/Resources/TypeMark`: its scripts and styles). Values marked **estimated**
+were looked for there and not found, or belong to features the original doesn't have.
 
 ## Editing
-- Every view can be edited: formatted, source, side by side, focus, typewriter (estimated).
-- File menu has "Open Folder…" (person's request).
+- Every view can be edited: formatted, source, side by side, focus, typewriter (person's request; Typora has no side-by-side view).
+- **File ▸ Open Folder…** opens a folder in the sidebar. Source: `-[ControllerCommands openFolder:]` at 0x10000c254 and `-[TyWindowController(Files) openFolder:]` at 0x1000803a4 — the front window opens the folder (`controller.openFolder`, string at 0x1000a27ee); with no window, a new one is made first. MarkCraft has one window, so it always opens there. The sidebar footer shows the folder's name, or "Open Folder..." when none is open (`TypeMark/appsrc/window/frame.js`).
 
 ## Tables in the formatted view
-- A table whose rows fit on one line each is drawn as a one-line grid (cells padded to the widest cell).
-- A table too wide for the page is drawn as a grid whose cells wrap inside their columns (estimated, like a web browser):
-  - each column first gets its widest word (capped at 35% of the page so a long web address can break),
-  - the room left is shared in proportion to how much more each column's longest text needs;
-  - cell side padding 13 pt, cell line height 1.5× the font size, top and bottom padding 0.5× the font size;
-  - header row bold on the sidebar colour; column alignment (`:---`, `:---:`, `---:`) is kept.
-- Clicking a cell puts the cursor on that character; the row being edited then shows as text with its `|` marks, outlined, and goes back into the grid when the cursor leaves it.
+Source: Typora's default theme `TypeMark/style/themes/github.css` lines 211–243 and `style/base.css`.
+- `table { width: 100% }` (base.css): every table spans the text column. A table that fits gets the spare width shared among its columns in proportion to their widths (a few points are kept spare so a row never wraps).
+- Cell padding `6px 13px` (github.css `table th`, `table td`): 13 pt left and right, 6 pt above and below.
+- Line height 1.6 (github.css `body { line-height: 1.6 }`, 16 px text), bold header (`table th { font-weight: bold }`).
+- The header and every other body row are shaded (`table tr:nth-child(2n), thead { background-color: #f8f8f8 }`); borders 1 px (`#dfe2e5`, drawn in MarkCraft's own line colour so they suit its themes).
+- Narrowest column 32 pt (`table.md-table td { min-width: 32px }`, base.css).
+- Column alignment (`:---`, `:---:`, `---:`) is kept.
+- A table too wide for the page: cells wrap inside their columns, as the browser engine does for Typora (`word-break: initial`): each column first gets its widest word (plus a little room, capped at 35% of the page so a long web address can break), then the room left is shared by how much more each column's longest text needs (**estimated**: this is the web engine's own rule, not in Typora's files).
+- Clicking a cell puts the cursor on that character; the row being edited shows as text with its `|` marks, outlined, until the cursor leaves it (**estimated**: Typora edits cells in place).
 
-## Side-by-side view scrolling (estimated)
+## Side-by-side view scrolling (estimated: Typora has no side-by-side view)
 - Scrolling either pane moves the other so the same line of the document is at its top, including how far into that line (the formatted pane's lines are taller, so this is matched line by line, not by percentage).
 - At the very bottom of one pane, the other goes to its bottom too.
 - The pane you scrolled leads; if both move at once (a window resize), the pane under the mouse leads.
 
-Decompiling was asked for again on 2026-12-07 (twice). /Applications/Typora.app was still missing each time, so these values remain estimates.
 
-## Mermaid diagrams (person's request; behaviour estimated)
+## Mermaid diagrams (person's request)
+Typora draws them with mermaid.js (`TypeMark/lib/diagram/mermaid.min.js`); MarkCraft uses the merman library with **Typora's own settings**, from the options it passes to `mermaidAPI.initialize` (`TypeMark/appsrc/window/frame.js`, function built from the theme's CSS variables):
+- `theme`: the theme's `--mermaid-theme`, else "base" with colours from `--node-fill` etc., else "default"; the Night theme uses "dark". MarkCraft: "default" in its light themes, "dark" in its dark theme, drawn on `#363B40` (Night's `--bg-color`).
+- `fontFamily: "sans-serif"`, `securityLevel: "strict"`.
+- `flowchart: { htmlLabels: true, useMaxWidth: true }` (fits the width), `sequence: { useMaxWidth: false, diagramMarginX: 8, diagramMarginY: 8, boxMargin: 8 }`, `gantt: { leftPadding: 75, rightPadding: 20 }`.
+- Diagrams are centred (`.mermaid-svg { margin: auto }`) and never wider than the page (`[lang=mermaid] svg { max-width: 100%; height: auto }`, base.css).
+- A block's own `%%{init}%%` comes after these and wins.
+
 - A fenced code block whose language is `mermaid` (or `mmd`) is drawn as a diagram in the formatted view, using the merman library (Mermaid 12 syntax, no browser): flowcharts, sequence, class, state, ER, Gantt, pie, journey, mind maps, timelines, Git graphs, quadrant/XY charts, and C4 (`C4Context`, `C4Container`, `C4Component`, `C4Dynamic`, `C4Deployment`).
 - Drawn at 2× for sharp Retina display, at most 1600 × 4000 points, on a white card (Mermaid's default theme), centred; wider than the page shrinks to fit.
 - The formatted view never shows a diagram's Mermaid text, even while editing nearby: the cursor steps over the block. Double-click a diagram (the hint "Double-click to edit" shows on hover) to open the side-by-side view with its text in the source pane; the diagram redraws as you type.
 - While a diagram is being drawn: "Drawing diagram…" (or the block's previous drawing, so the page doesn't jump). A diagram with a mistake shows the first line of the error instead.
 - Exports: PDF and Word get each diagram as a picture; HTML gets it as SVG (sharp at any size).
+
+## AI assistant panel (person's request; Typora has no assistant, so this is designed, not read)
+- A panel on the right (⌘J, View ▸ Show Assistant, or the title-bar switch at the far right), 300–640 points wide, remembered between launches (with the settings below) in `agents.json` beside the app's other settings.
+- Agents: **Claude Code** and **GitHub Copilot** over ACP (Agent Client Protocol, JSON-RPC on the agent program's stdin/stdout): `npx -y @agentclientprotocol/claude-agent-acp` and `copilot --acp`. **Ollama** (`http://localhost:11434/v1`) and **oMLX** (`http://localhost:8000/v1`) through their OpenAI-style `/chat/completions`, streamed, with tools `read_document`, `edit_document(old_text, new_text)`, `replace_document(text)`, `save_document`, `open_file(path)`. Each command or address can be changed in the panel's settings.
+- The app never holds keys: Claude Code and Copilot use their own sign-in; local servers need none.
+- ACP: the app offers file reading and writing (`fs/read_text_file`, `fs/write_text_file`); for the open document it answers with the live text (saved or not) and takes writes as edits. Copilot is told a person drives the session (`_meta.github.com/copilot.interactive = true`). Agents that change the file on disk by themselves are noticed (checked every 0.4 s during a turn) and treated the same way.
+- Each message carries the document's name and path and one of: the selection, the heading section around the cursor, or the whole document (the Send choice under the message box). Enter sends, Shift-Enter starts a new line; Stop cancels (ACP `session/cancel`).
+- **Auto-accept document edits** (off at first): on, edits go straight into the document and ⌘Z undoes them; off, each edit is a before-and-after card (removed lines red, added green, one line of context, at most 40 lines) with Accept and Reject. Rejecting a change an agent already wrote to disk puts the file back.
+- **Auto-accept commands** (off at first, with a confirmation when turned on): on, the agent's other permission questions are answered "allow once" automatically; off, each shows as a card with the agent's own choices. Claude Code and Copilot also follow their own permission settings, so commands already allowed there run without a question.
+- Local models that can't use tools answer only; thinking (`<think>…</think>` or `reasoning_content`) is folded under "Thinking".
+
+### Assistant sessions
+- Each session is its own conversation with its own agent connection (its own ACP session or local-model history). The row under the agent menu picks a session (● marks one that's working), **New** starts an empty one with the current agent, **Delete** removes the shown one and stops its agent (asking first when it has messages). There is always at least one session.
+- Sessions in the background keep running: their edits, questions and cards are handled while another session is shown.
+- A session is named after its first message (up to 40 letters) unless the person named it first. **Rename** turns the session menu into a name box, following Typora's own inline rename (its sidebar's `renameFileCommand` and `bindRename`, `TypeMark/appsrc/window/frame.js`; the native side is `-[ContextMenuCommands(Files) renameFileInLibraryView:]` at 0x10002ace4 and `-[LibraryCommands renameFile:to:]` at 0x100059190): the box opens focused with the name selected; Enter, Save or clicking elsewhere keeps the new name; Escape or Cancel keeps the old one; control characters are removed and the ends trimmed (inner spaces kept); an empty or unchanged name changes nothing. (Typora also removes `/` and `\` because its names are file names; session names keep them.) Names are saved with the sessions.
+- Sessions are kept between launches in `agent-sessions.json` beside the app's settings: their words, steps and decisions as notes. A brought-back session says so, and its agent starts fresh (it doesn't remember the earlier turns).
+
+## Printing (File ▸ Print…, ⌘P)
+Source: Typora's native print path, `-[TyWindowController(Export) printOperationWithSettings:error:]` at 0x10007571c (an `NSPrintOperation` with the system print dialog), `-[TyWindowController(Export) printSetting:]` at 0x100079c10, and the page set-up of `export.printToPDF` in `TypeMark/appsrc/window/frame.js`.
+- The system's own print dialog (macOS: AppKit's, through PDFKit's `printOperationForPrintInfo:scalingMode:autoRotate:`, pages shrunk to fit if needed). On Windows and Linux the pages open in the PDF viewer to print from there (**estimated**: Typora's Windows/Linux print path wasn't studied).
+- Paper: the print settings' paper (`NSPrintInfo.sharedPrintInfo.paperSize`); A4 (210 × 297 mm) when unknown, as Typora's `a.paper || "A4"`. Points become millimetres with Typora's own ratio, 595 pt = 210 mm (the floats at 0x1000a0a68 / 0x1000a0a70: 595, 842 and 210, 297).
+- Margins, from `+[TyExport marginFor:in:]` at 0x10002e138 (read with native_function_pseudocode and its disassembly): unless the `paper.margin` setting is "custom", `paper.marginLeft` and `paper.marginRight` (CFStrings at 0x1000d5dd8 / 0x1000d5df8) get 36 pt = 12.7 mm (NSNumber 36.0 at 0x1000e1170), and the top and bottom get 45.33 pt = 16 mm (NSNumber at 0x1000e1180). With "custom", each value is millimetres × 595 / 210 (doubles at 0x1000a0970), and a missing one is 45 pt (`mov w8, #0x42340000` at 0x10002e230). The web side is told `hidePrintPageMarginX: 1` (string at 0x1000a75de), so the text column's own side padding is dropped and the page margins are the whole side margin. MarkCraft uses the defaults: 16 mm top and bottom, 12.7 mm at the sides (it has no custom-margin setting).
+- Always printed light: Typora refuses dark themes for printing ("Sorry, current version of Typora won't print background color. So dark theme is not yet supported for printing", string at 0x1000ad9e4) and offers "Print with default theme"; MarkCraft's pages are always black on white, so a dark theme simply prints light.
+- The pages are the same layout as Export as PDF (tables, code, pictures, Mermaid diagrams), and the job is named after the document.
+
+## PDF export and printing: headings
+- Wrapped heading lines are spaced by the heading's own size: the font's line height × 1.15, about 1.3 × the type size (person's request for "a touch more space between wrapped lines of headers"; Typora's github theme uses h1 1.2, h2 1.225, h3 1.43, h4 1.4 × the size). Before, the PDF layout spaced them like 11 pt body text, so long headings looked cramped.

@@ -37,6 +37,7 @@ building installers locally.
 | `src/live.rs` | The formatted (live) view: Markdown styling that stays editable |
 | `src/highlight.rs` | Syntax colours for code blocks (127+ languages) |
 | `src/diagram.rs` | Mermaid diagrams (C4 too), drawn with the merman library |
+| `src/agent.rs`, `src/agent_panel.rs` | The AI assistant panel: Claude Code and Copilot over ACP, Ollama and oMLX over their local servers |
 | `src/edit.rs` | Text changes behind the Paragraph and Format menus |
 | `src/menu.rs` | The commands and the native macOS menu bar |
 | `src/files.rs` | The sidebar's folder / article list |

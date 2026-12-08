@@ -152,7 +152,7 @@ pub fn to_html(md: &str, title: &str) -> String {
                 i += 1;
             }
             let first = lang.split_whitespace().next().unwrap_or("");
-            match crate::diagram::is_mermaid(first).then(|| crate::diagram::svg(&code.join("\n"))) {
+            match crate::diagram::is_mermaid(first).then(|| crate::diagram::svg(&crate::diagram::with_typora_settings(&code.join("\n"), false))) {
                 // Mermaid diagrams go in as pictures (crisp at any size).
                 Some(Ok(svg)) => body += &format!("<figure class=\"mermaid\">{svg}</figure>\n"),
                 _ => body += &format!("<pre><code class=\"language-{lang}\">{}</code></pre>\n", esc(&code.join("\n"))),

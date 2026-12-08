@@ -11,14 +11,14 @@
       "name": "File menu has Open Folder",
       "group": "menus",
       "value": true,
-      "estimated": true
+      "source": "function 0x10000c254 -[ControllerCommands openFolder:]"
     },
     {
       "name": "table cell side padding",
       "group": "tables",
       "value": 13,
       "unit": "pt",
-      "estimated": true
+      "source": "TypeMark/style/themes/github.css (Typora 1.14.18) table td padding 6px 13px"
     },
     {
       "name": "wide table cells wrap inside their column",
@@ -35,16 +35,16 @@
     {
       "name": "wide table cell line height",
       "group": "tables",
-      "value": 1.5,
+      "value": 1.6,
       "unit": "x font size",
-      "estimated": true
+      "source": "TypeMark/style/themes/github.css (Typora 1.14.18) body line-height 1.6"
     },
     {
       "name": "wide table cell top and bottom padding",
       "group": "tables",
-      "value": 0.5,
-      "unit": "x font size",
-      "estimated": true
+      "value": 6,
+      "unit": "pt",
+      "source": "TypeMark/style/themes/github.css (Typora 1.14.18) table td padding 6px 13px"
     },
     {
       "name": "row being edited in a wide table",
@@ -88,6 +88,138 @@
       "name": "diagrams in exports",
       "group": "diagrams",
       "value": "PDF and Word as pictures, HTML as SVG",
+      "estimated": true
+    },
+    {
+      "name": "assistant agents",
+      "group": "assistant",
+      "value": "Claude Code (ACP), GitHub Copilot (ACP), Ollama (local), oMLX (local)",
+      "estimated": true
+    },
+    {
+      "name": "auto-accept document edits (default)",
+      "group": "assistant",
+      "value": false,
+      "estimated": true
+    },
+    {
+      "name": "auto-accept commands (default)",
+      "group": "assistant",
+      "value": false,
+      "estimated": true
+    },
+    {
+      "name": "Ollama address",
+      "group": "assistant",
+      "value": "http://localhost:11434/v1",
+      "estimated": true
+    },
+    {
+      "name": "oMLX address",
+      "group": "assistant",
+      "value": "http://localhost:8000/v1",
+      "source": "observed: oMLX answering /v1/models on this Mac"
+    },
+    {
+      "name": "assistant panel shortcut",
+      "group": "assistant",
+      "value": "Cmd+J",
+      "estimated": true
+    },
+    {
+      "name": "table width",
+      "group": "tables",
+      "value": "100% of the text column",
+      "source": "TypeMark/style/base.css table{width:100%}"
+    },
+    {
+      "name": "table header and even rows shaded",
+      "group": "tables",
+      "value": true,
+      "source": "TypeMark/style/themes/github.css (Typora 1.14.18) table tr:nth-child(2n), thead"
+    },
+    {
+      "name": "narrowest table column",
+      "group": "tables",
+      "value": 32,
+      "unit": "pt",
+      "source": "TypeMark/style/base.css table.md-table td{min-width:32px}"
+    },
+    {
+      "name": "Mermaid font",
+      "group": "diagrams",
+      "value": "sans-serif",
+      "source": "TypeMark/appsrc/window/frame.js mermaidAPI.initialize options"
+    },
+    {
+      "name": "Mermaid theme in dark app theme",
+      "group": "diagrams",
+      "value": "dark",
+      "source": "TypeMark/appsrc/window/frame.js (night -> dark)"
+    },
+    {
+      "name": "Mermaid sequence margins",
+      "group": "diagrams",
+      "value": 8,
+      "unit": "px",
+      "source": "TypeMark/appsrc/window/frame.js sequence diagramMarginX/Y, boxMargin"
+    },
+    {
+      "name": "Mermaid gantt padding left/right",
+      "group": "diagrams",
+      "value": "75 / 20",
+      "unit": "px",
+      "source": "TypeMark/appsrc/window/frame.js gantt leftPadding/rightPadding"
+    },
+    {
+      "name": "rename: Enter or clicking away keeps the name, Escape cancels",
+      "group": "assistant",
+      "value": true,
+      "source": "TypeMark/appsrc/window/frame.js bindRename"
+    },
+    {
+      "name": "rename: name cleaned by removing control characters and trimming",
+      "group": "assistant",
+      "value": true,
+      "source": "TypeMark/appsrc/window/frame.js bindRename f()"
+    },
+    {
+      "name": "print margins top/bottom",
+      "group": "printing",
+      "value": 16,
+      "unit": "mm",
+      "source": "function 0x10002e138 +[TyExport marginFor:in:], NSNumber 45.33 pt at 0x1000e1180"
+    },
+    {
+      "name": "print side margins",
+      "group": "printing",
+      "value": 12.7,
+      "unit": "mm",
+      "source": "function 0x10002e138 +[TyExport marginFor:in:], NSNumber 36.0 pt at 0x1000e1170"
+    },
+    {
+      "name": "default paper when unknown",
+      "group": "printing",
+      "value": "A4 210 x 297 mm",
+      "source": "frame.js a.paper||\"A4\"; floats at 0x1000a0a68"
+    },
+    {
+      "name": "print dialog",
+      "group": "printing",
+      "value": "system print panel (NSPrintOperation)",
+      "source": "function 0x10007571c"
+    },
+    {
+      "name": "prints dark themes light",
+      "group": "printing",
+      "value": true,
+      "source": "string at 0x1000ad9e4"
+    },
+    {
+      "name": "PDF heading line spacing",
+      "group": "export",
+      "value": 1.15,
+      "unit": "x the font's line height",
       "estimated": true
     }
   ]

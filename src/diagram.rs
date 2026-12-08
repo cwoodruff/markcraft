@@ -30,6 +30,29 @@ impl Picture {
     }
 }
 
+/// Typora's own Mermaid settings (its `mermaidAPI.initialize` options in
+/// TypeMark/appsrc/window/frame.js): sans-serif text, flowcharts fitted to
+/// the width, sequence diagrams at natural size with 8px margins, Gantt
+/// padding 75/20, and the "dark" theme with a dark app theme.
+fn typora_init(dark: bool) -> String {
+    let theme = if dark { "dark" } else { "default" };
+    format!(
+        "%%{{init: {{\"theme\": \"{theme}\", \"fontFamily\": \"sans-serif\", \"securityLevel\": \"strict\", \
+\"flowchart\": {{\"htmlLabels\": true, \"useMaxWidth\": true}}, \
+\"sequence\": {{\"useMaxWidth\": false, \"diagramMarginX\": 8, \"diagramMarginY\": 8, \"boxMargin\": 8}}, \
+\"gantt\": {{\"leftPadding\": 75, \"rightPadding\": 20}}}}}}%%\n"
+    )
+}
+
+/// The background a dark diagram is drawn on (Typora's Night theme, `--bg-color: #363B40`).
+pub const DARK_BG: [u8; 3] = [0x36, 0x3b, 0x40];
+
+/// A block's text with Typora's settings in front (the block's own
+/// `%%{init}%%`, if it has one, comes after and wins).
+pub fn with_typora_settings(source: &str, dark: bool) -> String {
+    format!("{}{source}", typora_init(dark))
+}
+
 /// Draws one Mermaid diagram (its text, without the ``` fences).
 pub fn draw(source: &str) -> Result<Picture, String> {
     let bytes = png(source)?;
@@ -53,7 +76,7 @@ pub fn into_pictures(blocks: &mut [crate::docmodel::Block], dir: &std::path::Pat
         match b {
             Block::Code { lang, text } if is_mermaid(lang) => {
                 let src = text.clone();
-                let Ok(Ok(bytes)) = std::panic::catch_unwind(move || png(&src)) else { continue };
+                let Ok(Ok(bytes)) = std::panic::catch_unwind(move || png(&with_typora_settings(&src, false))) else { continue };
                 let path = dir.join(format!("diagram-{n}.png"));
                 if std::fs::create_dir_all(dir).is_ok() && std::fs::write(&path, bytes).is_ok() {
                     *b = Block::Image { src: path.to_string_lossy().into_owned(), alt: "Diagram".into() };
@@ -86,7 +109,7 @@ fn png(source: &str) -> Result<Vec<u8>, String> {
     let mut options = RasterOptions::default()
         .with_scale(SCALE)
         .with_fit_to(RasterFitBox::contain(MAX_W, MAX_H))
-        .with_matte("white");
+        .with_matte(if source.starts_with(&typora_init(true)) { "#363b40" } else { "white" });
     if let Some(fonts) = fonts() {
         options = options.with_font_context(fonts.clone());
     }
@@ -218,6 +241,17 @@ mod tests {
         assert_eq!(n, 2, "both diagrams, the one in a quote too");
         assert!(matches!(&doc.blocks[1], crate::docmodel::Block::Image { src, .. } if std::path::Path::new(src).is_file()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn typora_settings_apply_and_dark_draws_dark() {
+        let src = "flowchart LR\n  Write --> Share";
+        let light = draw(&with_typora_settings(src, false)).expect("light");
+        let dark = draw(&with_typora_settings(src, true)).expect("dark");
+        let mean = |p: &Picture| p.rgba.chunks(4).map(|c| c[0] as u64 + c[1] as u64 + c[2] as u64).sum::<u64>() / (p.rgba.len() as u64 / 4);
+        assert!(mean(&dark) + 200 < mean(&light), "dark {} light {}", mean(&dark), mean(&light));
+        // A block's own settings still win.
+        assert!(draw(&with_typora_settings("%%{init: {\"theme\": \"forest\"}}%%\nflowchart LR\n  A --> B", false)).is_ok());
     }
 
     #[test]

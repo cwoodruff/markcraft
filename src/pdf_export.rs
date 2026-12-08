@@ -247,9 +247,18 @@ impl P<'_> {
         match b {
             Block::Heading(h, spans) => {
                 let size = [22u8, 18, 15, 13, 12, 11][(*h as usize).clamp(1, 6) - 1];
-                let st = base.bold().with_font_size(size).with_color(if *h == 6 { MUTED } else { Color::Rgb(34, 34, 34) });
+                // Wrapped heading lines get a little air: the font's own line
+                // height × HEADING_LINE_SPACING (they were set solid).
+                let st = base
+                    .bold()
+                    .with_font_size(size)
+                    .with_line_spacing(HEADING_LINE_SPACING)
+                    .with_color(if *h == 6 { MUTED } else { Color::Rgb(34, 34, 34) });
                 out.push(Break::new(0.4));
-                out.push(self.paras(spans, st, Alignment::Left));
+                // The paragraph takes its line height from the style it's
+                // given, not its words: give it the heading's (otherwise
+                // wrapped heading lines were spaced like 11 pt body text).
+                out.push(self.paras(spans, st, Alignment::Left).styled(st));
                 if *h <= 2 {
                     out.push(HRule { gap: 1.5 });
                 }
@@ -336,32 +345,77 @@ impl P<'_> {
     }
 }
 
+/// Line spacing of headings in PDFs and print: the font's own line height
+/// (about 1.15 × its size in Helvetica/Arial) × this, so about 1.3 × the size
+/// (person's request: "a touch more space between wrapped lines of headers";
+/// Typora's github theme sets h1 1.2, h2 1.225, h3 1.43, h4 1.4).
+const HEADING_LINE_SPACING: f64 = 1.15;
+
+/// A page: paper size and margins, in millimetres.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Page {
+    pub width: f64,
+    pub height: f64,
+    pub top: f64,
+    pub right: f64,
+    pub bottom: f64,
+    pub left: f64,
+}
+
+impl Page {
+    /// Export as PDF: US Letter with 20 mm margins.
+    pub const EXPORT: Page = Page { width: 215.9, height: 279.4, top: 20.0, right: 20.0, bottom: 20.0, left: 20.0 };
+
+    /// Printing, with Typora's default print margins (`+[TyExport marginFor:in:]`
+    /// at 0x10002e138, when `paper.margin` isn't "custom"):
+    /// `paper.marginLeft` and `paper.marginRight` 36 pt (NSNumber at
+    /// 0x1000e1170), top and bottom 45.33 pt = 16 mm (NSNumber at 0x1000e1180),
+    /// on the paper the print settings name. Points become millimetres with
+    /// Typora's ratio, 595 pt = 210 mm (doubles at 0x1000a0970).
+    pub fn for_print(width_mm: f64, height_mm: f64) -> Page {
+        let mm = |pt: f64| pt * 210.0 / 595.0;
+        let side = mm(36.0);
+        let top = mm(45.333_333_333_333_336);
+        Page { width: width_mm, height: height_mm, top, right: side, bottom: top, left: side }
+    }
+}
+
 /// Writes `md` as a PDF to `path`. `base` is the document's folder (for pictures).
 pub fn write(md: &str, title: &str, base: Option<&Path>, path: &Path) -> Result<(), String> {
+    write_page(md, title, base, path, Page::EXPORT)
+}
+
+/// Like [`write`], on a given page.
+pub fn write_page(md: &str, title: &str, base: Option<&Path>, path: &Path, page: Page) -> Result<(), String> {
     // Standard PDF fonts keep files small; text outside Western European
     // characters needs the real fonts embedded instead.
     let mut out = Vec::new();
-    match render(md, title, base, true, &mut out) {
+    match render_page(md, title, base, true, &mut out, page) {
         Ok(()) => {}
         Err(e) => {
             if std::env::var_os("MW_DEBUG").is_some() {
                 eprintln!("standard fonts not usable: {e}");
             }
             out.clear();
-            render(md, title, base, false, &mut out)?;
+            render_page(md, title, base, false, &mut out, page)?;
         }
     }
     std::fs::write(path, out).map_err(|e| e.to_string())
 }
 
+#[cfg(test)]
 fn render(md: &str, title: &str, base: Option<&Path>, builtin: bool, out: &mut Vec<u8>) -> Result<(), String> {
+    render_page(md, title, base, builtin, out, Page::EXPORT)
+}
+
+fn render_page(md: &str, title: &str, base: Option<&Path>, builtin: bool, out: &mut Vec<u8>, page: Page) -> Result<(), String> {
     let body = body_fonts(builtin).ok_or("Couldn't find the Arial font needed for PDF export.")?;
     let mono = mono_fonts(builtin).ok_or("Couldn't find the Courier New font needed for PDF export.")?;
     let mut doc: Doc = docmodel::parse(md, false);
     // Mermaid diagrams go in as pictures.
     let diagrams = crate::diagram::export_dir();
     crate::diagram::into_pictures(&mut doc.blocks, &diagrams, &mut 0);
-    let r = render_doc(&doc, title, base, body, mono, out);
+    let r = render_doc(&doc, title, base, body, mono, out, page);
     let _ = std::fs::remove_dir_all(&diagrams);
     r
 }
@@ -373,16 +427,17 @@ fn render_doc(
     body: genpdf::fonts::FontFamily<genpdf::fonts::FontData>,
     mono: genpdf::fonts::FontFamily<genpdf::fonts::FontData>,
     out: &mut Vec<u8>,
+    page: Page,
 ) -> Result<(), String> {
     let mut pdf = genpdf::Document::new(body);
     let mono = pdf.add_font_family(mono);
     pdf.set_title(title);
     pdf.set_minimal_conformance();
-    pdf.set_paper_size(Size::new(215.9, 279.4));
+    pdf.set_paper_size(Size::new(page.width, page.height));
     pdf.set_font_size(11);
     pdf.set_line_spacing(1.35);
     let mut deco = genpdf::SimplePageDecorator::new();
-    deco.set_margins(20);
+    deco.set_margins(genpdf::Margins::trbl(page.top, page.right, page.bottom, page.left));
     pdf.set_page_decorator(deco);
 
     let p = P { mono, base };
@@ -405,6 +460,13 @@ fn render_doc(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn print_page_uses_typoras_default_margins() {
+        let p = super::Page::for_print(210.0, 297.0);
+        assert!((p.left - 12.705).abs() < 0.01 && (p.right - p.left).abs() < 1e-9, "36 pt at the sides");
+        assert!((p.top - 16.0).abs() < 0.01 && (p.bottom - 16.0).abs() < 0.01, "16 mm above and below");
+    }
+
     #[test]
     fn builtin_font_text_uses_single_byte_winansi() {
         let mut bytes = Vec::new();

@@ -131,12 +131,13 @@ pub enum Deco {
     /// A task check box at char `at`; `bracket` is the char index of `[`.
     Check { at: usize, bracket: usize, checked: bool, dim: bool },
     /// One table row: line start/end and the char index of every `|`.
-    TableRow { start: usize, end: usize, pipes: Vec<usize>, header: bool, dim: bool },
+    /// `stripe`: an even body row, shaded like Typora's (tr:nth-child(2n)).
+    TableRow { start: usize, end: usize, pipes: Vec<usize>, header: bool, stripe: bool, dim: bool },
     /// A row of a table too wide for the page, drawn as a grid whose cells
     /// wrap inside their columns. The row's own text is hidden on a line
     /// `height` tall starting at char `at`; `cols` are the x offsets of the
     /// column borders from the text's left edge.
-    TableGrid { at: usize, height: f32, cols: Vec<f32>, cells: Vec<GridCell>, header: bool, dim: bool },
+    TableGrid { at: usize, height: f32, cols: Vec<f32>, cells: Vec<GridCell>, header: bool, stripe: bool, dim: bool },
     /// The row being edited in a too-wide table: its cells flow as text, and
     /// a box `width` wide marks it.
     TableEdit { start: usize, end: usize, width: f32, dim: bool },
@@ -168,7 +169,11 @@ pub struct GridCell {
 /// Measures how wide a piece of text is in a given font.
 pub type Measure<'a> = dyn FnMut(&str, &FontId) -> f32 + 'a;
 
+/// Table cell padding, from Typora's github theme (`th, td { padding: 6px 13px }`).
 const CELL_PAD: f32 = 13.0;
+const CELL_PAD_Y: f32 = 6.0;
+/// Narrowest column (`table.md-table td { min-width: 32px }` in Typora's base.css).
+const MIN_COL: f32 = 32.0;
 
 #[derive(Clone, Copy)]
 struct Sty {
@@ -1166,7 +1171,7 @@ fn fit_columns(widths: &[f32], words: &[f32], wrap: f32) -> Option<Vec<f32>> {
     }
     let room = (wrap - pads - 4.0).max(n as f32 * 24.0);
     // A very long word (a web address) may break rather than hog the row.
-    let min: Vec<f32> = words.iter().zip(widths).map(|(w, mx)| w.min(*mx).min(room * 0.35).max(24.0)).collect();
+    let min: Vec<f32> = words.iter().zip(widths).map(|(w, mx)| (w + 6.0).min(mx + 6.0).min(room * 0.35).max(MIN_COL)).collect();
     let min_sum: f32 = min.iter().sum();
     if min_sum >= room {
         return Some(min.iter().map(|m| m * room / min_sum).collect());
@@ -1378,10 +1383,12 @@ pub fn layout(text: &str, o: &Opts, measure: &mut Measure<'_>) -> (LayoutJob, Ve
     let mut code_start: Option<usize> = None;
     let mut indent_start: Option<usize> = None;
     let mut table: Option<Table> = None;
+    let mut body_row = 0usize;
     let cell_sty = |header: bool, dim: bool| Sty {
         bold: header,
         color: if header { pal.heading } else { pal.text },
-        line_h: (o.size * 2.4).round(),
+        // Typora (github theme): cells 6px above and below, line height 1.6.
+        line_h: (o.size * 1.6 + 2.0 * CELL_PAD_Y).round(),
         dim,
         ..body
     };
@@ -1531,12 +1538,33 @@ pub fn layout(text: &str, o: &Opts, measure: &mut Measure<'_>) -> (LayoutJob, Ve
                         }
                     }
                     let grid = fit_columns(&widths, &words, o.wrap);
+                    if grid.is_none() {
+                        // Like Typora's `table { width: 100% }`: a table that fits
+                        // still spans the page, its columns sharing the room left
+                        // in proportion to their width (a little is kept spare so
+                        // the row never wraps).
+                        let n = widths.len() as f32;
+                        let used: f32 = widths.iter().map(|w| w.max(MIN_COL)).sum::<f32>() + n * 2.0 * CELL_PAD;
+                        let room = o.wrap - 8.0 - (n + 1.0) * 6.0 - used;
+                        let total: f32 = widths.iter().map(|w| w.max(MIN_COL)).sum();
+                        for w in widths.iter_mut() {
+                            *w = w.max(MIN_COL);
+                            if room > 0.0 && total > 0.0 {
+                                *w += room * *w / total;
+                            }
+                        }
+                    }
+                    body_row = 0;
                     table = Some(Table { last, widths, aligns, grid });
                 }
                 let Table { widths, aligns, grid, .. } = table.clone().unwrap_or_default();
                 let header = lines.get(i + 1).is_some_and(|nx| is_table_sep(nx.text));
                 let ts = cell_sty(header, dim);
                 let pipes = pipe_positions(l);
+                let stripe = !header && !is_table_sep(l) && {
+                    body_row += 1;
+                    body_row % 2 == 0
+                };
                 if is_table_sep(l) {
                     let s = if active {
                         Sty { color: pal.faint, line_h: (o.size * 1.5).round(), ..base }
@@ -1551,8 +1579,8 @@ pub fn layout(text: &str, o: &Opts, measure: &mut Measure<'_>) -> (LayoutJob, Ve
                     for w in fit {
                         cols.push(cols.last().copied().unwrap_or(0.0) + w + 2.0 * CELL_PAD);
                     }
-                    let pad_y = (o.size * 0.5).round();
-                    let text_sty = Sty { line_h: (o.size * 1.5).round(), ..ts };
+                    let pad_y = CELL_PAD_Y;
+                    let text_sty = Sty { line_h: (o.size * 1.6).round(), ..ts };
                     let mut cells = Vec::new();
                     let mut tallest: f32 = text_sty.line_h;
                     for (k, w) in pipes.windows(2).enumerate().take(fit.len()) {
@@ -1583,7 +1611,7 @@ pub fn layout(text: &str, o: &Opts, measure: &mut Measure<'_>) -> (LayoutJob, Ve
                     let height = tallest + 2.0 * pad_y;
                     let hid = Sty { color: Color32::TRANSPARENT, size: 0.1, line_h: height, ..ts };
                     lo.push(l, &hid);
-                    lo.decos.push(Deco::TableGrid { at: start, height, cols, cells, header, dim });
+                    lo.decos.push(Deco::TableGrid { at: start, height, cols, cells, header, stripe, dim });
                     nl_sty = hid;
                 } else {
                     // When the table is too wide, the row being edited flows as
@@ -1629,7 +1657,7 @@ pub fn layout(text: &str, o: &Opts, measure: &mut Measure<'_>) -> (LayoutJob, Ve
                         lo.decos.push(Deco::TableEdit { start, end, width, dim });
                     } else {
                         let pipe_chars = pipes.iter().map(|&p| start + l[..p].chars().count()).collect();
-                        lo.decos.push(Deco::TableRow { start, end, pipes: pipe_chars, header, dim });
+                        lo.decos.push(Deco::TableRow { start, end, pipes: pipe_chars, header, stripe, dim });
                     }
                     nl_sty = ts;
                 }
