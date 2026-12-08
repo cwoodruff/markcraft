@@ -66,3 +66,9 @@ Source: Typora's native print path, `-[TyWindowController(Export) printOperation
 
 ## PDF export and printing: headings
 - Wrapped heading lines are spaced by the heading's own size: the font's line height × 1.15, about 1.3 × the type size (person's request for "a touch more space between wrapped lines of headers"; Typora's github theme uses h1 1.2, h2 1.225, h3 1.43, h4 1.4 × the size). Before, the PDF layout spaced them like 11 pt body text, so long headings looked cramped.
+
+## Opening files (tabs)
+Source: `-[DocumentController openDocumentWithContentsOfURL:display:completionHandler:]` at 0x1000846e0 (read with native_function_pseudocode). Typora loads a file into the front window only when that window holds an empty, unchanged document; otherwise it opens a new window, and documents are identified by their full URL (so same-named files in different folders are separate documents, and an already-open file is brought forward).
+- MarkCraft's tabs stand in for Typora's windows: File ▸ Open, files opened from Finder and links to Markdown files open in a new tab unless the current tab is an empty, unchanged page; a file that's already open (same resolved location) shows its tab.
+- Clicking a file in the sidebar keeps Typora's file-list behaviour: it replaces the current tab's document unless that has unsaved changes.
+- When two open tabs have files with the same name, each tab (and the title bar) adds as much of the file's folder path as tells them apart, e.g. "README.md — client-a" / "README.md — client-b" (**estimated**: macOS shows this for Typora's windows in the window title and Window menu).

@@ -586,10 +586,11 @@ impl App {
 
     /// Title and edited-state of tab `i`.
     fn tab_info(&self, i: usize) -> (String, bool) {
+        let label = self.tab_labels().get(i).cloned();
         if i == self.active {
-            (self.doc_name(), self.dirty())
+            (label.unwrap_or_else(|| self.doc_name()), self.dirty())
         } else {
-            (self.docs[i].title(), self.docs[i].dirty())
+            (label.unwrap_or_else(|| self.docs[i].title()), self.docs[i].dirty())
         }
     }
 
@@ -717,18 +718,54 @@ impl App {
 
     /// Opens a file: switches to its tab if it's open already, reuses the
     /// current tab when it has no unsaved changes, otherwise opens a new tab.
+    /// Opens a file (File ▸ Open, Finder, links): in its own tab, like Typora,
+    /// which opens each document in a new window unless the front one is an
+    /// empty, unchanged page (`-[DocumentController openDocumentWithContentsOfURL:
+    /// display:completionHandler:]` at 0x1000846e0). Files are told apart by
+    /// their full location, so same-named files from different folders each
+    /// get a tab; a file that's already open is brought forward.
     fn open_file(&mut self, ctx: &egui::Context, p: &Path) {
-        if self.path.as_deref() == Some(p) {
+        if self.focus_open_tab(ctx, p) {
             return;
         }
-        if let Some(i) = (0..self.docs.len()).find(|&i| i != self.active && self.docs[i].path.as_deref() == Some(p)) {
-            self.switch_tab(ctx, i);
+        let empty_page = self.path.is_none() && self.text.is_empty() && !self.dirty();
+        if !empty_page {
+            self.new_tab(ctx, Doc::default());
+        }
+        self.load(p);
+    }
+
+    /// Opens a file picked in the sidebar: in the current tab unless it has
+    /// unsaved changes (Typora's file list switches the window's document).
+    fn open_file_here(&mut self, ctx: &egui::Context, p: &Path) {
+        if self.focus_open_tab(ctx, p) {
             return;
         }
         if self.dirty() {
             self.new_tab(ctx, Doc::default());
         }
         self.load(p);
+    }
+
+    /// Shows the tab that has `p` open, if one does (comparing full,
+    /// resolved locations, never just names).
+    fn focus_open_tab(&mut self, ctx: &egui::Context, p: &Path) -> bool {
+        if self.path.as_deref().is_some_and(|q| same_file(q, p)) {
+            return true;
+        }
+        if let Some(i) = (0..self.docs.len()).find(|&i| i != self.active && self.docs[i].path.as_deref().is_some_and(|q| same_file(q, p))) {
+            self.switch_tab(ctx, i);
+            return true;
+        }
+        false
+    }
+
+    /// Each tab's name; when two open files share a name, each also shows as
+    /// much of its folder as tells them apart ("README.md — docs").
+    fn tab_labels(&self) -> Vec<String> {
+        let paths: Vec<Option<PathBuf>> =
+            (0..self.docs.len()).map(|i| if i == self.active { self.path.clone() } else { self.docs[i].path.clone() }).collect();
+        disambiguate(&paths)
     }
 
     // ------------------------------------------------------------- commands
@@ -1250,7 +1287,7 @@ impl App {
             clicked = files::articles_ui(ui, &folder, self.path.as_deref(), &p, std::mem::take(&mut self.scroll_sidebar));
         });
         if let Some(f) = clicked {
-            self.open_file(ui.ctx(), &f);
+            self.open_file_here(ui.ctx(), &f);
         }
     }
 
@@ -1282,7 +1319,7 @@ impl App {
         }
         if std::fs::write(&path, "").is_ok() {
             self.rescan();
-            self.open_file(ctx, &path);
+            self.open_file_here(ctx, &path);
         }
     }
 
@@ -1354,7 +1391,7 @@ impl App {
         let name_r = ui.painter().text(
             Pos2::new(left + 18.0, cy),
             Align2::LEFT_CENTER,
-            self.doc_name(),
+            self.tab_labels().get(self.active).cloned().unwrap_or_else(|| self.doc_name()),
             FontId::new(13.0, egui::FontFamily::Name("bold".into())),
             p.heading,
         );
@@ -2649,6 +2686,53 @@ impl eframe::App for App {
     }
 }
 
+/// True when two paths name the same file (resolving links and `..`).
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a == b,
+    }
+}
+
+/// Tab names for these documents: the file name, plus the end of its folder
+/// path when another open file has the same name — as many folders as it
+/// takes to tell them apart.
+fn disambiguate(paths: &[Option<PathBuf>]) -> Vec<String> {
+    let name = |p: &Option<PathBuf>| {
+        p.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Untitled".into())
+    };
+    let folders = |p: &PathBuf| -> Vec<String> {
+        p.parent().map(|d| d.components().rev().map(|c| c.as_os_str().to_string_lossy().to_string()).collect()).unwrap_or_default()
+    };
+    paths
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let n = name(p);
+            let Some(me) = p else { return n };
+            let twins: Vec<&PathBuf> = paths
+                .iter()
+                .enumerate()
+                .filter(|(j, q)| *j != i && name(q).eq_ignore_ascii_case(&n))
+                .filter_map(|(_, q)| q.as_ref())
+                .filter(|q| *q != me)
+                .collect();
+            if twins.is_empty() {
+                return n;
+            }
+            let mine = folders(me);
+            let others: Vec<Vec<String>> = twins.iter().map(|q| folders(q)).collect();
+            // The fewest trailing folders that differ from every twin's.
+            let mut k = 1;
+            while k < mine.len() && others.iter().any(|o| o.len() >= k && o[..k] == mine[..k]) {
+                k += 1;
+            }
+            let shown: Vec<&str> = mine[..k.min(mine.len())].iter().rev().map(|s| s.trim_start_matches('/')).filter(|s| !s.is_empty()).collect();
+            if shown.is_empty() { n } else { format!("{n} — {}", shown.join("/")) }
+        })
+        .collect()
+}
+
 /// How one pane of the side-by-side view is scrolled.
 #[derive(Default)]
 struct PaneScroll {
@@ -2841,6 +2925,15 @@ mod tests {
         egui::text_edit::TextEditState::load(ctx, id)
             .and_then(|s| s.cursor.char_range())
             .map(|r| (r.secondary.index.0, r.primary.index.0))
+    }
+
+    #[test]
+    fn same_named_files_in_different_folders_get_told_apart() {
+        let p = |s: &str| Some(PathBuf::from(s));
+        let labels = disambiguate(&[p("/a/docs/README.md"), p("/b/docs/README.md"), p("/a/notes.md"), None, p("/c/site/README.md")]);
+        assert_eq!(labels, ["README.md — a/docs", "README.md — b/docs", "notes.md", "Untitled", "README.md — site"]);
+        assert_eq!(disambiguate(&[p("/x/one.md"), p("/y/one.md")]), ["one.md — x", "one.md — y"]);
+        assert_eq!(disambiguate(&[p("/x/solo.md")]), ["solo.md"]);
     }
 
     #[test]
