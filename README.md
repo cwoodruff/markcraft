@@ -1,33 +1,133 @@
 # MarkCraft
 
-A calm Markdown editor that formats as you write. Edit in the formatted view,
-Source Code Mode or side by side; browse a folder of articles in the sidebar;
-export to PDF, Word and HTML. Built in Rust with eframe/egui.
+**An AI-enhanced Markdown editor that formats as you write.**
 
-## Build and run
+![MarkCraft 1.1.0: the AI assistant proposing a change as a before-and-after card with Accept and Reject](marketing/markcraft-1.1.0-featured.png)
 
-You need Rust (from https://rustup.rs). Then, in this folder:
+MarkCraft is a calm, fast Markdown editor for Mac, Windows and Linux. You write
+in a clean formatted view where headings, lists, tables and code blocks look
+finished as you type, and the Markdown underneath stays plain text you own. When
+you want the raw text, switch to source mode, or put both side by side and they
+scroll together.
+
+It's built for real documents: a sidebar shows a whole folder of articles with
+previews, tables wrap neatly however wide they are, Mermaid diagrams (C4
+included) draw right in the page, and you can export to PDF, Word and HTML or
+print. An optional AI assistant sits beside your document and works with the
+agents you already use (Claude Code, GitHub Copilot, and local models in Ollama
+or oMLX), and it asks before it changes anything.
+
+MarkCraft is written in Rust with [eframe/egui](https://github.com/emilk/egui).
+It's free and needs no account; the app never stores an AI key.
+
+## Get the latest release
+
+**Download the newest installers from the repository's
+[Releases page](https://github.com/cwoodruff/markcraft/releases/latest).**
+Each release has:
+
+| Platform | Installer |
+| --- | --- |
+| macOS (Apple Silicon and Intel) | `MarkCraft-<version>-macOS.dmg` |
+| Windows 10 / 11 | `MarkCraft-<version>-Windows-Setup.exe` |
+| Debian, Ubuntu and similar (x86_64) | `markcraft_<version>-1_amd64.deb` |
+| Other Linux (x86_64) | `MarkCraft-<version>-Linux-x86_64.tar.gz` |
+
+[INSTALLERS.md](INSTALLERS.md) walks through installing on each system, including
+the one-time "Open Anyway" step macOS asks for.
+
+## What it does
+
+- **Write in the formatted view, source mode or side by side.** Every view is
+  editable; in side by side the two panes keep the same line at the top.
+- **A folder in the sidebar.** File ▸ Open Folder shows every Markdown file as a
+  title and a short preview; an outline of the current document is one click away.
+- **Tabs.** Open as many documents as you like, including files with the same
+  name from different folders (each tab then shows its folder).
+- **Tables that read well.** Full-width tables with shaded rows; long cells wrap
+  inside their column instead of breaking the grid.
+- **Diagrams.** Mermaid code blocks become diagrams: flowcharts, sequence, class,
+  state, ER, Gantt, mind maps and the C4 model (Context, Container, Component,
+  Dynamic, Deployment). Double-click a diagram to edit its text side by side.
+- **Code blocks** highlighted in 127+ languages.
+- **Paste that keeps formatting** from web pages, Word and Google Docs, turned
+  into clean Markdown (or Paste and Match Style for plain text).
+- **Capitalize Title** in APA, AP, Chicago, MLA, AMA, Bluebook or New York Times style.
+- **Focus and typewriter modes**, and System, Light, Paper and Dark themes.
+- **Export and print.** PDF, Word (.docx) and HTML export, with diagrams
+  included; File ▸ Print uses the system print dialog.
+- **AI assistant (optional).** A panel on the right (⌘J) for Claude Code and
+  GitHub Copilot (through the Agent Client Protocol) and local models in Ollama
+  and oMLX. Send it your selection, the current section or the whole document.
+  Two switches decide how much it can do alone, both off at first:
+  *auto-accept document edits* (otherwise each change is a before-and-after card
+  with Accept and Reject) and *auto-accept commands*. Keep several sessions, name
+  them, and pick up where you left off.
+
+## Releases
+
+The newest release is always on the
+[Releases page](https://github.com/cwoodruff/markcraft/releases/latest).
+
+### Since 1.1.0 (not released yet)
+- Open files with the same name from different folders: File ▸ Open, Finder and
+  links open a new tab, and tabs with the same name show their folder.
+- The assistant panel shows file paths as short names, so your folders don't
+  appear in its steps (or in screenshots of it).
+
+### 1.1.0
+- New AI assistant panel (⌘J) for Claude Code, GitHub Copilot, Ollama and oMLX,
+  with replies as they're written, the agent's plan and steps, and a Stop button.
+- Two settings: auto-accept document edits and auto-accept commands, both off by
+  default; edits otherwise wait as before-and-after cards with Accept and Reject.
+- Assistant sessions: start new ones, switch between them, rename and delete
+  them; they're kept between launches.
+- Printing with File ▸ Print (⌘P) through the system print dialog, on the paper
+  your printer uses.
+- Tables now span the page with shaded alternate rows and roomier cells.
+- Diagrams follow the theme (a dark diagram theme in the Dark theme) and use
+  cleaner spacing.
+- Long headings in PDFs get proper space between their lines.
+
+### 1.0.3
+- Mermaid diagrams, including the C4 model, are drawn in the formatted view.
+- The formatted view shows only the diagram; double-click it to edit its text in
+  the side-by-side view, where it redraws as you type.
+- PDF and Word exports include diagrams as pictures; HTML export includes them as
+  sharp vector images.
+
+### 1.0.2
+- In the side-by-side view, scrolling either pane keeps the other on the same line.
+
+### 1.0.1
+- Wide tables wrap their text inside each column instead of running off the page.
+- Updated PDF and ZIP libraries with security fixes.
+
+### 1.0.0
+- First release: the formatted, source and side-by-side views (all editable),
+  focus and typewriter modes, and four themes.
+- A sidebar with a folder of articles and a document outline; File ▸ Open Folder.
+- Tabs, syntax-highlighted code blocks, paste that keeps formatting, and
+  Capitalize Title.
+- Export to PDF, Word and HTML.
+- Installers for macOS, Windows and Linux, and "Make MarkCraft the Default for
+  Markdown" on the Mac.
+
+## Build it yourself
+
+You need Rust 1.95 or later (from https://rustup.rs). Then, in this folder:
 
 ```
 cargo run --release
 ```
 
-`cargo test` runs the self-checks.
+`cargo test` runs the self-checks. To build the installers yourself, see
+[INSTALLERS.md](INSTALLERS.md).
 
-## Installers
-
-The first release, [MarkCraft 1.0.0](https://github.com/cwoodruff/markcraft/releases/tag/v1.0.0),
-includes these installers:
-
-| Platform | Installer |
-| --- | --- |
-| macOS (Apple Silicon and Intel) | [MarkCraft-1.0.0-macOS.dmg](https://github.com/cwoodruff/markcraft/releases/download/v1.0.0/MarkCraft-1.0.0-macOS.dmg) |
-| Windows 10 / 11 | [MarkCraft-1.0.0-Windows-Setup.exe](https://github.com/cwoodruff/markcraft/releases/download/v1.0.0/MarkCraft-1.0.0-Windows-Setup.exe) |
-| Debian, Ubuntu and similar (x86_64) | [markcraft_1.0.0-1_amd64.deb](https://github.com/cwoodruff/markcraft/releases/download/v1.0.0/markcraft_1.0.0-1_amd64.deb) |
-| Other Linux (x86_64) | [MarkCraft-1.0.0-Linux-x86_64.tar.gz](https://github.com/cwoodruff/markcraft/releases/download/v1.0.0/MarkCraft-1.0.0-Linux-x86_64.tar.gz) |
-
-See [INSTALLERS.md](INSTALLERS.md) for installation instructions and details on
-building installers locally.
+The assistant is optional and uses the agents you install yourself: Claude Code
+through `npx @agentclientprotocol/claude-agent-acp`, GitHub Copilot through
+`copilot --acp`, or a local [Ollama](https://ollama.com) or oMLX server. Each
+signs itself in; MarkCraft never sees a key.
 
 ## What's where
 
@@ -38,6 +138,7 @@ building installers locally.
 | `src/highlight.rs` | Syntax colours for code blocks (127+ languages) |
 | `src/diagram.rs` | Mermaid diagrams (C4 too), drawn with the merman library |
 | `src/agent.rs`, `src/agent_panel.rs` | The AI assistant panel: Claude Code and Copilot over ACP, Ollama and oMLX over their local servers |
+| `src/print.rs` | File ▸ Print through the system print dialog |
 | `src/edit.rs` | Text changes behind the Paragraph and Format menus |
 | `src/menu.rs` | The commands and the native macOS menu bar |
 | `src/files.rs` | The sidebar's folder / article list |
@@ -48,6 +149,7 @@ building installers locally.
 | `vendor/genpdf` | A copy of genpdf with PDF encoding and dependency compatibility fixes |
 | `vendor/printpdf` | A copy of printpdf 0.3.4 adapted to use a current lopdf |
 | `assets/` | The app icon in every size (`cargo run --example make_icon` redraws it) |
+| `marketing/` | Release images, e.g. the 1200 × 630 featured image (`cargo run --release --example feature_image -- SCREENSHOT.png OUT.png "Headline" "Subtitle" "Footer" "Tagline"` makes one from a `--screenshot` picture) |
 | `packaging/` | Mac, Windows and Linux installer files |
 | `tools/copy-source.sh` | Copies this source code to another folder |
 | `tools/update-github.sh` | Copies it to `~/Git/markcraft`, commits and pushes to GitHub (`--release` also publishes installers) |

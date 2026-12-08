@@ -535,6 +535,18 @@ impl App {
     fn agent_event(&mut self, ctx: &egui::Context, e: Ev) {
         let auto_edits = self.agent.settings.auto_edits;
         let auto_commands = self.agent.settings.auto_commands;
+        // Step and question titles name files by their full path; show them
+        // relative to the document's folder, and the home folder as ~.
+        let tidy = {
+            let folder = self.agent_cwd();
+            let home = std::env::var("HOME").unwrap_or_default();
+            move |t: String| tidy_paths(&t, &folder, &home)
+        };
+        let e = match e {
+            Ev::Step { id, title, status } => Ev::Step { id, title: tidy(title), status },
+            Ev::Ask { title, edit, diff, choices, reply } => Ev::Ask { title: tidy(title), edit, diff, choices, reply },
+            other => other,
+        };
         let items = &mut self.agent.items;
         match e {
             Ev::Status { connected, note } => {
@@ -1331,6 +1343,27 @@ fn diff_view(ui: &mut egui::Ui, lines: &[DiffLine], p: &crate::live::Palette) {
     }
 }
 
+/// `text` with the document's folder taken off file paths (so they read as
+/// "notes.md" or "sub/notes.md") and the home folder written as `~`.
+fn tidy_paths(text: &str, folder: &std::path::Path, home: &str) -> String {
+    let mut out = text.to_string();
+    let mut prefixes: Vec<String> = Vec::new();
+    for f in [Some(folder.to_path_buf()), folder.canonicalize().ok()].into_iter().flatten() {
+        let s = f.to_string_lossy().trim_end_matches('/').to_string();
+        if s.len() > 1 {
+            prefixes.push(format!("{s}/"));
+        }
+    }
+    prefixes.sort_by_key(|p| std::cmp::Reverse(p.len()));
+    for p in prefixes {
+        out = out.replace(&p, "");
+    }
+    if home.len() > 1 {
+        out = out.replace(&format!("{}/", home.trim_end_matches('/')), "~/");
+    }
+    out
+}
+
 /// The heading section around char `at`: from its heading to the next heading
 /// of the same or a higher level (or the whole document without headings).
 fn section_around(text: &str, at: usize) -> (usize, usize) {
@@ -1389,6 +1422,14 @@ mod tests {
         assert_eq!((p.session_list().len(), p.name.as_str(), p.settings.selected), (1, "Diagram", 0));
         p.delete_session();
         assert_eq!((p.session_list().len(), p.name.as_str()), (1, NEW_SESSION), "there's always one session");
+    }
+
+    #[test]
+    fn step_titles_show_short_paths() {
+        let f = std::path::Path::new("/Users/sam/Docs/Notes");
+        assert_eq!(tidy_paths("Editing /Users/sam/Docs/Notes/Launch.md", f, "/Users/sam"), "Editing Launch.md");
+        assert_eq!(tidy_paths("Read /Users/sam/Other/x.md", f, "/Users/sam"), "Read ~/Other/x.md");
+        assert_eq!(tidy_paths("cd \"/Users/sam/Docs/Notes\" && ls", f, "/Users/sam"), "cd \"~/Docs/Notes\" && ls");
     }
 
     #[test]
