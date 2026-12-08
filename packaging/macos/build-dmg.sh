@@ -73,7 +73,13 @@ cp -R "$APP" "$DMG_DIR/"
 # A shortcut to Applications so you can drag the app across.
 ln -s /Applications "$DMG_DIR/Applications"
 DMG="dist/MarkCraft-$VERSION-macOS.dmg"
-hdiutil create -volname "MarkCraft" -srcfolder "$DMG_DIR" -ov -format UDZO "$DMG" >/dev/null
+# Allow room for filesystem metadata and file allocation inside the image.
+SOURCE_KB=$(du -sk "$DMG_DIR" | awk '{print $1}')
+IMAGE_KB=$((SOURCE_KB * 2 + 262144))
+echo "Disk image capacity: ${IMAGE_KB} KiB (source: ${SOURCE_KB} KiB)"
+df -h "$DMG_DIR" dist
+hdiutil create -volname "MarkCraft" -srcfolder "$DMG_DIR" \
+    -size "${IMAGE_KB}k" -fs HFS+ -ov -format UDZO "$DMG"
 
 # Notarization: Apple checks the signed app, and the "ticket" it returns is
 # stapled to the disk image so Macs trust it even offline. Needs either

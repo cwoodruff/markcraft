@@ -90,15 +90,17 @@ jobs:
           security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
       - name: Build app and disk image
         env:
+          TMPDIR: ${{ runner.temp }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: bash packaging/macos/build-dmg.sh
-      # If it still fails, this shows whether disk really was the problem.
       - name: Disk usage report (on failure)
         if: failure()
         run: |
-          df -h /
+          df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+          df -i "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+          du -sh "$RUNNER_TEMP" 2>/dev/null || true
           du -sh target target/* dist 2>/dev/null || true
       - uses: actions/upload-artifact@v4
         with:
