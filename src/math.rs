@@ -1,0 +1,732 @@
+//! TeX math ($...$ inline, $$...$$ blocks) drawn as pictures, with no browser.
+//!
+//! The typesetting is MathJax 4 with its SVG output and New Computer Modern
+//! font, the same as Typora, running in the Boa JavaScript engine on one
+//! background thread ("mathjax"). The engine and the font's glyph files are
+//! inside the program (vendor/mathjax, see vendor/mathjax/build to rebuild
+//! them); nothing is fetched at run time. MathJax draws glyphs as paths, so
+//! no fonts are needed (except for characters its font lacks, like Chinese
+//! in \text{}, which use the computer's fonts). The SVG is turned into
+//! pixels with the resvg that merman already uses.
+//!
+//! The first equation takes a moment (about 0.2 s) while MathJax starts;
+//! after that each takes 1 to 20 milliseconds. MathJax uses about 110 MB of
+//! memory once started. Every function here can be called from any thread:
+//! the equations queue up for the one "mathjax" thread.
+
+use eframe::egui;
+use resvg::{tiny_skia, usvg};
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+
+/// Pixels per point the pictures are drawn at, so they stay sharp on Retina screens.
+pub const SCALE: f32 = 2.0;
+
+/// Space above a $$ block, in ems of the body text (Typora: `margin: .8em 0 0 0`).
+pub const DISPLAY_MARGIN_TOP: f32 = 0.8;
+
+/// MathJax sizes its SVG in `ex` of the text around it, so math is as tall
+/// as the body font's x-height says. The body font is Arial (x-height 0.519
+/// em) and MathJax's font has an x-height of 0.442 em, so one em of math is
+/// 1.17 ems of text.
+const MATH_EM: f32 = (1062.0 / 2048.0) / 0.442;
+
+/// Blank pixels around each picture, so slanted letters that reach past
+/// MathJax's box aren't cut off.
+const PAD: u32 = 2;
+
+/// The biggest picture drawn, in pixels per side.
+const MAX_PX: f32 = 8192.0;
+
+/// A rendered equation as RGBA pixels drawn at SCALE (2.0) pixels per point,
+/// with PAD blank pixels (1 point) on every side.
+pub struct Picture {
+    /// Size in pixels.
+    pub px: [usize; 2],
+    /// Not premultiplied, like `egui::ColorImage::from_rgba_unmultiplied` wants.
+    pub rgba: Vec<u8>,
+    /// Points from the picture's bottom edge up to the text baseline (for
+    /// lining inline math up with text).
+    pub depth: f32,
+}
+
+impl Picture {
+    /// Size in points.
+    pub fn size(&self) -> [f32; 2] {
+        [self.px[0] as f32 / SCALE, self.px[1] as f32 / SCALE]
+    }
+}
+
+/// Renders TeX (without the $ delimiters). `display` = a $$ block (centered
+/// display style) vs inline $..$. `size` = the body font size in points (16.0
+/// by default; Typora renders math at the text's font size). `color` = text
+/// colour (math must follow the theme), on a transparent background.
+/// Bad TeX (an unknown command, a missing brace) is an Err with MathJax's message.
+pub fn render(tex: &str, display: bool, size: f32, color: [u8; 3]) -> Result<Picture, String> {
+    draw(&mathjax(tex, display)?, size, color)
+}
+
+/// SVG text for HTML export: sized in `ex` (so it follows the page's font
+/// size) and drawn in `currentColor` (so it follows the text colour), the
+/// way MathJax puts it in Typora's pages.
+pub fn svg(tex: &str, display: bool) -> Result<String, String> {
+    mathjax(tex, display)
+}
+
+/// A PNG of the equation, black on transparent at SCALE pixels per point,
+/// for PDF and Word export. (`render` gives the depth below the baseline.)
+pub fn png_bytes(tex: &str, display: bool, size: f32) -> Result<Vec<u8>, String> {
+    let p = render(tex, display, size, [0, 0, 0])?;
+    let img = image::RgbaImage::from_raw(p.px[0] as u32, p.px[1] as u32, p.rgba).ok_or("The equation couldn't be drawn.")?;
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png).map_err(|e| e.to_string())?;
+    Ok(out.into_inner())
+}
+
+/// Splits a run of text into plain text and inline math, for PDF and Word
+/// export: `(true, tex)` for each `$tex$`, `(false, text)` for the rest.
+/// Typora's (and Pandoc's) rules: the opening `$` isn't followed by a space,
+/// the closing `$` isn't preceded by a space or followed by a digit (so
+/// "$5 and $10" is plain text), `\$` is a dollar sign (its backslash is
+/// dropped in the plain text), and `$$` is never inline math.
+///
+/// Note docmodel doesn't turn on pulldown-cmark's math today, so by the time
+/// text reaches it Markdown has already removed backslashes (`\$` arrives as
+/// `$`, and TeX's `\\` as `\`). Splitting the raw Markdown, or turning on
+/// `Options::ENABLE_MATH` there, avoids that.
+pub fn split_inline(text: &str) -> Vec<(bool, String)> {
+    let b = text.as_bytes();
+    let mut out: Vec<(bool, String)> = Vec::new();
+    let mut plain = String::new();
+    let (mut i, mut from) = (0, 0);
+    while i < b.len() {
+        match b[i] {
+            b'\\' if b.get(i + 1) == Some(&b'$') => {
+                plain.push_str(&text[from..i]);
+                plain.push('$');
+                i += 2;
+                from = i;
+            }
+            // Any other escaped ASCII character stays as it is.
+            b'\\' => i += if b.get(i + 1).is_some_and(u8::is_ascii) { 2 } else { 1 },
+            b'$' if b.get(i + 1) == Some(&b'$') => {
+                while b.get(i) == Some(&b'$') {
+                    i += 1;
+                }
+            }
+            b'$' => match closing_dollar(b, i + 1) {
+                Some(end) => {
+                    plain.push_str(&text[from..i]);
+                    if !plain.is_empty() {
+                        out.push((false, std::mem::take(&mut plain)));
+                    }
+                    out.push((true, text[i + 1..end].to_string()));
+                    i = end + 1;
+                    from = i;
+                }
+                None => i += 1,
+            },
+            _ => i += 1,
+        }
+    }
+    plain.push_str(&text[from..]);
+    if !plain.is_empty() {
+        out.push((false, plain));
+    }
+    out
+}
+
+/// Where the `$` closing inline math that starts at `start` is, if anywhere.
+pub(crate) fn closing_dollar(b: &[u8], start: usize) -> Option<usize> {
+    if b.get(start).is_none_or(u8::is_ascii_whitespace) {
+        return None;
+    }
+    let mut j = start;
+    while j < b.len() {
+        match b[j] {
+            b'\\' => j += 2,
+            b'$' if b.get(j + 1) == Some(&b'$') => return None,
+            b'$' if b[j - 1].is_ascii_whitespace() || b.get(j + 1).is_some_and(u8::is_ascii_digit) => j += 1,
+            b'$' => return Some(j),
+            _ => j += 1,
+        }
+    }
+    None
+}
+
+/// Part of every equation picture's file name, so exporters can tell them apart.
+pub const PICTURE_MARK: &str = "markcraft-math";
+
+/// The document with each equation swapped for a picture of it (drawn at
+/// twice its size, files named "…@2x.png" in a temporary folder), for PDF,
+/// Word, RTF and image export. Equations that can't be drawn stay as TeX.
+pub fn into_pictures(md: &str) -> String {
+    if !md.contains('$') {
+        return md.to_string();
+    }
+    let dir = std::env::temp_dir().join(format!("{PICTURE_MARK}-{}", std::process::id()));
+    crate::live::map_math(md, &mut |tex, display| {
+        let original = if display { format!("$$\n{tex}\n$$") } else { format!("${tex}$") };
+        let Ok(png) = png_bytes(tex, display, 15.0) else { return original };
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(&(tex, display), &mut h);
+        let file = dir.join(format!("{PICTURE_MARK}-{:016x}@2x.png", std::hash::Hasher::finish(&h)));
+        if std::fs::create_dir_all(&dir).is_err() || std::fs::write(&file, png).is_err() {
+            return original;
+        }
+        let alt: String = tex.chars().map(|c| if matches!(c, '[' | ']' | '\n' | '\r') { ' ' } else { c }).collect();
+        let alt = alt.replace('\\', "\\\\");
+        if display { format!("![{alt}](<{}>)", file.display()) } else { format!("![{alt}](<{}>)", file.display()) }
+    })
+}
+
+/// What the editor knows about one equation.
+pub enum State {
+    Drawing,
+    Ready { tex: egui::TextureHandle, size: [f32; 2], depth: f32 },
+    Failed(String),
+}
+
+/// An equation as drawn: its TeX, $$ or not, the font size's bits and the colour.
+type Key = (String, bool, u32, [u8; 3]);
+
+/// Equations drawn so far, plus the batch being drawn in the background.
+/// Like diagram.rs's `Diagrams`: call `update` each frame with the
+/// document's equations, then `get` each one.
+#[derive(Default)]
+pub struct Equations {
+    done: HashMap<Key, State>,
+    /// Where the background batch's pictures arrive, one by one.
+    busy: Option<mpsc::Receiver<(Key, Result<Picture, String>)>>,
+    /// Equations in that batch still to come.
+    queued: HashSet<Key>,
+    /// Each equation's latest picture (in any size or colour), shown while
+    /// it's redrawn after a theme or font size change so the page doesn't jump.
+    latest: HashMap<(String, bool), Key>,
+    size: f32,
+    color: [u8; 3],
+    made: usize,
+}
+
+/// Most equations drawn in one background batch, so new ones don't wait long behind old ones.
+const BATCH: usize = 48;
+
+impl Equations {
+    /// Collects finished pictures and starts drawing the document's other
+    /// equations (`wanted`: TeX and whether it's a $$ block) at this font
+    /// size and colour. Never waits for MathJax.
+    pub fn update(&mut self, ctx: &egui::Context, wanted: &[(String, bool)], size: f32, color: [u8; 3]) {
+        self.size = size;
+        self.color = color;
+        if let Some(rx) = &self.busy {
+            loop {
+                match rx.try_recv() {
+                    Ok((key, r)) => {
+                        self.queued.remove(&key);
+                        let st = match r {
+                            Ok(p) => {
+                                let img = egui::ColorImage::from_rgba_unmultiplied(p.px, &p.rgba);
+                                self.made += 1;
+                                let tex = ctx.load_texture(format!("math-{}", self.made), img, egui::TextureOptions::LINEAR);
+                                self.latest.insert((key.0.clone(), key.1), key.clone());
+                                State::Ready { tex, size: p.size(), depth: p.depth }
+                            }
+                            Err(e) => State::Failed(e),
+                        };
+                        self.done.insert(key, st);
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        for key in self.queued.drain() {
+                            self.done.insert(key, State::Failed("The equation couldn't be drawn.".into()));
+                        }
+                        self.busy = None;
+                        break;
+                    }
+                }
+            }
+        }
+        let key = |(tex, display): &(String, bool)| (tex.clone(), *display, size.to_bits(), color);
+        if self.busy.is_none() {
+            let mut batch: Vec<Key> = Vec::new();
+            for w in wanted {
+                let k = key(w);
+                if !self.done.contains_key(&k) && !batch.contains(&k) {
+                    batch.push(k);
+                    if batch.len() == BATCH {
+                        break;
+                    }
+                }
+            }
+            if !batch.is_empty() {
+                let (tx, rx) = mpsc::channel();
+                let c = ctx.clone();
+                self.queued = batch.iter().cloned().collect();
+                std::thread::spawn(move || {
+                    for k in batch {
+                        // A broken equation must never take the editor down with it.
+                        let r = std::panic::catch_unwind(|| render(&k.0, k.1, f32::from_bits(k.2), k.3))
+                            .unwrap_or_else(|_| Err("The equation couldn't be drawn.".into()));
+                        if tx.send((k, r)).is_err() {
+                            break;
+                        }
+                        c.request_repaint();
+                    }
+                });
+                self.busy = Some(rx);
+            }
+        }
+        // Forget equations no longer in the document (keeping some for undo).
+        if self.done.len() > wanted.len() + 256 {
+            let keep: HashSet<Key> = wanted.iter().map(key).chain(self.latest.values().cloned()).collect();
+            self.done.retain(|k, _| keep.contains(k));
+            self.latest.retain(|_, k| self.done.contains_key(k));
+        }
+    }
+
+    /// What to show for an equation at the size and colour of the last
+    /// `update`: its picture, its last picture while a new one is drawn, or
+    /// why it couldn't be drawn.
+    pub fn get(&self, tex: &str, display: bool) -> &State {
+        static DRAWING: State = State::Drawing;
+        let key = (tex.to_string(), display, self.size.to_bits(), self.color);
+        match self.done.get(&key) {
+            Some(s) => s,
+            None => self.latest.get(&(key.0, display)).and_then(|k| self.done.get(k)).unwrap_or(&DRAWING),
+        }
+    }
+
+    /// Whether equations are being drawn in the background.
+    pub fn is_busy(&self) -> bool {
+        self.busy.is_some()
+    }
+}
+
+// ---- MathJax ----
+
+/// One equation as MathJax's SVG, made on the "mathjax" thread.
+fn mathjax(tex: &str, display: bool) -> Result<String, String> {
+    if tex.trim().is_empty() {
+        return Err("The equation is empty.".into());
+    }
+    let (reply, answer) = mpsc::channel();
+    let job = Job { tex: tex.to_string(), display, reply };
+    if let Err(mpsc::SendError(job)) = worker().send(job) {
+        // The thread is gone: start a new one.
+        *WORKER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        worker().send(job).map_err(|_| "MathJax couldn't start.")?;
+    }
+    answer.recv().map_err(|_| "The equation couldn't be drawn.".to_string())?
+}
+
+struct Job {
+    tex: String,
+    display: bool,
+    reply: mpsc::Sender<Result<String, String>>,
+}
+
+static WORKER: Mutex<Option<mpsc::Sender<Job>>> = Mutex::new(None);
+
+/// The thread MathJax runs on (a JavaScript engine can't be shared between
+/// threads, so every equation queues here), started on first use.
+fn worker() -> mpsc::Sender<Job> {
+    let mut w = WORKER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(tx) = w.as_ref() {
+        return tx.clone();
+    }
+    let (tx, rx) = mpsc::channel::<Job>();
+    let started = std::thread::Builder::new()
+        .name("mathjax".into())
+        // Room for Boa to read MathJax and for deeply nested TeX.
+        .stack_size(64 << 20)
+        .spawn(move || {
+            let mut engine: Option<Engine> = None;
+            for job in rx {
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if engine.is_none() {
+                        engine = Some(Engine::new()?);
+                    }
+                    engine.as_mut().map_or(Err("MathJax couldn't start.".into()), |e| e.render(&job.tex, job.display))
+                }));
+                let r = r.unwrap_or_else(|_| {
+                    // Start MathJax afresh after a crash.
+                    engine = None;
+                    Err("The equation couldn't be drawn.".into())
+                });
+                let _ = job.reply.send(r);
+            }
+        });
+    if started.is_ok() {
+        *w = Some(tx.clone());
+    }
+    tx
+}
+
+/// MathJax, loaded into a Boa JavaScript engine.
+struct Engine {
+    js: boa_engine::Context,
+    render: boa_engine::JsObject,
+}
+
+impl Engine {
+    fn new() -> Result<Engine, String> {
+        use boa_engine::{Context, NativeFunction, Source, js_string};
+        let mut js = Context::default();
+        // Runaway TeX (a macro that calls itself) becomes an error, not a hang.
+        js.runtime_limits_mut().set_loop_iteration_limit(50_000_000);
+        js.register_global_callable(js_string!("__mc_font_file"), 1, NativeFunction::from_fn_ptr(font_file_js))
+            .map_err(|e| e.to_string())?;
+        let code = gunzip(include_bytes!("../vendor/mathjax/mathjax.js.gz")).map_err(|e| e.to_string())?;
+        js.eval(Source::from_bytes(&code)).map_err(|e| format!("MathJax couldn't start: {e}"))?;
+        let render = js
+            .global_object()
+            .get(js_string!("__mc_render"), &mut js)
+            .ok()
+            .and_then(|f| f.as_callable())
+            .ok_or("MathJax couldn't start.")?;
+        Ok(Engine { js, render })
+    }
+
+    fn render(&mut self, tex: &str, display: bool) -> Result<String, String> {
+        use boa_engine::{JsString, JsValue};
+        let args = [JsValue::from(JsString::from(tex)), JsValue::from(display)];
+        // Each try may stop to load one of the font's glyph files.
+        for _ in 0..24 {
+            let out = self.render.call(&JsValue::undefined(), &args, &mut self.js).map_err(|e| tidy_error(&e.to_string()))?;
+            let out = out.to_string(&mut self.js).map_err(|e| e.to_string())?.to_std_string_escaped();
+            if out != "\u{0}retry" {
+                return Ok(escape_attributes(&out));
+            }
+            self.js.run_jobs().map_err(|e| e.to_string())?;
+        }
+        Err("The equation couldn't be drawn.".into())
+    }
+}
+
+/// `__mc_font_file(name)` for the JavaScript side: one of the font's glyph files.
+fn font_file_js(_: &boa_engine::JsValue, args: &[boa_engine::JsValue], js: &mut boa_engine::Context) -> boa_engine::JsResult<boa_engine::JsValue> {
+    let name = match args.first() {
+        Some(v) => v.to_string(js)?.to_std_string_escaped(),
+        None => String::new(),
+    };
+    Ok(font_file(&name).map(|s| boa_engine::JsString::from(s.as_str()).into()).unwrap_or_default())
+}
+
+/// A glyph file from vendor/mathjax/fonts.bin (see vendor/mathjax/build/build.mjs for its layout).
+fn font_file(name: &str) -> Option<String> {
+    let mut b: &[u8] = include_bytes!("../vendor/mathjax/fonts.bin");
+    while b.len() > 2 {
+        let n = u16::from_le_bytes([b[0], b[1]]) as usize;
+        let key = b.get(2..2 + n)?;
+        let len = u32::from_le_bytes(b.get(2 + n..6 + n)?.try_into().ok()?) as usize;
+        let data = b.get(6 + n..6 + n + len)?;
+        if key == name.as_bytes() {
+            return gunzip(data).ok();
+        }
+        b = &b[6 + n + len..];
+    }
+    None
+}
+
+fn gunzip(data: &[u8]) -> std::io::Result<String> {
+    let mut s = String::new();
+    flate2::read::GzDecoder::new(data).read_to_string(&mut s)?;
+    Ok(s)
+}
+
+/// MathJax's SVG with `<` and `>` inside attribute values (its data-latex
+/// attributes copy the TeX, like `x < 0`) written as `&lt;` and `&gt;`, so
+/// it's valid XML.
+fn escape_attributes(svg: &str) -> String {
+    let mut out = String::with_capacity(svg.len() + 16);
+    let (mut in_tag, mut quote) = (false, None);
+    for c in svg.chars() {
+        match (c, quote) {
+            ('<', Some(_)) => out.push_str("&lt;"),
+            ('>', Some(_)) => out.push_str("&gt;"),
+            (q, Some(open)) if q == open => {
+                quote = None;
+                out.push(c);
+            }
+            ('"' | '\'', None) if in_tag => {
+                quote = Some(c);
+                out.push(c);
+            }
+            ('<', None) => {
+                in_tag = true;
+                out.push(c);
+            }
+            ('>', None) => {
+                in_tag = false;
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// MathJax's message without JavaScript's "Error: " in front.
+fn tidy_error(e: &str) -> String {
+    let e = e.trim();
+    e.strip_prefix("Error: ").unwrap_or(e).to_string()
+}
+
+// ---- Pixels ----
+
+/// Draws MathJax's SVG at `size` points per text em, in `color`.
+fn draw(svg: &str, size: f32, color: [u8; 3]) -> Result<Picture, String> {
+    // viewBox units are thousandths of an em of math; y = 0 is the baseline.
+    let [_, top, w, h] = view_box(svg).ok_or("The equation couldn't be drawn.")?;
+    let k = size * MATH_EM * SCALE / 1000.0; // pixels per unit
+    if !(k > 0.0 && k.is_finite() && w >= 0.0 && h > 0.0) {
+        return Err("The equation couldn't be drawn.".into());
+    }
+    if w * k > MAX_PX || h * k > MAX_PX {
+        return Err("The equation is too big to draw.".into());
+    }
+    let pad = PAD as f32;
+    let px = [(w * k).ceil() as u32 + 2 * PAD, (h * k).ceil() as u32 + 2 * PAD];
+    let baseline = pad + -top * k; // pixels from the top
+    let hex = format!("#{:02x}{:02x}{:02x}", color[0], color[1], color[2]);
+    let svg = with_root_size(svg, w, h).replace("currentColor", &hex);
+    let mut opt = usvg::Options::default();
+    if svg.contains("<text") {
+        // A character MathJax's font lacks is drawn as text.
+        opt.fontdb = system_fonts();
+    }
+    let tree = usvg::Tree::from_str(&svg, &opt).map_err(|e| e.to_string())?;
+    let mut pixmap = tiny_skia::Pixmap::new(px[0], px[1]).ok_or("The equation couldn't be drawn.")?;
+    resvg::render(&tree, tiny_skia::Transform::from_row(k, 0.0, 0.0, k, pad, pad), &mut pixmap.as_mut());
+    let mut rgba = Vec::with_capacity(pixmap.data().len());
+    for p in pixmap.pixels() {
+        let c = p.demultiply();
+        rgba.extend_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
+    }
+    Ok(Picture { px: [px[0] as usize, px[1] as usize], rgba, depth: (px[1] as f32 - baseline) / SCALE })
+}
+
+/// The `<svg>` tag's viewBox: [x, y, width, height].
+fn view_box(svg: &str) -> Option<[f32; 4]> {
+    let tag = &svg[..svg.find('>')?];
+    let at = tag.find("viewBox=\"")? + 9;
+    let v: Vec<f32> = tag[at..].split('"').next()?.split_whitespace().filter_map(|n| n.parse().ok()).collect();
+    v.try_into().ok()
+}
+
+/// The SVG with its outer size set to its viewBox's (MathJax gives it in
+/// `ex`, or 100% for numbered equations), so one unit is one unit.
+fn with_root_size(svg: &str, w: f32, h: f32) -> String {
+    let end = svg.find('>').unwrap_or(0);
+    let mut tag = svg[..end].to_string();
+    for (name, v) in [(" width=\"", w), (" height=\"", h)] {
+        if let Some(a) = tag.find(name) {
+            let a = a + name.len();
+            if let Some(len) = tag[a..].find('"') {
+                tag.replace_range(a..a + len, &v.to_string());
+            }
+        }
+    }
+    tag + &svg[end..]
+}
+
+/// The computer's fonts, looked up once (finding them takes a moment).
+fn system_fonts() -> Arc<usvg::fontdb::Database> {
+    static FONTS: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
+    FONTS
+        .get_or_init(|| {
+            let mut db = usvg::fontdb::Database::new();
+            db.load_system_fonts();
+            Arc::new(db)
+        })
+        .clone()
+}
+
+#[cfg(test)]
+mod tests {
+
+    #[test]
+    fn exports_include_equations() {
+        let md = "# M\n\nInline $E=mc^2$ here, price $5.\n\n$$\n\\frac{a}{b}\n$$\n\n`$code$`\n";
+        assert_eq!(crate::live::math_items(md), vec![("E=mc^2".to_string(), false), ("\\frac{a}{b}".to_string(), true)]);
+        let html = crate::export::to_html(md, "M");
+        assert!(html.contains("<span class=\"math\"><svg") && html.contains("<div class=\"math-block\"><svg"), "{html}");
+        assert!(html.contains("<code>$code$</code>") && html.contains("price $5"), "{html}");
+        let pics = into_pictures(md);
+        assert!(pics.contains("@2x.png>)") && pics.contains("`$code$`") && !pics.contains("$E=mc^2$"), "{pics}");
+        let doc = crate::docmodel::parse(md, false);
+        assert!(doc.blocks.iter().any(|b| matches!(b, crate::docmodel::Block::Image { src, .. } if src.contains(PICTURE_MARK))), "{:?}", doc.blocks);
+        if let Ok(out) = std::env::var("MW_SAVE_EXPORT") {
+            std::fs::write(format!("{out}.png"), crate::export_more::to_png(md, None).unwrap()).unwrap();
+            std::fs::write(format!("{out}.html"), html).unwrap();
+        }
+    }
+
+    use super::*;
+
+    /// Writes the picture to $MATH_DUMP/name.png when MATH_DUMP is set (to look at it).
+    fn dump(name: &str, p: &Picture) {
+        if let Ok(dir) = std::env::var("MATH_DUMP") {
+            let img = image::RgbaImage::from_raw(p.px[0] as u32, p.px[1] as u32, p.rgba.clone()).unwrap();
+            img.save(format!("{dir}/{name}.png")).unwrap();
+        }
+    }
+
+    #[test]
+    fn inline_and_display_have_sane_sizes() {
+        let inline = render("E=mc^2", false, 16.0, [0, 0, 0]).expect("inline");
+        let [w, h] = inline.size();
+        dump("inline", &inline);
+        eprintln!("E=mc^2 inline: {w}x{h} pt, depth {}", inline.depth);
+        assert!(h >= 16.0 && h <= 32.0, "inline height {h}");
+        assert!(w > 40.0 && w < 120.0, "inline width {w}");
+        assert!(inline.depth > 0.0 && inline.depth < 4.0, "depth {}", inline.depth);
+        let display = render(r"\sum_{i=1}^{n} i = \frac{n(n+1)}{2}", true, 16.0, [0, 0, 0]).expect("display");
+        dump("display", &display);
+        eprintln!("sum display: {:?} pt, depth {}", display.size(), display.depth);
+        assert!(display.size()[1] > h * 1.8, "display {:?} vs inline {h}", display.size());
+        assert!(display.depth > inline.depth + 5.0, "the limits hang below the baseline");
+        // The same sum inline puts its limits at the side, so it's shorter.
+        let small = render(r"\sum_{i=1}^{n} i = \frac{n(n+1)}{2}", false, 16.0, [0, 0, 0]).unwrap();
+        assert!(small.size()[1] < display.size()[1], "{:?} vs {:?}", small.size(), display.size());
+        // Pictures scale with the font size.
+        let big = render("E=mc^2", false, 32.0, [0, 0, 0]).unwrap();
+        assert!((big.size()[1] / h - 2.0).abs() < 0.15, "{:?}", big.size());
+        // Not blank.
+        assert!(inline.rgba.chunks(4).filter(|c| c[3] > 0).count() > 100);
+    }
+
+    #[test]
+    fn draws_every_kind_of_equation() {
+        let cases = [
+            ("pmatrix", r"\begin{pmatrix} a & b \\ c & d \end{pmatrix}", true),
+            ("bmatrix", r"A = \begin{bmatrix} 1 & 0 \\ 0 & 1 \end{bmatrix}", true),
+            ("aligned", r"\begin{aligned} f(x) &= (x+1)^2 \\ &= x^2 + 2x + 1 \end{aligned}", true),
+            ("align", r"\begin{align} a &= b + c \\ d &= e \end{align}", true),
+            ("text", r"\text{if } x > 0 \text{ then } \alpha\beta\Gamma\Omega", false),
+            ("sqrt", r"\sqrt{x^2+y^2} + \sqrt[3]{8} = x_i^2 + y_{j,k}^{n+1}", false),
+            ("mathbb", r"\mathbb{R} \subset \mathbb{C}, \mathcal{L}, \mathfrak{g}, \mathscr{F}", false),
+            ("left-right", r"\left( \frac{a}{b} \right) \left[ \int_0^\infty e^{-x^2}\,dx \right]", true),
+            ("extensions", r"\boldsymbol{v} + \color{red}{x} + \cancel{y} + \ce{H2O}", false),
+            ("arrows", r"A \xrightarrow{f} B \Longrightarrow C \mapsto D \hookrightarrow E", false),
+            ("cases", r"|x| = \begin{cases} x & x \ge 0 \\ -x & x < 0 \end{cases}", true),
+            ("tag", r"E = mc^2 \tag{1}", true),
+            ("cjk", r"\text{面积} = \pi r^2", false),
+        ];
+        for (name, tex, display) in cases {
+            let p = render(tex, display, 16.0, [0, 0, 0]).unwrap_or_else(|e| panic!("{name}: {e}"));
+            dump(name, &p);
+            assert!(p.px[0] > 20 && p.px[1] > 20, "{name} {:?}", p.px);
+            assert!(p.rgba.chunks(4).any(|c| c[3] > 200), "{name} is blank");
+        }
+        let m = render(r"\begin{pmatrix} a & b \\ c & d \end{pmatrix}", true, 16.0, [0, 0, 0]).unwrap();
+        assert!(m.size()[1] > 30.0, "two rows {:?}", m.size());
+    }
+
+    #[test]
+    fn bad_tex_is_an_error_not_a_panic() {
+        let e = render(r"\foo{x}", false, 16.0, [0, 0, 0]).err().expect("unknown command");
+        assert!(e.contains("Undefined control sequence"), "{e}");
+        let e = render(r"\frac{a}", true, 16.0, [0, 0, 0]).err().expect("missing argument");
+        assert!(e.contains("Missing argument"), "{e}");
+        assert!(render("x^{2", false, 16.0, [0, 0, 0]).is_err());
+        assert!(render(r"\begin{nope} x \end{nope}", true, 16.0, [0, 0, 0]).is_err());
+        assert!(render("  ", false, 16.0, [0, 0, 0]).is_err());
+        // A macro that never stops, and very deep nesting.
+        assert!(render(r"\def\a{\a x}\a", false, 16.0, [0, 0, 0]).is_err());
+        let deep = format!("{}x{}", "{".repeat(400), "}".repeat(400));
+        let _ = render(&deep, false, 16.0, [0, 0, 0]);
+        // MathJax still works afterwards.
+        assert!(render("x+1", false, 16.0, [0, 0, 0]).is_ok());
+    }
+
+    #[test]
+    fn colour_follows_the_argument() {
+        let teal = [0x12, 0x9a, 0x8c];
+        let p = render(r"\frac{a}{b} + \sqrt{x}", false, 16.0, teal).unwrap();
+        let inked: Vec<&[u8]> = p.rgba.chunks(4).filter(|c| c[3] > 0).collect();
+        assert!(!inked.is_empty());
+        for c in &inked {
+            // Faint edge pixels lose a little precision being un-premultiplied.
+            let off = (0..3).map(|i| (c[i] as i32 - teal[i] as i32).abs()).max().unwrap();
+            assert!(off as f32 <= 1.0 + 255.0 / c[3] as f32, "pixel {c:?}");
+        }
+        assert!(inked.iter().any(|c| c[3] == 255 && c[..3] == teal));
+        // Transparent elsewhere.
+        assert!(p.rgba.chunks(4).any(|c| c[3] == 0));
+        // \color still wins.
+        let red = render(r"\color{red}{x}", false, 16.0, teal).unwrap();
+        assert!(red.rgba.chunks(4).any(|c| c[3] == 255 && c[0] == 255 && c[1] == 0));
+    }
+
+    #[test]
+    fn svg_and_png_for_export() {
+        let s = svg("a^2+b^2=c^2", false).unwrap();
+        assert!(s.starts_with("<svg") && s.ends_with("</svg>") && s.contains("currentColor") && s.contains("ex\""));
+        let png = png_bytes(r"\frac{1}{2}", true, 16.0).unwrap();
+        let img = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert!(img.pixels().any(|p| p.0 == [0, 0, 0, 255]));
+    }
+
+    #[test]
+    fn splits_inline_math() {
+        let t = |s: &str| split_inline(s).into_iter().map(|(m, s)| if m { format!("[{s}]") } else { s }).collect::<Vec<_>>().join("|");
+        assert_eq!(t("$5 and $10"), "$5 and $10");
+        assert_eq!(t("$x$"), "[x]");
+        assert_eq!(t("Energy $E=mc^2$ is $x_1$."), "Energy |[E=mc^2]| is |[x_1]|.");
+        assert_eq!(t(r"costs \$5 or $x$"), "costs $5 or |[x]");
+        assert_eq!(t(r"\$x$"), "$x$");
+        assert_eq!(t(r"$\$5$"), r"[\$5]");
+        assert_eq!(t("$ x$ and $x $"), "$ x$ and $x $");
+        assert_eq!(t("$x$5"), "$x$5");
+        assert_eq!(t("$$x$$"), "$$x$$");
+        assert_eq!(t(r"$a \\ b$ é $y$"), r"[a \\ b]| é |[y]");
+        assert_eq!(t("no math"), "no math");
+        assert!(split_inline("").is_empty());
+    }
+
+    #[test]
+    fn twenty_inline_equations_are_quick() {
+        // Its own MathJax, so the other tests' equations don't queue in front.
+        let timing = std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let t = std::time::Instant::now();
+            let mut engine = Engine::new().unwrap();
+            let start = t.elapsed();
+            let t = std::time::Instant::now();
+            draw(&engine.render("x", false).unwrap(), 16.0, [0, 0, 0]).unwrap();
+            let first = t.elapsed();
+            let t = std::time::Instant::now();
+            for i in 0..20 {
+                let tex = format!(r"x_{{{i}}}^2 + \alpha_{i} = \frac{{{i}}}{{y+{i}}} \le \sqrt{{n_{i}}}");
+                draw(&engine.render(&tex, false).unwrap(), 16.0, [0, 0, 0]).unwrap();
+            }
+            (start, first, t.elapsed())
+        });
+        let (start, first, twenty) = timing.unwrap().join().unwrap();
+        eprintln!("MathJax start {start:?}, first equation {first:?}, 20 more inline equations {twenty:?}");
+        assert!(twenty.as_secs_f32() < 0.5, "{twenty:?}");
+    }
+
+    #[test]
+    fn equations_cache_draws_in_the_background() {
+        let ctx = egui::Context::default();
+        let mut eq = Equations::default();
+        let wanted = vec![("a+b".to_string(), false), (r"\int_0^1 x\,dx".to_string(), true), (r"\nope".to_string(), false)];
+        let t = std::time::Instant::now();
+        eq.update(&ctx, &wanted, 16.0, [0, 0, 0]);
+        assert!(t.elapsed().as_millis() < 50, "update must not wait for MathJax");
+        assert!(eq.is_busy());
+        while eq.is_busy() && t.elapsed().as_secs() < 30 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            eq.update(&ctx, &wanted, 16.0, [0, 0, 0]);
+        }
+        assert!(matches!(eq.get("a+b", false), State::Ready { size, .. } if size[1] > 10.0));
+        assert!(matches!(eq.get(r"\int_0^1 x\,dx", true), State::Ready { .. }));
+        assert!(matches!(eq.get(r"\nope", false), State::Failed(_)));
+        // A new colour redraws, showing the old picture meanwhile.
+        eq.update(&ctx, &wanted, 16.0, [255, 255, 255]);
+        assert!(matches!(eq.get("a+b", false), State::Ready { .. }));
+        assert!(matches!(eq.get("other", false), State::Drawing));
+    }
+}

@@ -107,14 +107,16 @@ fn walk(dir: &Path, depth: usize, max_depth: usize, budget: &mut usize, out: &mu
 /// The first ~200 characters of a file with Markdown marks removed.
 pub fn preview_of(path: &Path) -> String {
     use std::io::Read;
-    let mut buf = vec![0u8; 1200];
+    let mut buf = vec![0u8; 2400];
     let n = std::fs::File::open(path).and_then(|mut f| f.read(&mut buf)).unwrap_or(0);
     buf.truncate(n);
     let text = String::from_utf8_lossy(&buf);
+    // Front matter and a [toc] line aren't the article's text.
+    let text = crate::live::strip_front_matter(&text);
     let mut out = String::new();
     for line in text.lines() {
         let l = line.trim().trim_start_matches(['#', '>', '-', '*', '+', '|']).trim();
-        if l.is_empty() || l.starts_with("```") || crate::live::is_hr(line) {
+        if l.is_empty() || l.starts_with("```") || l.starts_with("$$") || crate::live::is_hr(line) || crate::live::is_toc(line) {
             continue;
         }
         let cleaned: String = l.chars().filter(|c| !matches!(c, '*' | '_' | '`' | '[' | ']' | '|')).collect();
@@ -167,7 +169,16 @@ fn wrap_lines(ui: &egui::Ui, s: &str, font: &FontId, width: f32, max: usize) -> 
 
 /// The article list. Returns the file that was clicked.
 /// With `scroll_to_current`, the open file is scrolled into view.
-pub fn articles_ui(ui: &mut egui::Ui, folder: &Folder, current: Option<&Path>, p: &Palette, scroll_to_current: bool) -> Option<PathBuf> {
+/// `mark(path)` gives a file's git mark (a letter, its colour and what it
+/// means), shown at the right of its title.
+pub fn articles_ui(
+    ui: &mut egui::Ui,
+    folder: &Folder,
+    current: Option<&Path>,
+    p: &Palette,
+    scroll_to_current: bool,
+    mark: &dyn Fn(&Path) -> Option<(&'static str, egui::Color32, &'static str)>,
+) -> Option<PathBuf> {
     let mut clicked = None;
     let title_font = FontId::new(14.0, FontFamily::Name("bold".into()));
     let ext_font = FontId::new(13.0, FontFamily::Proportional);
@@ -187,7 +198,13 @@ pub fn articles_ui(ui: &mut egui::Ui, folder: &Folder, current: Option<&Path>, p
         }
         painter.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, p.border));
         let x = rect.left() + 24.0;
-        let inner = rect.width() - 24.0 - 12.0;
+        let m = mark(&a.path);
+        let inner = rect.width() - 24.0 - if m.is_some() { 30.0 } else { 12.0 };
+        let mut tip = a.path.display().to_string();
+        if let Some((letter, color, what)) = m {
+            painter.text(Pos2::new(rect.right() - 16.0, rect.top() + 24.0), Align2::RIGHT_CENTER, letter, FontId::new(12.0, FontFamily::Name("bold".into())), color);
+            tip = format!("{tip}\n{what}");
+        }
         let ext_w = ui.ctx().fonts_mut(|f| a.ext.chars().map(|c| f.glyph_width(&ext_font, c)).sum::<f32>());
         let title = fit(ui, &a.title, &title_font, inner - ext_w - 2.0);
         let tr = painter.text(Pos2::new(x, rect.top() + 24.0), Align2::LEFT_CENTER, &title, title_font.clone(), p.heading);
@@ -205,7 +222,7 @@ pub fn articles_ui(ui: &mut egui::Ui, folder: &Folder, current: Option<&Path>, p
                 p.muted,
             );
         }
-        if resp.on_hover_text(a.path.display().to_string()).clicked() {
+        if resp.on_hover_text(tip).clicked() {
             clicked = Some(a.path.clone());
         }
     }

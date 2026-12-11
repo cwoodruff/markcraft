@@ -175,6 +175,15 @@ pub fn to_plain_text(md: &str) -> String {
 }
 
 pub fn to_html(md: &str, title: &str) -> String {
+    // YAML front matter is the document's details, not its text: left out.
+    let md = crate::live::strip_front_matter(md);
+    // Equations are set aside (as plain words the converter leaves alone)
+    // and put back as SVG at the end, like Typora's MathJax output.
+    let mut maths: Vec<(String, bool)> = Vec::new();
+    let md = &crate::live::map_math(md, &mut |tex, display| {
+        maths.push((tex.to_string(), display));
+        format!("MCMATH{}Z", maths.len() - 1)
+    });
     // Turn reference-style links [text][id] into inline ones first.
     let mut md = md.to_string();
     let defs: Vec<(String, String)> = md
@@ -331,8 +340,21 @@ pub fn to_html(md: &str, title: &str) -> String {
     if !notes.is_empty() {
         body += &format!("<hr>\n<ol class=\"footnotes\">\n{}\n</ol>\n", notes.join("\n"));
     }
+    let mut body = body;
+    for (k, (tex, display)) in maths.iter().enumerate().rev() {
+        let token = format!("MCMATH{k}Z");
+        let svg = crate::math::svg(tex, *display).map(|s| s.replace('\n', " "));
+        let (block, inline) = match svg {
+            Ok(s) => (format!("<div class=\"math-block\">{s}</div>"), format!("<span class=\"math\">{s}</span>")),
+            Err(_) => {
+                let t = esc(tex);
+                (format!("<pre class=\"math-block\">$$\n{t}\n$$</pre>"), format!("<code>${t}$</code>"))
+            }
+        };
+        body = body.replace(&format!("<p>{token}</p>"), &block).replace(&token, &inline);
+    }
     format!(
-        "<!doctype html>\n<html><head><meta charset=\"utf-8\"><title>{}</title>\n<style>\nbody{{font-family:-apple-system,Helvetica,Arial,sans-serif;max-width:820px;margin:40px auto;padding:0 30px;color:#333;line-height:1.65;font-size:16px}}\nh1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}\ncode{{background:#f3f4f4;padding:2px 4px;border-radius:3px;font-family:Menlo,monospace;font-size:.9em}}\npre{{background:#f6f8fa;padding:12px;border-radius:4px;overflow:auto}}pre code{{background:none;padding:0}}\nblockquote{{border-left:4px solid #dfe2e5;margin:0;padding:0 15px;color:#777}}\ntable{{border-collapse:collapse}}th,td{{border:1px solid #dfe2e5;padding:6px 13px}}\na{{color:#4183c4}}img{{max-width:100%}}figure.mermaid{{margin:1em 0;text-align:center}}figure.mermaid svg{{max-width:100%;height:auto}}mark{{background:#fff19c}}dt{{font-weight:bold}}dd{{margin-left:28px}}.footnotes{{font-size:.9em;color:#666}}\n</style></head><body>\n{}</body></html>\n",
+        "<!doctype html>\n<html><head><meta charset=\"utf-8\"><title>{}</title>\n<style>\nbody{{font-family:-apple-system,Helvetica,Arial,sans-serif;max-width:820px;margin:40px auto;padding:0 30px;color:#333;line-height:1.65;font-size:16px}}\nh1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}\ncode{{background:#f3f4f4;padding:2px 4px;border-radius:3px;font-family:Menlo,monospace;font-size:.9em}}\npre{{background:#f6f8fa;padding:12px;border-radius:4px;overflow:auto}}pre code{{background:none;padding:0}}\nblockquote{{border-left:4px solid #dfe2e5;margin:0;padding:0 15px;color:#777}}\ntable{{border-collapse:collapse}}th,td{{border:1px solid #dfe2e5;padding:6px 13px}}\na{{color:#4183c4}}img{{max-width:100%}}figure.mermaid{{margin:1em 0;text-align:center}}figure.mermaid svg{{max-width:100%;height:auto}}mark{{background:#fff19c}}dt{{font-weight:bold}}dd{{margin-left:28px}}.footnotes{{font-size:.9em;color:#666}}.math-block{{margin:.8em 0;text-align:center;overflow-x:auto}}\n</style></head><body>\n{}</body></html>\n",
         esc(title),
         body
     )

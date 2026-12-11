@@ -66,6 +66,8 @@ pub fn apply(text: &mut String, cmd: Cmd, a: usize, b: usize) -> Option<(usize, 
         Cmd::Bold => Some(wrap(text, ba, bb, "**")),
         Cmd::Italic => Some(wrap(text, ba, bb, "*")),
         Cmd::InlineCode => Some(wrap(text, ba, bb, "`")),
+        // Format ▸ Inline Math (⌃M): $…$ around the selection.
+        Cmd::InlineMath => Some(wrap(text, ba, bb, "$")),
         Cmd::Strike => Some(wrap(text, ba, bb, "~~")),
         Cmd::Link | Cmd::Image => {
             let sel = text[ba..bb].to_string();
@@ -198,6 +200,41 @@ pub fn apply(text: &mut String, cmd: Cmd, a: usize, b: usize) -> Option<(usize, 
             text.insert_str(le, &t);
             let c = byte_to_char(text, le) + lead.chars().count() + "```mermaid\n".len();
             Some((c, c + body.chars().count()))
+        }
+        Cmd::InsertMath => {
+            // Paragraph ▸ Math Block (⌥⌘B): a $$ block after the cursor's line,
+            // holding the selection if there was one.
+            let sel = text[ba..bb].trim().to_string();
+            if !sel.is_empty() {
+                let t = format!("$$\n{sel}\n$$");
+                text.replace_range(ba..bb, &t);
+                let c = byte_to_char(text, ba) + 3;
+                return Some((c, c + sel.chars().count()));
+            }
+            let (_, le) = line_span(text, bb, bb);
+            let lead = if text[..le].trim().is_empty() || text[..le].ends_with("\n\n") { "" } else { "\n\n" };
+            text.insert_str(le, &format!("{lead}$$\n\n$$\n"));
+            let c = byte_to_char(text, le) + lead.chars().count() + 3;
+            Some((c, c))
+        }
+        Cmd::InsertToc => {
+            // Paragraph ▸ Table of Contents: Typora's [toc] on its own line.
+            let (_, le) = line_span(text, bb, bb);
+            let lead = if text[..le].trim().is_empty() || text[..le].ends_with("\n\n") { "" } else { "\n\n" };
+            let t = format!("{lead}[toc]\n");
+            text.insert_str(le, &t);
+            let c = byte_to_char(text, le + t.len());
+            Some((c, c))
+        }
+        Cmd::InsertFrontMatter => {
+            // Paragraph ▸ YAML Front Matter: a --- block at the very top.
+            if text.starts_with("---\n") || text.starts_with("---\r\n") {
+                return Some((4, 4));
+            }
+            let title = headings(text).first().map(|h| h.1.clone()).unwrap_or_default();
+            let body = format!("title: {title}");
+            text.insert_str(0, &format!("---\n{body}\n---\n\n"));
+            Some((4 + 7, 4 + body.chars().count()))
         }
         Cmd::Rule => {
             let (_, le) = line_span(text, bb, bb);
@@ -339,6 +376,25 @@ pub fn list_enter(text: &mut String, cursor: usize) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn inserts_math_toc_and_front_matter() {
+        let mut d = String::from("# Notes\nSome text");
+        apply(&mut d, Cmd::InsertMath, 17, 17);
+        assert!(d.ends_with("Some text\n\n$$\n\n$$\n"), "{d:?}");
+        let mut d = String::from("E=mc^2");
+        let r = apply(&mut d, Cmd::InlineMath, 0, 6);
+        assert_eq!(d, "$E=mc^2$");
+        assert_eq!(r, Some((1, 7)));
+        let mut d = String::from("# Title\n\nBody");
+        apply(&mut d, Cmd::InsertToc, 0, 0);
+        assert!(d.starts_with("# Title\n\n[toc]\n"), "{d:?}");
+        let mut d = String::from("# My Trip\n\nBody");
+        apply(&mut d, Cmd::InsertFrontMatter, 5, 5);
+        assert!(d.starts_with("---\ntitle: My Trip\n---\n\n# My Trip"), "{d:?}");
+        assert_eq!(apply(&mut d, Cmd::InsertFrontMatter, 0, 0), Some((4, 4)), "only one front matter");
+        assert_eq!(crate::live::strip_front_matter(&d), "# My Trip\n\nBody");
+    }
 
     #[test]
     fn clear_format_removes_inline_styles() {

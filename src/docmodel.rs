@@ -172,7 +172,9 @@ fn flush(stack: &mut [Frame], spans: &mut Vec<Span>) {
 }
 
 pub fn parse(md: &str, emoji: bool) -> Doc {
-    let text = preprocess(md, emoji);
+    // Equations become pictures (drawn by MathJax) for the exporters.
+    let md = crate::math::into_pictures(crate::live::strip_front_matter(md));
+    let text = preprocess(&md, emoji);
     let opts = Options::ENABLE_TABLES
         | Options::ENABLE_FOOTNOTES
         | Options::ENABLE_STRIKETHROUGH
@@ -375,6 +377,17 @@ pub fn parse(md: &str, emoji: bool) -> Doc {
 }
 
 /// Resolves a picture path relative to the document's folder.
+/// How many of a picture's pixels make one screen pixel: 2 for pictures drawn
+/// at double size for sharp printing (equations, named "…@2x.png").
+pub fn pixel_scale(src: &str) -> f32 {
+    if src.contains("@2x.") { 2.0 } else { 1.0 }
+}
+
+/// Whether a picture is an equation (its description is then its TeX).
+pub fn is_math_picture(src: &str) -> bool {
+    src.contains(crate::math::PICTURE_MARK)
+}
+
 pub fn resolve(src: &str, base: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
     if src.contains("://") || src.starts_with("data:") {
         return None;

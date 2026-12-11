@@ -56,10 +56,31 @@ the one-time "Open Anyway" step macOS asks for.
   Format, Paragraph and Insert submenus (tables, images, code, Mermaid diagrams),
   Clear Format, open or copy the link under the pointer, search the web, and Ask
   Assistant to improve, fix, shorten, explain or summarize the selection.
+- **Git built in.** When the open folder is a git repository, the title bar
+  shows the branch, changed files are marked in the sidebar, Compare with Last
+  Commit shows what you've changed, and the Changes tab commits the files you
+  tick, pulls, pushes and discards (after asking). File History shows and
+  restores older versions, the branch menu switches or creates branches, and you
+  can turn a folder into a repository or clone one from GitHub. The assistant can
+  write the commit message for you.
+- **Find, search and open quickly.** Find and Replace in the document (⌘F,
+  ⌥⌘F) with case, whole-word and regular-expression options; Search in Folder
+  (⇧⌘F) lists every match in the folder's files; Open Quickly (⇧⌘P) jumps to a
+  file by typing part of its name; File ▸ Open Recent.
+- **Spelling** checked as you type (on the Mac), with suggestions, Learn and
+  Ignore on right-click.
+- **Pictures** by drag-and-drop or paste (screenshots too): they're copied into a
+  "<name>.assets" folder beside the document and linked for you.
+- **Auto Save and drafts.** File ▸ Auto Save saves as you go; unsaved work is
+  kept as drafts you can recover after a crash.
+- **Math.** `$E=mc^2$` and `$$` blocks are typeset by MathJax, the engine
+  Typora uses, right in the page and in every export.
+- **Tables of contents** (`[toc]`), YAML front matter, and optional line
+  numbers in code blocks.
 - **Capitalize Title** in APA, AP, Chicago, MLA, AMA, Bluebook or New York Times style.
 - **Focus and typewriter modes**, and System, Light, Paper and Dark themes.
-- **Export and print.** PDF, Word (.docx) and HTML export, with diagrams
-  included; File ▸ Print uses the system print dialog.
+- **Export and print.** PDF, Word (.docx), HTML, EPUB, LaTeX, RTF and image
+  export, with diagrams included; File ▸ Print uses the system print dialog.
 - **AI assistant (optional).** A panel on the right (⌘J) for Claude Code and
   GitHub Copilot (through the Agent Client Protocol) and local models in Ollama
   and oMLX. Send it your selection, the current section or the whole document.
@@ -72,6 +93,31 @@ the one-time "Open Anyway" step macOS asks for.
 
 The newest release is always on the
 [Releases page](https://github.com/cwoodruff/markcraft/releases/latest).
+
+### 1.2.0
+- Git, read-only: the title bar shows the open folder's branch, changed files get
+  a mark in the sidebar (M modified, U new), and View ▸ Compare with Last Commit
+  (⌥⌘D) shows the document's changes as a before-and-after.
+- Git, everyday actions: a Changes tab in the sidebar lists changed files with
+  tick boxes, then Commit (with ✨ Write Message, where the assistant drafts the
+  message), Pull, Push and Discard (always asks first; new files go to the Trash).
+- Git, history and branches: File History (⌥⌘H) lists a document's commits, shows
+  any older version or what changed since, and restores it (after asking; undo
+  with ⌘Z). The Changes tab's branch menu switches branches or makes a new one,
+  turns a plain folder into a repository, and File ▸ Clone Repository copies one
+  from GitHub.
+- Find and Replace (⌘F, ⌥⌘F) with case, whole-word and regular-expression
+  options; Search in Folder (⇧⌘F) in the sidebar; Open Quickly (⇧⌘P); File ▸
+  Open Recent.
+- Spell checking as you type (Mac), with suggestions on right-click.
+- Pictures by drag-and-drop or paste, copied into a "<name>.assets" folder
+  beside the document.
+- Auto Save (File menu) and Recover Unsaved Drafts after a crash.
+- Math: `$…$` and `$$` blocks typeset by MathJax (as in Typora), in the page and in exports.
+- `[toc]` tables of contents, YAML front matter, and line numbers in code blocks.
+- Export as EPUB, LaTeX, RTF and Image.
+- Every menu shortcut now works on Windows and Linux too (Image is Ctrl+Shift+I
+  there).
 
 ### 1.1.1
 - A right-click menu in the formatted view and source mode with Copy / Paste As,
@@ -148,13 +194,17 @@ signs itself in; MarkCraft never sees a key.
 | `src/highlight.rs` | Syntax colours for code blocks (127+ languages) |
 | `src/diagram.rs` | Mermaid diagrams (C4 too), drawn with the merman library |
 | `src/agent.rs`, `src/agent_panel.rs` | The AI assistant panel: Claude Code and Copilot over ACP, Ollama and oMLX over their local servers |
+| `src/git.rs` | Git: branch, changed files, a file's history and older versions, commit, pull, push, discard, branches, init and clone |
 | `src/print.rs` | File ▸ Print through the system print dialog |
 | `src/edit.rs` | Text changes behind the Paragraph and Format menus |
 | `src/menu.rs` | The commands and the native macOS menu bar |
+| `src/find.rs`, `src/extras.rs` | Find and Replace, folder search, Open Quickly, Open Recent, Auto Save and drafts, pictures by drop or paste |
+| `src/spell.rs` | Spell checking with the Mac's spell checker |
+| `src/math.rs`, `vendor/mathjax` | Math, typeset by MathJax 4 running in the Boa JavaScript engine |
 | `src/files.rs` | The sidebar's folder / article list |
 | `src/paste.rs` | Paste that keeps formatting (HTML / rich text to Markdown) |
 | `src/titlecase.rs` | Capitalize Title in APA, AP, Chicago, MLA, AMA, Bluebook, NYT |
-| `src/docmodel.rs`, `src/pdf_export.rs`, `src/docx_export.rs`, `src/export.rs` | Export to PDF, Word and HTML |
+| `src/docmodel.rs`, `src/pdf_export.rs`, `src/docx_export.rs`, `src/export.rs`, `src/export_more.rs` | Export to PDF, Word, HTML, EPUB, LaTeX, RTF and PNG |
 | `src/macos_open.rs`, `src/default_app.rs` | Opening files from Finder; "Make MarkCraft the Default for Markdown" |
 | `vendor/genpdf` | A copy of genpdf with PDF encoding and dependency compatibility fixes |
 | `vendor/printpdf` | A copy of printpdf 0.3.4 adapted to use a current lopdf |

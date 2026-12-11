@@ -185,7 +185,13 @@ impl P<'_> {
                 empty = true;
                 continue;
             }
-            if s.image.is_some() {
+            if let Some(src) = &s.image {
+                // The PDF library can't put pictures inside a line: an equation shows its TeX.
+                if docmodel::is_math_picture(src) {
+                    p.push_styled(s.text.clone(), base.italic());
+                    empty = false;
+                    continue;
+                }
                 p.push_styled(format!("[{}]", s.text), base.with_color(MUTED).italic());
                 empty = false;
                 continue;
@@ -223,7 +229,7 @@ impl P<'_> {
             });
             if let (Some(img), Ok((w, _))) = (flat, image::image_dimensions(&path)) {
                 // Show at screen size (96 dpi), shrunk to fit the page width.
-                let dpi = (w as f64 * 25.4 / 170.0).max(96.0);
+                let dpi = (w as f64 * 25.4 / 170.0).max(96.0 * docmodel::pixel_scale(src) as f64);
                 out.push(img.with_dpi(dpi).with_alignment(Alignment::Center));
                 return out;
             }

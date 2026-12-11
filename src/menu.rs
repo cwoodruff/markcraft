@@ -20,6 +20,10 @@ pub enum Cmd {
     ExportPdf,
     Print,
     ExportDocx,
+    ExportEpub,
+    ExportLatex,
+    ExportRtf,
+    ExportImage,
     Undo,
     Redo,
     Cut,
@@ -56,6 +60,7 @@ pub enum Cmd {
     ToggleToolbar,
     ShowFiles,
     ShowOutline,
+    ShowChanges,
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -72,9 +77,37 @@ pub enum Cmd {
     OpenLink,
     CopyLink,
     SearchWeb,
+    /// Show the open document's changes since the last git commit.
+    CompareWithHead,
+    /// The open document's git history.
+    FileHistory,
+    /// Clone a repository into a folder and open it.
+    CloneRepo,
     /// Ask the assistant about the selection: one of [`ASK`].
     AskAssistant(u8),
+    // Find and Replace, folder search and Open Quickly.
+    Find,
+    FindReplace,
+    FindNext,
+    FindPrev,
+    SearchFolder,
+    QuickOpen,
+    /// File ▸ Open Recent: entry number n of the recent list.
+    OpenRecent(u8),
+    ClearRecent,
+    ToggleAutoSave,
+    RecoverDrafts,
+    ToggleSpell,
+    InsertMath,
+    InlineMath,
+    InsertToc,
+    InsertFrontMatter,
+    InsertImageFile,
+    ToggleCodeLineNumbers,
 }
+
+/// How many recent files and folders File ▸ Open Recent can list.
+pub const RECENT_SLOTS: u8 = 15;
 
 /// The right-click menu's Ask Assistant actions: (label, what to ask). The
 /// request names "the selected text"; with nothing selected it becomes "the
@@ -117,6 +150,10 @@ pub const ALL: &[Cmd] = &[
     Cmd::ExportPdf,
     Cmd::Print,
     Cmd::ExportDocx,
+    Cmd::ExportEpub,
+    Cmd::ExportLatex,
+    Cmd::ExportRtf,
+    Cmd::ExportImage,
     Cmd::Undo,
     Cmd::Redo,
     Cmd::Cut,
@@ -165,6 +202,7 @@ pub const ALL: &[Cmd] = &[
     Cmd::ToggleToolbar,
     Cmd::ShowFiles,
     Cmd::ShowOutline,
+    Cmd::ShowChanges,
     Cmd::ZoomIn,
     Cmd::ZoomOut,
     Cmd::ZoomReset,
@@ -180,12 +218,46 @@ pub const ALL: &[Cmd] = &[
     Cmd::OpenLink,
     Cmd::CopyLink,
     Cmd::SearchWeb,
+    Cmd::CompareWithHead,
+    Cmd::FileHistory,
+    Cmd::CloneRepo,
     Cmd::AskAssistant(0),
     Cmd::AskAssistant(1),
     Cmd::AskAssistant(2),
     Cmd::AskAssistant(3),
     Cmd::AskAssistant(4),
     Cmd::AskAssistant(5),
+    Cmd::Find,
+    Cmd::FindReplace,
+    Cmd::FindNext,
+    Cmd::FindPrev,
+    Cmd::SearchFolder,
+    Cmd::QuickOpen,
+    Cmd::OpenRecent(0),
+    Cmd::OpenRecent(1),
+    Cmd::OpenRecent(2),
+    Cmd::OpenRecent(3),
+    Cmd::OpenRecent(4),
+    Cmd::OpenRecent(5),
+    Cmd::OpenRecent(6),
+    Cmd::OpenRecent(7),
+    Cmd::OpenRecent(8),
+    Cmd::OpenRecent(9),
+    Cmd::OpenRecent(10),
+    Cmd::OpenRecent(11),
+    Cmd::OpenRecent(12),
+    Cmd::OpenRecent(13),
+    Cmd::OpenRecent(14),
+    Cmd::ClearRecent,
+    Cmd::ToggleAutoSave,
+    Cmd::RecoverDrafts,
+    Cmd::ToggleSpell,
+    Cmd::InsertMath,
+    Cmd::InlineMath,
+    Cmd::InsertToc,
+    Cmd::InsertFrontMatter,
+    Cmd::InsertImageFile,
+    Cmd::ToggleCodeLineNumbers,
 ];
 
 /// One entry of a menu: a command, a separator, or a check item.
@@ -194,6 +266,8 @@ pub enum Entry {
     Check(Cmd, &'static str, &'static str),
     /// A submenu.
     Sub(&'static str, Vec<Entry>),
+    /// File ▸ Open Recent, filled in with the recent files and folders.
+    Recent,
     Sep,
 }
 
@@ -258,12 +332,16 @@ pub fn context_layout(on_link: bool) -> Vec<Entry> {
                 Item(Cmd::Image, "Image", "CmdOrCtrl+Control+I"),
                 Item(Cmd::CodeBlock, "Code Block", "CmdOrCtrl+Alt+C"),
                 Item(Cmd::InsertDiagram, "Mermaid Diagram", ""),
+                Item(Cmd::InsertMath, "Math Block", "CmdOrCtrl+Alt+B"),
+                Item(Cmd::InsertToc, "Table of Contents", ""),
                 Item(Cmd::Rule, "Horizontal Line", "CmdOrCtrl+Alt+Minus"),
             ],
         ),
         Sep,
         Sub("Ask Assistant", ASK.iter().enumerate().map(|(i, (label, _))| Item(Cmd::AskAssistant(i as u8), label, "")).collect()),
         Item(Cmd::CapTitle, "Capitalize Title", "CmdOrCtrl+Alt+Shift+T"),
+        Item(Cmd::CompareWithHead, "Compare with Last Commit", "CmdOrCtrl+Alt+D"),
+        Item(Cmd::FileHistory, "File History…", "CmdOrCtrl+Alt+H"),
         Item(Cmd::SearchWeb, "Search with Google", ""),
         Sep,
         Item(Cmd::SelectAll, "Select All", "CmdOrCtrl+A"),
@@ -276,8 +354,98 @@ pub fn needs_selection(cmd: Cmd) -> bool {
     matches!(cmd, Cmd::Cut | Cmd::Copy | Cmd::CopyAsMarkdown | Cmd::CopyAsHtml | Cmd::CopyAsPlain | Cmd::ClearFormat | Cmd::SearchWeb)
 }
 
+/// A menu shortcut as it works on this computer. On Windows and Linux ⌘ and
+/// ⌃ are both Ctrl, so the Mac's ⌃⌘I (Image) would be Ctrl+I, which is Italic:
+/// there it's Ctrl+Shift+I, as in Typora for Windows.
+pub fn platform_keys(keys: &str) -> &str {
+    if cfg!(target_os = "macos") {
+        return keys;
+    }
+    match keys {
+        "CmdOrCtrl+Control+I" => "CmdOrCtrl+Shift+I",
+        k => k,
+    }
+}
+
+/// The key of a menu shortcut ("CmdOrCtrl+Shift+Backquote" and the like).
+fn key_of(name: &str) -> Option<eframe::egui::Key> {
+    use eframe::egui::Key;
+    Some(match name {
+        "Backquote" => Key::Backtick,
+        "Backslash" => Key::Backslash,
+        "Minus" => Key::Minus,
+        "Equal" => Key::Equals,
+        "Slash" => Key::Slash,
+        "BracketLeft" => Key::OpenBracket,
+        "BracketRight" => Key::CloseBracket,
+        "Comma" => Key::Comma,
+        "Period" => Key::Period,
+        "0" => Key::Num0,
+        "1" => Key::Num1,
+        "2" => Key::Num2,
+        "3" => Key::Num3,
+        "4" => Key::Num4,
+        "5" => Key::Num5,
+        "6" => Key::Num6,
+        "7" => Key::Num7,
+        "8" => Key::Num8,
+        "9" => Key::Num9,
+        other => Key::from_name(other)?,
+    })
+}
+
+/// A menu shortcut as egui reads keys on Windows and Linux (Cmd and
+/// Control both mean Ctrl there).
+pub fn parse_keys(keys: &str) -> Option<eframe::egui::KeyboardShortcut> {
+    use eframe::egui::Modifiers;
+    let parts: Vec<&str> = platform_keys(keys).split('+').collect();
+    let (mods, key) = parts.split_at(parts.len().checked_sub(1)?);
+    let mut m = Modifiers::NONE;
+    for p in mods {
+        m = m | match *p {
+            "CmdOrCtrl" => Modifiers::COMMAND,
+            "Control" => Modifiers::CTRL,
+            "Alt" => Modifiers::ALT,
+            "Shift" => Modifiers::SHIFT,
+            _ => return None,
+        };
+    }
+    Some(eframe::egui::KeyboardShortcut::new(m, key_of(key[0])?))
+}
+
+/// Commands text boxes handle themselves (undo, the clipboard, select all):
+/// their keys are left to the box that has the keyboard.
+pub fn text_box_handles(cmd: Cmd) -> bool {
+    matches!(cmd, Cmd::Undo | Cmd::Redo | Cmd::Cut | Cmd::Copy | Cmd::Paste | Cmd::SelectAll)
+}
+
+/// Every menu shortcut and its command (menu bar and right-click menu), for
+/// the keyboard on Windows and Linux; the Mac's menu bar handles its own.
+pub fn all_shortcuts() -> Vec<(&'static str, Cmd)> {
+    fn walk(list: Vec<Entry>, out: &mut Vec<(&'static str, Cmd)>) {
+        for e in list {
+            match e {
+                Entry::Item(cmd, _, keys) | Entry::Check(cmd, _, keys) if !keys.is_empty() => {
+                    if !out.iter().any(|(_, c)| *c == cmd) {
+                        out.push((keys, cmd));
+                    }
+                }
+                Entry::Sub(_, inner) => walk(inner, out),
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (_, entries) in layout() {
+        walk(entries, &mut out);
+    }
+    walk(context_layout(true), &mut out);
+    out
+}
+
 /// A shortcut as the menus show it: "⌘⇧X" on a Mac, "Ctrl+Shift+X" elsewhere.
 pub fn shortcut_label(keys: &str) -> String {
+    let keys = platform_keys(keys);
     if keys.is_empty() {
         return String::new();
     }
@@ -289,6 +457,8 @@ pub fn shortcut_label(keys: &str) -> String {
         "Minus" => "-",
         "Slash" => "/",
         "Equal" => "=",
+        "BracketLeft" => "[",
+        "BracketRight" => "]",
         k => k,
     };
     if cfg!(target_os = "macos") {
@@ -297,7 +467,7 @@ pub fn shortcut_label(keys: &str) -> String {
         out.push_str(key);
         out
     } else {
-        let mut out: Vec<String> = mods.iter().map(|m| if *m == "CmdOrCtrl" { "Ctrl".into() } else { m.to_string() }).collect();
+        let mut out: Vec<String> = mods.iter().map(|m| if *m == "CmdOrCtrl" || *m == "Control" { "Ctrl".into() } else { m.to_string() }).collect();
         out.push(key.to_string());
         out.join("+")
     }
@@ -313,16 +483,25 @@ pub fn layout() -> Vec<(&'static str, Vec<Entry>)> {
                 Item(Cmd::NewFile, "New…", "CmdOrCtrl+N"),
                 Item(Cmd::New, "New Tab", "CmdOrCtrl+T"),
                 Item(Cmd::Open, "Open…", "CmdOrCtrl+O"),
+                Item(Cmd::QuickOpen, "Open Quickly…", "CmdOrCtrl+Shift+P"),
+                Recent,
                 Item(Cmd::OpenFolder, "Open Folder…", "CmdOrCtrl+Shift+O"),
+                Item(Cmd::CloneRepo, "Clone Repository…", ""),
                 Item(Cmd::CloseFolder, "Close Folder", ""),
                 Sep,
                 Item(Cmd::Save, "Save", "CmdOrCtrl+S"),
                 Item(Cmd::SaveAs, "Save As…", "CmdOrCtrl+Shift+S"),
                 Item(Cmd::SaveAll, "Save All", "CmdOrCtrl+Alt+S"),
+                Check(Cmd::ToggleAutoSave, "Auto Save", ""),
+                Item(Cmd::RecoverDrafts, "Recover Unsaved Drafts…", ""),
                 Sep,
                 Item(Cmd::ExportPdf, "Export as PDF…", "CmdOrCtrl+Shift+E"),
                 Item(Cmd::ExportDocx, "Export as Word (.docx)…", ""),
                 Item(Cmd::ExportHtml, "Export as HTML…", ""),
+                Item(Cmd::ExportEpub, "Export as EPUB…", ""),
+                Item(Cmd::ExportLatex, "Export as LaTeX…", ""),
+                Item(Cmd::ExportRtf, "Export as RTF…", ""),
+                Item(Cmd::ExportImage, "Export as Image…", ""),
                 Sep,
                 Item(Cmd::Print, "Print…", "CmdOrCtrl+P"),
                 Sep,
@@ -351,6 +530,20 @@ pub fn layout() -> Vec<(&'static str, Vec<Entry>)> {
                     ],
                 ),
                 Item(Cmd::SelectAll, "Select All", "CmdOrCtrl+A"),
+                Sep,
+                Sub(
+                    "Find and Replace",
+                    vec![
+                        Item(Cmd::Find, "Find…", "CmdOrCtrl+F"),
+                        Item(Cmd::FindNext, "Find Next", "CmdOrCtrl+G"),
+                        Item(Cmd::FindPrev, "Find Previous", "CmdOrCtrl+Shift+G"),
+                        Sep,
+                        Item(Cmd::FindReplace, "Replace…", "CmdOrCtrl+Alt+F"),
+                    ],
+                ),
+                Item(Cmd::SearchFolder, "Search in Folder…", "CmdOrCtrl+Shift+F"),
+                Sep,
+                Sub("Spelling and Grammar", vec![Check(Cmd::ToggleSpell, "Check Spelling While Typing", "")]),
             ],
         ),
         (
@@ -366,6 +559,7 @@ pub fn layout() -> Vec<(&'static str, Vec<Entry>)> {
                 Sep,
                 Item(Cmd::Table, "Table", "CmdOrCtrl+Alt+T"),
                 Item(Cmd::CodeBlock, "Code Block", "CmdOrCtrl+Alt+C"),
+                Item(Cmd::InsertMath, "Math Block", "CmdOrCtrl+Alt+B"),
                 Item(Cmd::InsertDiagram, "Mermaid Diagram", ""),
                 Item(Cmd::Quote, "Quote", "CmdOrCtrl+Alt+Q"),
                 Sep,
@@ -374,6 +568,8 @@ pub fn layout() -> Vec<(&'static str, Vec<Entry>)> {
                 Item(Cmd::TaskList, "Task List", "CmdOrCtrl+Alt+X"),
                 Sep,
                 Item(Cmd::Rule, "Horizontal Line", "CmdOrCtrl+Alt+Minus"),
+                Item(Cmd::InsertToc, "Table of Contents", ""),
+                Item(Cmd::InsertFrontMatter, "YAML Front Matter", ""),
             ],
         ),
         (
@@ -383,10 +579,12 @@ pub fn layout() -> Vec<(&'static str, Vec<Entry>)> {
                 Item(Cmd::Italic, "Italic", "CmdOrCtrl+I"),
                 Item(Cmd::InlineCode, "Code", "CmdOrCtrl+Shift+Backquote"),
                 Item(Cmd::Strike, "Strikethrough", "CmdOrCtrl+Shift+X"),
+                Item(Cmd::InlineMath, "Inline Math", "Control+M"),
                 Item(Cmd::ClearFormat, "Clear Format", "CmdOrCtrl+Backslash"),
                 Sep,
                 Item(Cmd::Link, "Hyperlink", "CmdOrCtrl+K"),
                 Item(Cmd::Image, "Image", "CmdOrCtrl+Control+I"),
+                Item(Cmd::InsertImageFile, "Insert Local Image…", ""),
                 Sep,
                 Item(Cmd::CapTitle, "Capitalize Title", "CmdOrCtrl+Alt+Shift+T"),
                 Sub(
@@ -406,15 +604,19 @@ pub fn layout() -> Vec<(&'static str, Vec<Entry>)> {
                 Check(Cmd::ModeLive, "Formatted View", "CmdOrCtrl+Alt+1"),
                 Check(Cmd::ModeSource, "Source Code Mode", "CmdOrCtrl+Slash"),
                 Check(Cmd::ModeSplit, "Side-by-Side View", "CmdOrCtrl+Alt+Slash"),
+                Item(Cmd::CompareWithHead, "Compare with Last Commit", "CmdOrCtrl+Alt+D"),
+                Item(Cmd::FileHistory, "File History…", "CmdOrCtrl+Alt+H"),
                 Sep,
                 Check(Cmd::ToggleFocus, "Focus Mode", "F8"),
                 Check(Cmd::ToggleTypewriter, "Typewriter Mode", "F9"),
+                Check(Cmd::ToggleCodeLineNumbers, "Line Numbers in Code Blocks", ""),
                 Sep,
                 Check(Cmd::ToggleToolbar, "Show Formatting Bar", "CmdOrCtrl+Shift+B"),
                 Check(Cmd::ToggleSidebar, "Show Sidebar", "CmdOrCtrl+Shift+L"),
                 Check(Cmd::ToggleAgent, "Show Assistant", "CmdOrCtrl+J"),
                 Item(Cmd::ShowFiles, "Files", "CmdOrCtrl+Shift+3"),
                 Item(Cmd::ShowOutline, "Outline", "CmdOrCtrl+Shift+1"),
+                Item(Cmd::ShowChanges, "Changes", "CmdOrCtrl+Shift+2"),
                 Sep,
                 Item(Cmd::ZoomIn, "Zoom In", "CmdOrCtrl+Equal"),
                 Item(Cmd::ZoomOut, "Zoom Out", "CmdOrCtrl+Minus"),
@@ -463,6 +665,9 @@ pub mod native {
     pub struct NativeMenu {
         _menu: Menu,
         checks: Vec<(Cmd, CheckMenuItem)>,
+        /// File ▸ Open Recent, and what it shows now.
+        recent: Option<Submenu>,
+        shown_recent: std::cell::RefCell<Option<(Vec<String>, Vec<String>)>>,
     }
 
     /// What the macOS About panel shows: name, version (from Cargo.toml), icon.
@@ -510,7 +715,7 @@ pub mod native {
             let _ = menu.append(&app);
 
             let mut checks = Vec::new();
-            fn add(sub: &Submenu, entries: Vec<Entry>, checks: &mut Vec<(Cmd, CheckMenuItem)>) {
+            fn add(sub: &Submenu, entries: Vec<Entry>, checks: &mut Vec<(Cmd, CheckMenuItem)>, recent: &mut Option<Submenu>) {
                 for e in entries {
                     match e {
                         Entry::Item(cmd, label, keys) => {
@@ -523,8 +728,13 @@ pub mod native {
                         }
                         Entry::Sub(title, inner) => {
                             let child = Submenu::new(title, true);
-                            add(&child, inner, checks);
+                            add(&child, inner, checks, recent);
                             let _ = sub.append(&child);
+                        }
+                        Entry::Recent => {
+                            let child = Submenu::new("Open Recent", true);
+                            let _ = sub.append(&child);
+                            *recent = Some(child);
                         }
                         Entry::Sep => {
                             let _ = sub.append(&PredefinedMenuItem::separator());
@@ -532,9 +742,10 @@ pub mod native {
                     }
                 }
             }
+            let mut recent = None;
             for (title, entries) in super::layout() {
                 let sub = Submenu::new(title, true);
-                add(&sub, entries, &mut checks);
+                add(&sub, entries, &mut checks, &mut recent);
                 let _ = menu.append(&sub);
             }
             let window = Submenu::with_items(
@@ -560,7 +771,37 @@ pub mod native {
                 }
             })));
 
-            NativeMenu { _menu: menu, checks }
+            let me = NativeMenu { _menu: menu, checks, recent, shown_recent: std::cell::RefCell::new(None) };
+            me.set_recent(&[], &[]);
+            me
+        }
+
+        /// Fills File ▸ Open Recent: files, then folders, then Clear Items.
+        /// Each entry's label is its name and where it is.
+        pub fn set_recent(&self, files: &[String], folders: &[String]) {
+            let Some(sub) = &self.recent else { return };
+            let key = (files.to_vec(), folders.to_vec());
+            if self.shown_recent.borrow().as_ref() == Some(&key) {
+                return;
+            }
+            while sub.remove_at(0).is_some() {}
+            if files.is_empty() && folders.is_empty() {
+                let _ = sub.append(&MenuItem::new("No Recent Files", false, None));
+            }
+            let mut n = 0u8;
+            for label in files.iter().chain(folders.iter()) {
+                if n == files.len() as u8 && n > 0 {
+                    let _ = sub.append(&PredefinedMenuItem::separator());
+                }
+                if n >= super::RECENT_SLOTS {
+                    break;
+                }
+                let _ = sub.append(&MenuItem::with_id(Cmd::OpenRecent(n).id(), label, true, None));
+                n += 1;
+            }
+            let _ = sub.append(&PredefinedMenuItem::separator());
+            let _ = sub.append(&MenuItem::with_id(Cmd::ClearRecent.id(), "Clear Items", !(files.is_empty() && folders.is_empty()), None));
+            *self.shown_recent.borrow_mut() = Some(key);
         }
 
         /// Ticks the check items that match the app's current state.
@@ -571,6 +812,37 @@ pub mod native {
                     item.set_checked(on);
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every shortcut in the menus works on Windows and Linux, and no two
+    /// commands share one there.
+    #[test]
+    fn every_menu_shortcut_works_everywhere() {
+        let all = all_shortcuts();
+        assert!(all.len() > 60, "{}", all.len());
+        let mut seen: Vec<(String, Cmd)> = Vec::new();
+        for (keys, cmd) in &all {
+            // As Windows and Linux read it.
+            let parts: Vec<&str> = keys.split('+').collect();
+            let mut win: Vec<&str> = parts.iter().map(|p| if *p == "Control" { "CmdOrCtrl" } else { p }).collect();
+            if *keys == "CmdOrCtrl+Control+I" {
+                win = vec!["CmdOrCtrl", "Shift", "I"];
+            }
+            let mut mods: Vec<&str> = win[..win.len() - 1].to_vec();
+            mods.sort();
+            mods.dedup();
+            let id = format!("{}+{}", mods.join("+"), win[win.len() - 1]);
+            assert!(parse_keys(keys).is_some(), "{keys} doesn't parse");
+            if let Some((_, other)) = seen.iter().find(|(k, _)| *k == id) {
+                panic!("{id} is both {other:?} and {cmd:?} on Windows and Linux");
+            }
+            seen.push((id, *cmd));
         }
     }
 }

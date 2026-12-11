@@ -36,7 +36,7 @@ impl W<'_> {
         }
         if let Some(src) = &s.image {
             if let Some((png, w, h)) = docmodel::resolve(src, self.base).and_then(|p| png_of(&p)) {
-                let scale = (MAX_W_PX / w as f32).min(1.0);
+                let scale = (MAX_W_PX / w as f32).min(1.0) / docmodel::pixel_scale(src);
                 let (dw, dh) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
                 let pic = Pic::new_with_dimensions(png, w, h).size(dw * 9525, dh * 9525);
                 return Run::new().add_image(pic);

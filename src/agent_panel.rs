@@ -42,6 +42,11 @@ pub struct Panel {
     /// What the next message sends instead of the Send choice (set by the
     /// editor's right-click Ask Assistant).
     scope_once: Option<Scope>,
+    /// The next message's full text (sent instead of the typed words plus
+    /// the document), for requests the app writes itself.
+    prompt_once: Option<String>,
+    /// The turn under way is drafting a commit message for the Changes tab.
+    pub(crate) drafting_commit: bool,
     /// The name box just opened (focus it and select the name).
     rename_fresh: bool,
 }
@@ -340,6 +345,8 @@ impl Default for Panel {
             confirm_delete: false,
             renaming: None,
             scope_once: None,
+            prompt_once: None,
+            drafting_commit: false,
             rename_fresh: false,
         };
         p.load_sessions();
@@ -437,6 +444,33 @@ impl App {
         self.agent_say(ctx, &msg);
     }
 
+    /// The Changes tab's Write message: asks the assistant for a commit
+    /// message for `diff` and puts its reply in the message box.
+    pub(crate) fn agent_draft_commit(&mut self, ctx: &egui::Context, diff: &str, files: usize) {
+        if self.agent.busy {
+            self.flash(ctx, "The assistant is still working on something else");
+            return;
+        }
+        if !self.agent.settings.open {
+            self.agent.settings.open = true;
+            self.agent.settings.save();
+        }
+        self.agent.prompt_once = Some(format!(
+            "Write a git commit message for the changes below. Reply with only the message, nothing else: \
+a summary line of at most 60 characters in the imperative mood (\"Add…\", \"Fix…\"), then, if it helps, a blank line \
+and up to four short bullet points. Don't run commands, don't edit files, and don't use code fences.\n\n\
+~~~~~diff\n{diff}\n~~~~~\n"
+        ));
+        self.agent.drafting_commit = true;
+        let what = if files == 1 { "1 file".to_string() } else { format!("{files} files") };
+        self.agent_say(ctx, &format!("Write a commit message for the changes to {what}."));
+        if !self.agent.busy {
+            // Not sent (no agent): don't leave the request waiting.
+            self.agent.prompt_once = None;
+            self.agent.drafting_commit = false;
+        }
+    }
+
     /// Testing aid: sends a message as if typed.
     pub(crate) fn agent_say(&mut self, ctx: &egui::Context, msg: &str) {
         self.agent.input = msg.to_string();
@@ -470,11 +504,15 @@ impl App {
         }
         let (what, part) = self.agent_context();
         self.agent.scope_once = None;
+        let own_prompt = self.agent.prompt_once.take();
         let mut prompt = format!("{msg}\n\n---\nFrom MarkCraft: the open document is \"{}\" at {}.", self.doc_name(), path.display());
         if acp {
             prompt += " To change it, edit that file; MarkCraft shows the person your changes (it may have unsaved changes, so read it rather than relying on the copy on disk).";
         }
         prompt += &format!("\n{what}:\n~~~~~markdown\n{part}\n~~~~~\n");
+        if let Some(p) = own_prompt {
+            prompt = p;
+        }
         if self.agent.name == NEW_SESSION || self.agent.name.is_empty() {
             let one: String = msg.split_whitespace().collect::<Vec<_>>().join(" ");
             self.agent.name = if one.chars().count() > 40 { format!("{}…", one.chars().take(40).collect::<String>().trim_end()) } else { one };
@@ -495,7 +533,7 @@ impl App {
     }
 
     /// Puts the agent's version of the document in the editor (undoable with Cmd-Z).
-    fn agent_apply(&mut self, ctx: &egui::Context, text: String) {
+    pub(crate) fn agent_apply(&mut self, ctx: &egui::Context, text: String) {
         if text == self.text {
             return;
         }
@@ -684,9 +722,17 @@ impl App {
                 self.agent.watch = None;
                 self.agent_close_waiting();
                 self.agent.save_sessions();
+                if std::mem::take(&mut self.agent.drafting_commit) && reason != "cancelled" {
+                    let reply = self.agent.items.iter().rev().find_map(|i| if let Item::Agent(t) = i { Some(t.clone()) } else { None });
+                    if let Some(m) = reply.map(|r| clean_commit_message(&r)).filter(|m| !m.is_empty()) {
+                        self.git_ui.message = m;
+                        self.flash(ctx, "The assistant wrote a commit message: check it, then Commit");
+                    }
+                }
             }
             Ev::Error(e) => {
                 self.agent.busy = false;
+                self.agent.drafting_commit = false;
                 items.push(Item::Error(e));
                 self.agent.watch = None;
                 self.agent_close_waiting();
@@ -1327,7 +1373,7 @@ fn switch(ui: &mut egui::Ui, on: &mut bool, label: &str, p: &crate::live::Palett
 }
 
 /// The button for the main choice (Accept, Allow, Send).
-fn primary<'a>(label: &str, p: &crate::live::Palette) -> egui::Button<'a> {
+pub(crate) fn primary<'a>(label: &str, p: &crate::live::Palette) -> egui::Button<'a> {
     let _ = p;
     egui::Button::new(RichText::new(label).color(Color32::WHITE).size(12.5))
         .fill(Color32::from_rgb(0x2f, 0x7d, 0xd1))
@@ -1336,7 +1382,7 @@ fn primary<'a>(label: &str, p: &crate::live::Palette) -> egui::Button<'a> {
 }
 
 /// The button for the other choices (Reject, Stop).
-fn secondary<'a>(label: &str, p: &crate::live::Palette) -> egui::Button<'a> {
+pub(crate) fn secondary<'a>(label: &str, p: &crate::live::Palette) -> egui::Button<'a> {
     egui::Button::new(RichText::new(label).color(p.text).size(12.5))
         .fill(p.sidebar)
         .stroke(Stroke::new(1.0, p.border))
@@ -1358,13 +1404,19 @@ fn card(ui: &mut egui::Ui, p: &crate::live::Palette, add: impl FnOnce(&mut egui:
 
 /// A before-and-after: removed lines in red, added in green (at most 40 lines).
 fn diff_view(ui: &mut egui::Ui, lines: &[DiffLine], p: &crate::live::Palette) {
+    diff_view_max(ui, lines, p, 40);
+}
+
+/// [`diff_view`] showing at most `max` lines (File ▸ Compare with Last Commit
+/// shows them all).
+pub(crate) fn diff_view_max(ui: &mut egui::Ui, lines: &[DiffLine], p: &crate::live::Palette, max: usize) {
     let font = FontId::monospace(11.0);
     let (red, green) = if p.dark {
         (Color32::from_rgb(0x5a, 0x24, 0x24), Color32::from_rgb(0x1f, 0x45, 0x2a))
     } else {
         (Color32::from_rgb(0xff, 0xe4, 0xe0), Color32::from_rgb(0xdd, 0xf6, 0xe0))
     };
-    let shown = lines.len().min(40);
+    let shown = lines.len().min(max);
     for d in &lines[..shown] {
         let (text, bg) = match d {
             DiffLine::Same(t) => (format!("  {t}"), Color32::TRANSPARENT),
@@ -1401,6 +1453,26 @@ fn tidy_paths(text: &str, folder: &std::path::Path, home: &str) -> String {
         out = out.replace(&format!("{}/", home.trim_end_matches('/')), "~/");
     }
     out
+}
+
+/// An assistant's reply made into a commit message: no code fences, labels
+/// or surrounding quotes, and no thinking.
+pub(crate) fn clean_commit_message(reply: &str) -> String {
+    let mut t = reply.trim().to_string();
+    if let (Some(a), Some(b)) = (t.find("<think>"), t.find("</think>")) {
+        if a < b {
+            t.replace_range(a..b + "</think>".len(), "");
+        }
+    }
+    let lines: Vec<&str> = t.lines().filter(|l| !l.trim_start().starts_with("```") && !l.trim_start().starts_with("~~~")).collect();
+    let mut t = lines.join("\n").trim().to_string();
+    for label in ["Commit message:", "commit message:", "Message:"] {
+        if let Some(rest) = t.strip_prefix(label) {
+            t = rest.trim().to_string();
+        }
+    }
+    let t = t.trim_matches(|c| c == '"' || c == '`' || c == '\'').trim().to_string();
+    t
 }
 
 /// The heading section around char `at`: from its heading to the next heading
@@ -1461,6 +1533,13 @@ mod tests {
         assert_eq!((p.session_list().len(), p.name.as_str(), p.settings.selected), (1, "Diagram", 0));
         p.delete_session();
         assert_eq!((p.session_list().len(), p.name.as_str()), (1, NEW_SESSION), "there's always one session");
+    }
+
+    #[test]
+    fn replies_become_clean_commit_messages() {
+        assert_eq!(clean_commit_message("```\nAdd chapter three\n\n- New draft\n```"), "Add chapter three\n\n- New draft");
+        assert_eq!(clean_commit_message("Commit message: \"Fix typos\""), "Fix typos");
+        assert_eq!(clean_commit_message("<think>hmm</think>\nUpdate notes"), "Update notes");
     }
 
     #[test]

@@ -100,6 +100,21 @@ pub struct Opts {
     pub images: Arc<HashMap<String, [f32; 2]>>,
     /// Each ```mermaid block's diagram, in document order.
     pub diagrams: Arc<Vec<DiagramView>>,
+    /// Show line numbers beside code blocks (View ▸ Line Numbers in Code Blocks).
+    pub code_lines: bool,
+    /// Drawn equations by their TeX and whether they're a $$ block (missing:
+    /// still being drawn, so the TeX shows instead).
+    pub math: Arc<HashMap<(String, bool), MathView>>,
+}
+
+/// What the formatted view knows about one equation.
+#[derive(Clone, Debug, Default)]
+pub struct MathView {
+    /// Its natural size in points, and how far it reaches below the text's baseline.
+    pub size: Option<[f32; 2]>,
+    pub depth: f32,
+    /// Why it couldn't be drawn.
+    pub msg: Option<String>,
 }
 
 /// What the formatted view shows for one Mermaid block.
@@ -148,6 +163,49 @@ pub enum Deco {
     Image { at: usize, src: String, size: [f32; 2] },
     /// An emoji drawn where its :shortcode: is.
     Emoji { at: usize, glyph: &'static str, size: f32, dim: bool },
+    /// A [toc] line shown as the document's table of contents: each heading's
+    /// level, title and char index, one per `row` points, starting `top`
+    /// points below the line's top.
+    Toc { at: usize, entries: Vec<(usize, String, usize)>, top: f32, row: f32, size: f32, dim: bool },
+    /// A code line's number, drawn in the gutter left of char `at`.
+    LineNo { at: usize, n: usize, size: f32, dim: bool },
+    /// An equation drawn where its TeX is: inline in the room left at char
+    /// `at`, or a $$ block centred on the line starting at `at`, `pad`
+    /// points below its top.
+    Math { at: usize, tex: String, display: bool, size: [f32; 2], depth: f32, pad: f32, dim: bool },
+}
+
+/// Typora's table of contents (base.css `.md-toc { font-size: .9rem }`,
+/// each level indented 2em more, `.md-toc-h1` bold; github theme
+/// `.md-toc { margin-top: 20px; padding-bottom: 20px }`).
+pub const TOC_SCALE: f32 = 0.9;
+pub const TOC_MARGIN: f32 = 20.0;
+
+/// True for Typora's table-of-contents line: `[toc]` alone (any case).
+pub fn is_toc(l: &str) -> bool {
+    l.trim().eq_ignore_ascii_case("[toc]")
+}
+
+/// The last line (index) of YAML front matter at the top, if the document
+/// starts with `---` and has a closing `---` (or `...`) line.
+pub fn front_matter_end(lines: &[&str]) -> Option<usize> {
+    if lines.first().is_none_or(|l| l.trim_end() != "---") {
+        return None;
+    }
+    (1..lines.len()).find(|&i| matches!(lines[i].trim_end(), "---" | "..."))
+}
+
+/// The document without its YAML front matter (for exports, which leave it
+/// out like Typora's).
+pub fn strip_front_matter(md: &str) -> &str {
+    let lines: Vec<&str> = md.split('\n').collect();
+    match front_matter_end(&lines) {
+        Some(end) => {
+            let skip: usize = lines[..=end].iter().map(|l| l.len() + 1).sum();
+            md.get(skip.min(md.len())..).unwrap_or("").trim_start_matches('\n')
+        }
+        None => md,
+    }
 }
 
 /// One cell of a [`Deco::TableGrid`] row.
@@ -484,6 +542,8 @@ struct L<'a, 'm> {
     /// Space to leave before the next piece of text (room for painted
     /// boxes, emoji and table padding).
     pending: f32,
+    /// Drawn equations (see Opts::math).
+    math: &'a HashMap<(String, bool), MathView>,
 }
 
 /// Index just past the `]` matching the `[` at s[0] (nesting allowed).
@@ -735,6 +795,31 @@ impl L<'_, '_> {
                     continue;
                 }
             }
+            // $inline math$: the drawn equation, or its TeX on the line being edited.
+            if c == '$' && !rest.starts_with("$$") {
+                if let Some(end) = crate::math::closing_dollar(rest.as_bytes(), 1) {
+                    flush(self, plain, i);
+                    let tex = &rest[1..end];
+                    let view = self.math.get(&(tex.to_string(), false)).filter(|_| !active).and_then(|v| v.size.map(|s| (s, v.depth)));
+                    match view {
+                        Some(([w, h], depth)) => {
+                            // The equation's room, and a line tall enough for it.
+                            let tall = Sty { line_h: sty.line_h.max(h + 6.0), ..sty };
+                            self.mark_room(&rest[..end + 1], &tall, false, w);
+                            self.decos.push(Deco::Math { at: char_at(i), tex: tex.to_string(), display: false, size: [w, h], depth, pad: 0.0, dim: sty.dim });
+                        }
+                        None => {
+                            self.mark("$", &sty, active, false);
+                            let m = Sty { mono: true, size: (sty.size * 0.88).round(), color: pal.code_text, bold: false, italic: false, script: 0, ..sty };
+                            self.push(tex, &m);
+                            self.mark("$", &sty, active, false);
+                        }
+                    }
+                    i += end + 1;
+                    plain = i;
+                    continue;
+                }
+            }
             // ***bold italic*** / ___bold italic___
             if (rest.starts_with("***") || rest.starts_with("___")) && !rest[3..].starts_with([' ', '*', '_']) {
                 let pat = &rest[..3];
@@ -917,6 +1002,184 @@ enum Kind {
     SetextLine,
     /// A line of a ```mermaid block shown as its diagram.
     Diagram,
+    /// A line of the YAML front matter at the top (its fences included).
+    Front,
+    /// A line of a $$ math block.
+    Math,
+}
+
+/// The $$ math blocks: first and last line (indices) and the TeX between.
+/// `$$` alone on a line opens one that a line ending in `$$` closes; a line
+/// like `$$ x^2 $$` is a block by itself.
+fn math_blocks(lines: &[Line<'_>], kind: &[Kind]) -> Vec<(usize, usize, String)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let t = lines[i].text.trim();
+        if kind[i] != Kind::Normal || !t.starts_with("$$") {
+            i += 1;
+            continue;
+        }
+        if t.len() > 4 && t.ends_with("$$") {
+            out.push((i, i, t[2..t.len() - 2].trim().to_string()));
+            i += 1;
+            continue;
+        }
+        let first = t[2..].trim();
+        let close = (i + 1..lines.len()).take_while(|&j| kind[j] == Kind::Normal).find(|&j| lines[j].text.trim_end().ends_with("$$"));
+        match close {
+            Some(j) => {
+                let mut body: Vec<&str> = Vec::new();
+                if !first.is_empty() {
+                    body.push(first);
+                }
+                for l in &lines[i + 1..j] {
+                    body.push(l.text);
+                }
+                let last = lines[j].text.trim_end();
+                let last = last[..last.len() - 2].trim();
+                if !last.is_empty() {
+                    body.push(last);
+                }
+                out.push((i, j, body.join("\n")));
+                i = j + 1;
+            }
+            None => i += 1,
+        }
+    }
+    out
+}
+
+/// The parts of a line outside `code` spans (byte offset and text).
+fn outside_code(l: &str) -> Vec<(usize, &str)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut from = 0;
+    let b = l.as_bytes();
+    while i < b.len() {
+        if b[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if b[i] == b'`' {
+            let ticks = l[i..].chars().take_while(|c| *c == '`').count();
+            let pat = &l[i..i + ticks];
+            if let Some(j) = l[i + ticks..].find(pat) {
+                out.push((from, &l[from..i]));
+                i += ticks + j + ticks;
+                from = i;
+                continue;
+            }
+            i += ticks;
+            continue;
+        }
+        i += 1;
+    }
+    out.push((from, &l[from.min(l.len())..]));
+    out
+}
+
+/// Every equation in the document, in order: its TeX and whether it's a $$ block.
+pub fn math_items(text: &str) -> Vec<(String, bool)> {
+    let lines = split_lines(text);
+    let (kind, _) = classify_fences(&lines);
+    let blocks = math_blocks(&lines, &kind);
+    let mut out = Vec::new();
+    let mut b = 0;
+    for (i, l) in lines.iter().enumerate() {
+        if let Some(&(b0, b1, ref tex)) = blocks.get(b) {
+            if i == b0 {
+                out.push((tex.clone(), true));
+            }
+            if (b0..=b1).contains(&i) {
+                if i == b1 {
+                    b += 1;
+                }
+                continue;
+            }
+        }
+        if kind[i] != Kind::Normal || !l.text.contains('$') {
+            continue;
+        }
+        for (_, part) in outside_code(l.text) {
+            for (is_math, t) in crate::math::split_inline(part) {
+                if is_math {
+                    out.push((t, false));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The document with each equation swapped for what `f` makes of it (TeX,
+/// $$ block or not), outside code; for exports.
+pub fn map_math(text: &str, f: &mut dyn FnMut(&str, bool) -> String) -> String {
+    let lines = split_lines(text);
+    let (kind, _) = classify_fences(&lines);
+    let blocks = math_blocks(&lines, &kind);
+    let mut out = String::with_capacity(text.len());
+    let mut b = 0;
+    for (i, l) in lines.iter().enumerate() {
+        if let Some(&(b0, b1, ref tex)) = blocks.get(b) {
+            if (b0..=b1).contains(&i) {
+                if i == b0 {
+                    out.push_str(&f(tex, true));
+                }
+                if i == b1 {
+                    b += 1;
+                    if l.nl {
+                        out.push('\n');
+                    }
+                }
+                continue;
+            }
+        }
+        if kind[i] != Kind::Normal || !l.text.contains('$') {
+            out.push_str(l.text);
+        } else {
+            // Code spans sit between the parts and are kept as they were.
+            let parts = outside_code(l.text);
+            let mut pos = 0;
+            for (off, part) in parts {
+                out.push_str(&l.text[pos..off]);
+                // split_inline turns \$ into $; keep escapes as written outside math.
+                let mut k = 0;
+                while k < part.len() {
+                    let rest = &part[k..];
+                    let pb = rest.as_bytes();
+                    if pb[0] == b'\\' {
+                        let n = rest.chars().nth(1).map_or(1, |c| 1 + c.len_utf8());
+                        out.push_str(&rest[..n.min(rest.len())]);
+                        k += n.min(rest.len());
+                        continue;
+                    }
+                    if pb[0] == b'$' && pb.get(1) != Some(&b'$') {
+                        if let Some(end) = crate::math::closing_dollar(pb, 1) {
+                            out.push_str(&f(&rest[1..end], false));
+                            k += end + 1;
+                            continue;
+                        }
+                    }
+                    if pb[0] == b'$' {
+                        let run = rest.bytes().take_while(|c| *c == b'$').count();
+                        out.push_str(&rest[..run]);
+                        k += run;
+                        continue;
+                    }
+                    let c = rest.chars().next().unwrap();
+                    out.push(c);
+                    k += c.len_utf8();
+                }
+                pos = off + part.len();
+            }
+            out.push_str(&l.text[pos..]);
+        }
+        if l.nl {
+            out.push('\n');
+        }
+    }
+    out
 }
 
 /// The picture source when a line holds nothing but an image
@@ -1285,7 +1548,7 @@ pub fn layout(text: &str, o: &Opts, measure: &mut Measure<'_>) -> (LayoutJob, Ve
         script: 0,
     };
     let refs: HashSet<String> = lines.iter().filter_map(|l| ref_def(l.text)).collect();
-    let mut lo = L { job: LayoutJob::default(), decos: Vec::new(), pal, measure, refs: &refs, pending: 0.0 };
+    let mut lo = L { job: LayoutJob::default(), decos: Vec::new(), pal, measure, refs: &refs, pending: 0.0, math: &o.math };
     if lines.is_empty() {
         lo.job.append("", 0.0, tf(&body));
         return (lo.job, lo.decos);
@@ -1354,6 +1617,26 @@ pub fn layout(text: &str, o: &Opts, measure: &mut Measure<'_>) -> (LayoutJob, Ve
         }
     }
 
+    // $$ math blocks.
+    let mblocks = math_blocks(&lines, &kind);
+    let mut math_of: Vec<Option<usize>> = vec![None; n];
+    for (k, &(b0, b1, _)) in mblocks.iter().enumerate() {
+        for i in b0..=b1 {
+            kind[i] = Kind::Math;
+            math_of[i] = Some(k);
+        }
+    }
+    // YAML front matter at the very top: a grey box of monospace text.
+    let texts: Vec<&str> = lines.iter().map(|l| l.text).collect();
+    let front_end = front_matter_end(&texts);
+    if let Some(end) = front_end {
+        for k in kind.iter_mut().take(end + 1) {
+            *k = Kind::Front;
+        }
+    }
+    let mut code_line = 0usize;
+    let gutter = if o.code_lines { (lo.measure)("000", &FontId::monospace((o.size * 0.875).round())) + 14.0 } else { 0.0 };
+
     // Mermaid blocks show only their diagram (their text is edited in the
     // source or side-by-side view).
     let mut diagram_at: Vec<Option<usize>> = vec![None; n];
@@ -1420,8 +1703,62 @@ pub fn layout(text: &str, o: &Opts, measure: &mut Measure<'_>) -> (LayoutJob, Ve
 
         let mut nl_sty = base;
         match kind[i] {
+            Kind::Math => {
+                let (b0, b1, ref tex) = mblocks[math_of[i].unwrap_or(0)];
+                let editing = cur_line.is_some_and(|c| b0 <= c && c <= b1);
+                let view = o.math.get(&(tex.clone(), true)).cloned().unwrap_or_default();
+                match (editing, view.size) {
+                    (false, Some([w, h])) => {
+                        // The equation, centred, with Typora's .8em above it (MathJax_Display).
+                        let s = if i == b0 {
+                            let (w2, h2) = if w > o.wrap { (o.wrap, h * o.wrap / w) } else { (w, h) };
+                            let pad = (o.size * crate::math::DISPLAY_MARGIN_TOP).round();
+                            lo.decos.push(Deco::Math { at: start, tex: tex.clone(), display: true, size: [w2, h2], depth: view.depth, pad, dim });
+                            Sty { color: Color32::TRANSPARENT, size: 0.1, line_h: h2 + 2.0 * pad, ..base }
+                        } else {
+                            Sty { color: Color32::TRANSPARENT, size: 0.1, line_h: 1.0, ..base }
+                        };
+                        lo.push(l, &s);
+                        nl_sty = s;
+                    }
+                    _ => {
+                        // Being edited (or still being drawn): its TeX, in a code box.
+                        if i == b0 {
+                            lo.decos.push(Deco::Code { start, end: lines[b1].start });
+                            let note = match (&view.msg, editing) {
+                                (Some(m), _) => format!("Math: {m}"),
+                                (None, true) => "Math".into(),
+                                (None, false) => "Drawing…".into(),
+                            };
+                            lo.decos.push(Deco::CodeLang { at: start, lang: note });
+                        }
+                        lo.push(l, &code);
+                        nl_sty = code;
+                    }
+                }
+            }
+            Kind::Front => {
+                // Typora's github theme: `pre.md-meta-block { font-size: 85%;
+                // line-height: 1.45; background: #f7f7f7; color: #777 }`.
+                let meta = Sty { mono: true, size: (o.size * 0.85).round(), color: pal.muted, line_h: (o.size * 0.85 * 1.45).round(), ..base };
+                let fence = i == 0 || Some(i) == front_end;
+                if fence {
+                    let fs = if active { Sty { color: pal.faint, ..meta } } else { Sty { color: Color32::TRANSPARENT, size: 0.1, line_h: 12.0, ..meta } };
+                    lo.push(l, &fs);
+                    nl_sty = fs;
+                    if i == 0 {
+                        code_start = Some(start);
+                    } else {
+                        lo.decos.push(Deco::Code { start: code_start.take().unwrap_or(0), end: start });
+                    }
+                } else {
+                    lo.push(l, &meta);
+                    nl_sty = meta;
+                }
+            }
             Kind::FenceOpen => {
                 hl_state = highlight::State::default();
+                code_line = 0;
                 code_start = Some(start);
                 if !langs[i].is_empty() {
                     lo.decos.push(Deco::CodeLang { at: start, lang: langs[i].clone() });
@@ -1462,6 +1799,11 @@ pub fn layout(text: &str, o: &Opts, measure: &mut Measure<'_>) -> (LayoutJob, Ve
                 nl_sty = s;
             }
             Kind::Code => {
+                if o.code_lines {
+                    code_line += 1;
+                    lo.decos.push(Deco::LineNo { at: start, n: code_line, size: code.size, dim });
+                    lo.pad_last(gutter);
+                }
                 match highlight::spec(&langs[i]) {
                     Some(sp) => {
                         for (r, tok) in highlight::line(&sp, l, &mut hl_state) {
@@ -1662,6 +2004,17 @@ pub fn layout(text: &str, o: &Opts, measure: &mut Measure<'_>) -> (LayoutJob, Ve
                     nl_sty = ts;
                 }
             }
+            Kind::Normal if is_toc(l) && !active => {
+                // [toc]: the headings, listed in the space of this line.
+                let entries = crate::edit::headings(text);
+                let ts = (o.size * TOC_SCALE).round();
+                let row = (ts * 1.6).round();
+                let height = TOC_MARGIN + row * entries.len().max(1) as f32 + TOC_MARGIN;
+                let s = Sty { color: Color32::TRANSPARENT, size: 0.1, line_h: height, ..base };
+                lo.push(l, &s);
+                lo.decos.push(Deco::Toc { at: start, entries, top: TOC_MARGIN, row, size: ts, dim });
+                nl_sty = s;
+            }
             Kind::Normal => {
                 let picture = if active { None } else { image_only(l).and_then(|src| o.images.get(&src).map(|sz| (src, *sz))) };
                 if let Some((src, [w, h])) = picture {
@@ -1836,7 +2189,17 @@ mod tests {
     fn opts(cursor: Option<usize>, focus: bool) -> Opts {
         let mut images = HashMap::new();
         images.insert("pic.png".to_string(), [200.0, 100.0]);
-        Opts { cursor, focus, size: 16.0, pal: pal(), wrap: 600.0, images: Arc::new(images), diagrams: Arc::new(vec![DiagramView { size: Some([300.0, 200.0]), msg: None }]) }
+        Opts {
+            cursor,
+            focus,
+            size: 16.0,
+            pal: pal(),
+            wrap: 600.0,
+            images: Arc::new(images),
+            diagrams: Arc::new(vec![DiagramView { size: Some([300.0, 200.0]), msg: None }]),
+            code_lines: false,
+            math: Default::default(),
+        }
     }
 
     const SAMPLE: &str = "Heading One\n===========\n\nHeading Two\n---\n\n# Title {#custom-id}\n## Closed ##\n\n\

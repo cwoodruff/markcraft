@@ -221,6 +221,149 @@
       "value": 1.15,
       "unit": "x the font's line height",
       "estimated": true
+    },
+    {
+      "name": "file history length",
+      "group": "git",
+      "value": 500,
+      "unit": "commits",
+      "source": "MarkCraft design (Typora has no git): git log --follow -n 500"
+    },
+    {
+      "name": "default branch for a new repository",
+      "group": "git",
+      "value": "main",
+      "source": "MarkCraft design: git init -b main unless init.defaultBranch is set"
+    },
+    {
+      "name": "find match tint",
+      "group": "find",
+      "value": "rgba(248,192,116,0.3)",
+      "source": "TypeMark/style/base.css .md-search-hit"
+    },
+    {
+      "name": "selected match tint",
+      "group": "find",
+      "value": "#428bca",
+      "source": "TypeMark/style/themes --search-select-bg-color"
+    },
+    {
+      "name": "most matches counted",
+      "group": "find",
+      "value": 10000,
+      "estimated": true
+    },
+    {
+      "name": "folder search delay",
+      "group": "find",
+      "value": 0.25,
+      "unit": "s",
+      "estimated": true
+    },
+    {
+      "name": "recent files listed",
+      "group": "files",
+      "value": 10,
+      "estimated": true
+    },
+    {
+      "name": "recent folders listed",
+      "group": "files",
+      "value": 5,
+      "estimated": true
+    },
+    {
+      "name": "auto save delay after typing",
+      "group": "files",
+      "value": 3,
+      "unit": "s",
+      "source": "TypeMark/appsrc/window/frame.js autoSaveTimer default 3"
+    },
+    {
+      "name": "draft copy interval",
+      "group": "files",
+      "value": 5,
+      "unit": "s",
+      "estimated": true
+    },
+    {
+      "name": "drafts kept",
+      "group": "files",
+      "value": 14,
+      "unit": "days",
+      "estimated": true
+    },
+    {
+      "name": "pasted picture name",
+      "group": "pictures",
+      "value": "image-yyyyMMddHHmmssSSS.png",
+      "source": "TypeMark/appsrc/window/frame.js dateToNumberString"
+    },
+    {
+      "name": "picture folder",
+      "group": "pictures",
+      "value": "<name>.assets",
+      "source": "TypeMark/appsrc/window/frame.js defaultImageStorage 'assert' → ${filename}.assets"
+    },
+    {
+      "name": "table of contents text size",
+      "group": "toc",
+      "value": 0.9,
+      "unit": "rem",
+      "source": "TypeMark/style/base.css .md-toc"
+    },
+    {
+      "name": "table of contents indent per level",
+      "group": "toc",
+      "value": 2,
+      "unit": "em",
+      "source": "TypeMark/style/base.css .md-toc-h2 .md-toc-inner"
+    },
+    {
+      "name": "table of contents margin",
+      "group": "toc",
+      "value": 20,
+      "unit": "px",
+      "source": "TypeMark/style/themes/github.css .md-toc"
+    },
+    {
+      "name": "front matter text size",
+      "group": "front matter",
+      "value": 0.85,
+      "unit": "x body",
+      "source": "TypeMark/style/themes/github.css pre.md-meta-block"
+    },
+    {
+      "name": "front matter line height",
+      "group": "front matter",
+      "value": 1.45,
+      "source": "TypeMark/style/themes/github.css pre.md-meta-block"
+    },
+    {
+      "name": "code line number colour",
+      "group": "code",
+      "value": "#999",
+      "source": "TypeMark/style/codemirror.css .CodeMirror-linenumber"
+    },
+    {
+      "name": "math engine",
+      "group": "math",
+      "value": "MathJax 4 SVG (New Computer Modern)",
+      "source": "TypeMark/lib/MathJax4"
+    },
+    {
+      "name": "math block space above",
+      "group": "math",
+      "value": 0.8,
+      "unit": "em",
+      "source": "TypeMark/style/base.css #write .MathJax_Display"
+    },
+    {
+      "name": "inline math size",
+      "group": "math",
+      "value": 1,
+      "unit": "rem",
+      "source": "TypeMark/style/base.css .math"
     }
   ]
 }

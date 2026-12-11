@@ -1,0 +1,11 @@
+{
+  "name": "markcraft-mathjax",
+  "private": true,
+  "description": "Builds the MathJax that src/math.rs runs (see build.mjs).",
+  "type": "module",
+  "dependencies": {
+    "@mathjax/mathjax-newcm-font": "4.1.3",
+    "@mathjax/src": "4.1.3",
+    "esbuild": "0.28.2"
+  }
+}
