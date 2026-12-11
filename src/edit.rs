@@ -164,6 +164,41 @@ pub fn apply(text: &mut String, cmd: Cmd, a: usize, b: usize) -> Option<(usize, 
             let c = byte_to_char(text, le) + lead.chars().count() + 2;
             Some((c, c + 8))
         }
+        Cmd::ClearFormat => {
+            // The selection, widened over marks that wrap it exactly
+            // ("**bold**" when only "bold" is selected).
+            if ba >= bb {
+                return None;
+            }
+            let (mut ba, mut bb) = (ba, bb);
+            loop {
+                let m = INLINE_MARKS.iter().find(|m| text[..ba].ends_with(*m) && text[bb..].starts_with(*m));
+                match m {
+                    Some(m) => {
+                        ba -= m.len();
+                        bb += m.len();
+                    }
+                    None => break,
+                }
+            }
+            let new = clear_inline(&text[ba..bb]);
+            if new == text[ba..bb] {
+                return None;
+            }
+            text.replace_range(ba..bb, &new);
+            let a2 = byte_to_char(text, ba);
+            Some((a2, a2 + new.chars().count()))
+        }
+        Cmd::InsertDiagram => {
+            // A starter Mermaid diagram on its own lines after the cursor's line.
+            let (_, le) = line_span(text, bb, bb);
+            let lead = if text[..le].trim().is_empty() { "" } else if text[..le].ends_with("\n\n") { "" } else { "\n\n" };
+            let body = "flowchart LR\n  A[Start] --> B[Next step]\n  B --> C[Done]";
+            let t = format!("{lead}```mermaid\n{body}\n```\n");
+            text.insert_str(le, &t);
+            let c = byte_to_char(text, le) + lead.chars().count() + "```mermaid\n".len();
+            Some((c, c + body.chars().count()))
+        }
         Cmd::Rule => {
             let (_, le) = line_span(text, bb, bb);
             let ins = "\n\n---\n";
@@ -173,6 +208,74 @@ pub fn apply(text: &mut String, cmd: Cmd, a: usize, b: usize) -> Option<(usize, 
         }
         _ => None,
     }
+}
+
+/// Inline style marks, longest first.
+const INLINE_MARKS: &[&str] = &["***", "___", "**", "__", "~~", "==", "*", "_", "`", "~", "^"];
+
+/// `s` without inline styling: emphasis, strikethrough, highlight, code and
+/// sub/superscript marks, links (their text kept) and simple HTML tags such as
+/// `<u>` and `<mark>`. Underscores and asterisks inside words, and anything
+/// escaped with `\`, stay.
+pub fn clear_inline(s: &str) -> String {
+    let c: Vec<char> = s.chars().collect();
+    let n = c.len();
+    let word = |i: usize| i < n && c[i].is_alphanumeric();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < n {
+        let ch = c[i];
+        if ch == '\\' && i + 1 < n {
+            out.push(ch);
+            out.push(c[i + 1]);
+            i += 2;
+            continue;
+        }
+        // [text](url) and ![alt](url) → text
+        if ch == '[' || (ch == '!' && i + 1 < n && c[i + 1] == '[') {
+            let open = if ch == '!' { i + 1 } else { i };
+            if let Some(close) = (open + 1..n).find(|&j| c[j] == ']') {
+                if close + 1 < n && c[close + 1] == '(' {
+                    if let Some(end) = (close + 2..n).find(|&j| c[j] == ')') {
+                        out.extend(&c[open + 1..close]);
+                        i = end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        // <u>, </mark>, <sub> … (not <https://…> autolinks)
+        if ch == '<' {
+            if let Some(end) = (i + 1..n.min(i + 12)).find(|&j| c[j] == '>') {
+                let tag: String = c[i + 1..end].iter().collect();
+                let name = tag.trim_start_matches('/');
+                if !name.is_empty() && name.chars().all(|x| x.is_ascii_alphabetic()) {
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        if matches!(ch, '*' | '~' | '=' | '`' | '^') {
+            let run = (i..n).take_while(|&j| c[j] == ch).count();
+            // A lone = or ~ or ^ between words is text (a = b, 2^3).
+            let lone_text = run == 1 && matches!(ch, '=' | '~' | '^') && (i == 0 || c[i - 1] == ' ') && (i + 1 >= n || c[i + 1] == ' ');
+            if !lone_text && !(ch == '=' && run == 1) {
+                i += run;
+                continue;
+            }
+        }
+        if ch == '_' {
+            let run = (i..n).take_while(|&j| c[j] == '_').count();
+            // Only at a word's edge: snake_case stays.
+            if !(i > 0 && word(i - 1) && word(i + run)) {
+                i += run;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
 }
 
 /// Wraps (or unwraps) the selection with a mark like `**`.
@@ -236,6 +339,20 @@ pub fn list_enter(text: &mut String, cursor: usize) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn clear_format_removes_inline_styles() {
+        assert_eq!(clear_inline("**bold**, *it*, ~~gone~~, ==mark==, `code`, H~2~O and [a link](https://x.y)"), "bold, it, gone, mark, code, H2O and a link");
+        assert_eq!(clear_inline("snake_case and a = b and 2 ^ 3 and \\*kept\\*"), "snake_case and a = b and 2 ^ 3 and \\*kept\\*");
+        assert_eq!(clear_inline("<u>under</u> <https://x.y>"), "under <https://x.y>");
+        let mut t = "Some **bold** text".to_string();
+        let r = apply(&mut t, Cmd::ClearFormat, 7, 11);
+        assert_eq!((t.as_str(), r), ("Some bold text", Some((5, 9))), "marks just outside the selection go too");
+        let mut d = "Intro".to_string();
+        apply(&mut d, Cmd::InsertDiagram, 0, 0);
+        assert!(d.starts_with("Intro\n\n```mermaid\nflowchart LR") && d.ends_with("```\n"), "{d}");
+    }
+
     use super::*;
 
     #[test]

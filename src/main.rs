@@ -222,6 +222,10 @@ struct App {
     diagrams: diagram::Diagrams,
     /// The AI agent panel on the right.
     agent: agent_panel::Panel,
+    /// The link under the pointer when the editor's right-click menu opened.
+    menu_link: Option<String>,
+    /// The selection a right-click is keeping (egui drops it on any press).
+    right_hold: Option<(Id, egui::text::CCursorRange)>,
     /// Frames the --screenshot picture waited for diagrams.
     shot_waits: u32,
     last_cursor: Option<(Id, usize)>,
@@ -328,6 +332,8 @@ impl App {
         panes: Default::default(),
         diagrams: Default::default(),
         agent: Default::default(),
+        menu_link: None,
+        right_hold: None,
         shot_waits: 0,
             last_cursor: None,
             allow_close: false,
@@ -886,6 +892,45 @@ impl App {
                 };
                 self.flash(ctx, msg);
             }
+            Cmd::CopyAsMarkdown | Cmd::CopyAsHtml | Cmd::CopyAsPlain => {
+                let md = self.selected_text(ctx);
+                if md.is_empty() {
+                    return;
+                }
+                let out = match cmd {
+                    Cmd::CopyAsHtml => export::to_html_fragment(&md),
+                    Cmd::CopyAsPlain => export::to_plain_text(&md),
+                    _ => md,
+                };
+                match arboard::Clipboard::new().and_then(|mut c| c.set_text(out)) {
+                    Ok(()) => self.flash(ctx, match cmd {
+                        Cmd::CopyAsHtml => "Copied as HTML",
+                        Cmd::CopyAsPlain => "Copied as plain text",
+                        _ => "Copied as Markdown",
+                    }),
+                    Err(e) => self.flash(ctx, format!("Couldn't copy: {e}")),
+                }
+            }
+            Cmd::OpenLink => {
+                if let Some(url) = self.menu_link.clone() {
+                    self.follow_link(ctx, &url);
+                }
+            }
+            Cmd::CopyLink => {
+                if let Some(url) = self.menu_link.clone() {
+                    if arboard::Clipboard::new().and_then(|mut c| c.set_text(url)).is_ok() {
+                        self.flash(ctx, "Link address copied");
+                    }
+                }
+            }
+            Cmd::SearchWeb => {
+                let q: String = self.selected_text(ctx).split_whitespace().collect::<Vec<_>>().join(" ");
+                if !q.is_empty() {
+                    let url = format!("https://www.google.com/search?q={}", url_encode(&q.chars().take(300).collect::<String>()));
+                    self.follow_link(ctx, &url);
+                }
+            }
+            Cmd::AskAssistant(k) => self.agent_ask(ctx, k as usize),
             Cmd::Print => {
                 // The system print dialog (pages laid out as for PDF export, always light).
                 let stem = self.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Untitled".into());
@@ -1057,6 +1102,23 @@ impl App {
             }
         }
         ctx.memory_mut(|m| m.request_focus(id));
+    }
+
+    /// The text selected in the editor commands act on (empty when none).
+    fn selected_text(&self, ctx: &egui::Context) -> String {
+        let id = self.target_editor(ctx);
+        let n = self.text.chars().count();
+        let focused = ctx.memory(|m| m.has_focus(id));
+        let state = egui::text_edit::TextEditState::load(ctx, id);
+        let (a, b) = match (focused, state.and_then(|s| s.cursor.char_range()), self.last_selection) {
+            (false, _, Some((sid, a, b))) if sid == id => (a.min(n), b.min(n)),
+            (_, Some(r), _) => {
+                let (p, s) = (r.primary.index.0.min(n), r.secondary.index.0.min(n));
+                (p.min(s), p.max(s))
+            }
+            _ => (n, n),
+        };
+        self.text.chars().skip(a).take(b - a).collect()
     }
 
     fn apply_edit(&mut self, ctx: &egui::Context, cmd: Cmd) {
@@ -1742,6 +1804,11 @@ impl App {
         };
         let scroll_to = self.scroll_to.filter(|s| s.0 == id);
         let typewriter = self.typewriter;
+        // The right-click menu (Copy As, Format, Paragraph, Insert, Ask Assistant…).
+        let has_sel = self.last_selection.is_some_and(|s| s.0 == id && s.1 < s.2);
+        let mut menu_link = self.menu_link.clone();
+        let mut right_hold = self.right_hold;
+        let mut menu_pick: Option<Cmd> = None;
         let text = &mut self.text;
         let mut out = None;
         let mut new_cursor = None;
@@ -1763,7 +1830,8 @@ impl App {
                 ui.add_space(side);
                 let bg = ui.painter().add(Shape::Noop);
                 let min_h = (ui.clip_rect().height() - 80.0).max(100.0);
-                let o = egui::TextEdit::multiline(text)
+                let sel_before = egui::text_edit::TextEditState::load(ui.ctx(), id).and_then(|s| s.cursor.char_range());
+                let mut o = egui::TextEdit::multiline(text)
                     .id(id)
                     .frame(egui::Frame::NONE)
                     .desired_width(col)
@@ -2000,11 +2068,22 @@ impl App {
                     }
                 }
                 line_ys = line_tops(&o, origin);
+                keep_selection_on_right_click(ui.ctx(), id, &mut o, sel_before, &mut right_hold);
+                if let Some((_, link)) = right_click_target(&o, text.as_str(), ui.ctx(), id) {
+                    menu_link = link;
+                }
+                o.response.response.context_menu(|ui| menu_pick = editor_context_menu(ui, menu_link.is_some(), has_sel));
                 out = Some(o);
             });
             ui.add_space((ui.clip_rect().height() * if typewriter { 0.5 } else { 0.15 }).max(80.0));
         });
         self.panes[pane].record(line_ys, &sa);
+        self.menu_link = menu_link;
+        self.right_hold = right_hold;
+        if let Some(c) = menu_pick {
+            self.cmds.push(c);
+            ui.ctx().request_repaint();
+        }
         if let Some(o) = out {
             self.after_editor(ui.ctx(), id, &o);
         }
@@ -2116,6 +2195,11 @@ impl App {
         };
         let scroll_to = self.scroll_to.filter(|s| s.0 == id);
         let typewriter = self.typewriter;
+        // The right-click menu (Copy As, Format, Paragraph, Insert, Ask Assistant…).
+        let has_sel = self.last_selection.is_some_and(|s| s.0 == id && s.1 < s.2);
+        let mut menu_link = self.menu_link.clone();
+        let mut right_hold = self.right_hold;
+        let mut menu_pick: Option<Cmd> = None;
         let text = &mut self.text;
         let mut out = None;
         let pane = pane_of(id);
@@ -2133,7 +2217,8 @@ impl App {
             ui.horizontal_top(|ui| {
                 ui.add_space(side);
                 let min_h = (ui.clip_rect().height() - 60.0).max(100.0);
-                let o = egui::TextEdit::multiline(text)
+                let sel_before = egui::text_edit::TextEditState::load(ui.ctx(), id).and_then(|s| s.cursor.char_range());
+                let mut o = egui::TextEdit::multiline(text)
                     .id(id)
                     .frame(egui::Frame::NONE)
                     .code_editor()
@@ -2152,11 +2237,22 @@ impl App {
                     }
                 }
                 line_ys = line_tops(&o, origin);
+                keep_selection_on_right_click(ui.ctx(), id, &mut o, sel_before, &mut right_hold);
+                if let Some((_, link)) = right_click_target(&o, text.as_str(), ui.ctx(), id) {
+                    menu_link = link;
+                }
+                o.response.response.context_menu(|ui| menu_pick = editor_context_menu(ui, menu_link.is_some(), has_sel));
                 out = Some(o);
             });
             ui.add_space((ui.clip_rect().height() * if typewriter { 0.5 } else { 0.15 }).max(80.0));
         });
         self.panes[pane].record(line_ys, &sa);
+        self.menu_link = menu_link;
+        self.right_hold = right_hold;
+        if let Some(c) = menu_pick {
+            self.cmds.push(c);
+            ui.ctx().request_repaint();
+        }
         if let Some(o) = out {
             self.after_editor(ui.ctx(), id, &o);
         }
@@ -2307,6 +2403,7 @@ impl App {
             (K::new(Modifiers::NONE, Key::F9), Cmd::ToggleTypewriter),
             (K::new(cs, Key::L), Cmd::ToggleSidebar),
             (K::new(c, Key::J), Cmd::ToggleAgent),
+            (K::new(c, Key::Backslash), Cmd::ClearFormat),
         ];
         for (k, cmd) in table {
             if ctx.input_mut(|i| i.consume_shortcut(&k)) {
@@ -2348,6 +2445,36 @@ impl App {
         if let (Ok(msg), 40) = (std::env::var("MW_AGENT_SAY"), self.frames) {
             self.agent_say(ctx, &msg);
         }
+        // Testing aid: MW_DEMO_CLICK2=x,y,frame: a second, left click (e.g. on a menu item).
+        if let Some((x, y, f)) = std::env::var("MW_DEMO_CLICK2").ok().and_then(|v| {
+            let mut it = v.split(',').map(|p| p.trim().parse::<f32>().ok());
+            Some((it.next()??, it.next()??, it.next()?? as u32))
+        }) {
+            let at = egui::pos2(x, y);
+            let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            if self.frames == f {
+                self.raw_events.push(egui::Event::PointerMoved(at));
+            } else if self.frames == f + 2 {
+                self.raw_events.push(press(true));
+            } else if self.frames == f + 4 {
+                self.raw_events.push(press(false));
+            }
+        }
+        // Testing aid: MW_DEMO_PICK=a,b selects those characters at frame 10.
+        if let (Some((a, b)), 10) = (std::env::var("MW_DEMO_PICK").ok().and_then(|v| {
+            let (a, b) = v.split_once(',')?;
+            Some((a.trim().parse::<usize>().ok()?, b.trim().parse::<usize>().ok()?))
+        }), self.frames) {
+            let id = self.editor_ids()[0];
+            let mut st = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+            st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(a), egui::text::CCursor::new(b))));
+            st.store(ctx, id);
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
+        // Testing aid: MW_AGENT_WIDTH=w sets the assistant panel's width.
+        if let (Some(w), 2) = (std::env::var("MW_AGENT_WIDTH").ok().and_then(|v| v.parse::<f32>().ok()), self.frames) {
+            self.agent.settings.width = w;
+        }
         // Testing aid: MW_DEMO_SCROLL=y scrolls the source pane there at frame 20.
         if let (Some(y), 20) = (std::env::var("MW_DEMO_SCROLL").ok().and_then(|v| v.parse::<f32>().ok()), self.frames) {
             self.panes[0].force = Some(y);
@@ -2359,7 +2486,9 @@ impl App {
             Some((it.next()??, it.next()??, it.next().flatten().unwrap_or(20.0) as u32))
         }) {
             let at = egui::pos2(x, y);
-            let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            // MW_DEMO_RIGHT makes it a right-click.
+            let button = if std::env::var_os("MW_DEMO_RIGHT").is_some() { egui::PointerButton::Secondary } else { egui::PointerButton::Primary };
+            let press = |pressed| egui::Event::PointerButton { pos: at, button, pressed, modifiers: Modifiers::NONE };
             if self.frames == f {
                 self.raw_events.push(egui::Event::PointerMoved(at));
             } else if self.frames == f + 2 {
@@ -2684,6 +2813,100 @@ impl eframe::App for App {
 
         self.screenshot_tick(&ctx);
     }
+}
+
+/// `s` made safe for a web address's query.
+fn url_encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            b' ' => "+".into(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// The editor's right-click menu; returns the command picked. Items that need
+/// selected text are greyed out without one.
+fn editor_context_menu(ui: &mut egui::Ui, on_link: bool, has_sel: bool) -> Option<Cmd> {
+    fn entries(ui: &mut egui::Ui, list: Vec<menu::Entry>, has_sel: bool, picked: &mut Option<Cmd>) {
+        for e in list {
+            match e {
+                menu::Entry::Item(cmd, label, keys) | menu::Entry::Check(cmd, label, keys) => {
+                    let b = egui::Button::new(label).shortcut_text(menu::shortcut_label(keys));
+                    if ui.add_enabled(has_sel || !menu::needs_selection(cmd), b).clicked() {
+                        *picked = Some(cmd);
+                        ui.close();
+                    }
+                }
+                menu::Entry::Sub(title, inner) => {
+                    ui.menu_button(title, |ui| entries(ui, inner, has_sel, picked));
+                }
+                menu::Entry::Sep => {
+                    ui.separator();
+                }
+            }
+        }
+    }
+    ui.set_min_width(220.0);
+    let mut picked = None;
+    entries(ui, menu::context_layout(on_link), has_sel, &mut picked);
+    picked
+}
+
+/// Keeps the selection when the right mouse button goes down on it, so the
+/// right-click menu can act on it (the text box would otherwise replace it
+/// with a cursor where the button was pressed). `before` is the selection
+/// before this frame's input.
+fn keep_selection_on_right_click(
+    ctx: &egui::Context,
+    id: Id,
+    o: &mut egui::text_edit::TextEditOutput,
+    before: Option<egui::text::CCursorRange>,
+    hold: &mut Option<(Id, egui::text::CCursorRange)>,
+) {
+    use egui::PointerButton::Secondary;
+    let (pressed, down, primary) = ctx.input(|i| (i.pointer.button_pressed(Secondary), i.pointer.button_down(Secondary), i.pointer.primary_down()));
+    if pressed && o.response.response.hovered() {
+        *hold = before.filter(|r| r.primary.index != r.secondary.index).map(|r| (id, r));
+    }
+    if std::env::var_os("MW_DEBUG").is_some() && (pressed || down || hold.is_some()) {
+        eprintln!("right: pressed={pressed} down={down} hovered={} before={:?} hold={:?} now={:?} focus={}", o.response.response.hovered(), before.map(|r| (r.secondary.index.0, r.primary.index.0)), hold.map(|h| (h.1.secondary.index.0, h.1.primary.index.0)), o.cursor_range.map(|r| (r.secondary.index.0, r.primary.index.0)), ctx.memory(|m| m.has_focus(id)));
+    }
+    if let Some((hid, r)) = *hold {
+        if hid == id && !primary {
+            let mut st = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+            st.cursor.set_char_range(Some(r));
+            st.store(ctx, id);
+            o.cursor_range = Some(r);
+        }
+    }
+    if !down && !pressed {
+        *hold = None;
+    }
+}
+
+/// On a right-click in an editor: the char under the pointer, so the menu
+/// acts there when it's outside the selection (as on macOS), and the link
+/// there, if any.
+fn right_click_target(o: &egui::text_edit::TextEditOutput, text: &str, ctx: &egui::Context, id: Id) -> Option<(usize, Option<String>)> {
+    if !o.response.response.secondary_clicked() {
+        return None;
+    }
+    let pos = o.response.response.interact_pointer_pos()?;
+    let at = o.galley.cursor_from_pos(pos - o.galley_pos).index.0;
+    let mut st = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+    let inside = st.cursor.char_range().is_some_and(|r| {
+        let (a, b) = (r.primary.index.0.min(r.secondary.index.0), r.primary.index.0.max(r.secondary.index.0));
+        a < b && a <= at && at <= b
+    });
+    if !inside {
+        st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(at))));
+        st.store(ctx, id);
+    }
+    ctx.memory_mut(|m| m.request_focus(id));
+    if std::env::var_os("MW_DEBUG").is_some() { eprintln!("right-click at char {at}: {:?}", live::link_at(text, at)); }
+    Some((at, live::link_at(text, at)))
 }
 
 /// True when two paths name the same file (resolving links and `..`).

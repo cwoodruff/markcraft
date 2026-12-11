@@ -72,3 +72,16 @@ Source: `-[DocumentController openDocumentWithContentsOfURL:display:completionHa
 - MarkCraft's tabs stand in for Typora's windows: File ▸ Open, files opened from Finder and links to Markdown files open in a new tab unless the current tab is an empty, unchanged page; a file that's already open (same resolved location) shows its tab.
 - Clicking a file in the sidebar keeps Typora's file-list behaviour: it replaces the current tab's document unless that has unsaved changes.
 - When two open tabs have files with the same name, each tab (and the title bar) adds as much of the file's folder path as tells them apart, e.g. "README.md — client-a" / "README.md — client-b" (**estimated**: macOS shows this for Typora's windows in the window title and Window menu).
+
+## Right-click menu in the editors (formatted view and source mode)
+Source: Typora's editor context menu (`#context-menu` in `TypeMark/index.html`: Open/Copy link, Cut, Copy, Paste, Copy As, block style, Insert, Search) and its "Copy / Paste As…" submenu (`TypeMark/appsrc/window/frame.js`: Copy as Markdown, Copy as HTML Code, Copy as Plain Text, Paste as Plain Text, Clear Format).
+- On a link: Open Link, Copy Link Address.
+- Cut ⌘X, Copy ⌘C, Paste ⌘V; Copy / Paste As ▸ Copy as Markdown, Copy as HTML Code, Copy as Plain Text, Paste as Plain Text.
+- Format ▸ Bold, Italic, Strikethrough, Code, Hyperlink, Clear Format (⌘\; removes emphasis, strikethrough, highlight, code, sub/superscript, link and simple HTML marks, also marks just outside the selection; snake_case and escaped characters stay).
+- Paragraph ▸ Heading 1–4, Paragraph, Quote, Bullet / Numbered / Task List. Insert ▸ Table, Image, Code Block, Mermaid Diagram (a starter flowchart), Horizontal Line.
+- MarkCraft's own: Ask Assistant ▸ Improve Writing, Fix Spelling and Grammar, Make Shorter, Explain, Summarize, Ask About This… (opens the panel and sends the request about the selection, or the section around the cursor when nothing is selected, without changing the panel's Send choice); Capitalize Title.
+- Search with Google (the selection, opened in the browser), Select All.
+- Items that need selected text are greyed out without one. A right-click on the selection keeps it selected (the text box would otherwise drop it when any mouse button goes down), so the menu acts on it; a right-click outside the selection moves the cursor there first, as macOS text editors do, so Paragraph and Insert act where you clicked.
+- Copy As, Clear Format and Mermaid Diagram are in the menu bar too (Edit ▸ Copy As, Format ▸ Clear Format, Paragraph ▸ Mermaid Diagram).
+
+- Assistant panel, bottom row: the Send choice (Selection, Section, Document) wraps onto a second line when the panel is narrow; the Send / Stop button keeps its own space on the right, so nothing overlaps.

@@ -109,6 +109,71 @@ fn inline_raw(s: &str) -> String {
     inline(&s.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&"))
 }
 
+/// Just the HTML of `md` (no page around it), for "Copy as HTML Code".
+pub fn to_html_fragment(md: &str) -> String {
+    let page = to_html(md, "");
+    let start = page.find("<body>\n").map(|k| k + "<body>\n".len()).unwrap_or(0);
+    let end = page.rfind("</body>").unwrap_or(page.len());
+    page[start..end.max(start)].trim_end().to_string()
+}
+
+/// `md` as plain text (marks removed, one blank line between blocks), for
+/// "Copy as Plain Text".
+pub fn to_plain_text(md: &str) -> String {
+    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+    let mut out = String::new();
+    let mut list: Vec<Option<u64>> = Vec::new();
+    for ev in Parser::new_ext(md, Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS) {
+        match ev {
+            Event::Text(t) | Event::Code(t) => out.push_str(&t),
+            Event::SoftBreak => out.push(' '),
+            Event::HardBreak => out.push('\n'),
+            Event::Start(Tag::List(start)) => list.push(start),
+            Event::End(TagEnd::List(_)) => {
+                list.pop();
+                if list.is_empty() {
+                    out.push('\n');
+                }
+            }
+            Event::Start(Tag::Item) => {
+                out.push_str(&"  ".repeat(list.len().saturating_sub(1)));
+                match list.last_mut() {
+                    Some(Some(n)) => {
+                        out.push_str(&format!("{n}. "));
+                        *n += 1;
+                    }
+                    _ => out.push_str("• "),
+                }
+            }
+            Event::TaskListMarker(done) => out.push_str(if done { "[x] " } else { "[ ] " }),
+            Event::End(TagEnd::Item) => {
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+            Event::End(TagEnd::TableCell) => out.push('\t'),
+            Event::End(TagEnd::TableRow | TagEnd::TableHead) => {
+                if out.ends_with('\t') {
+                    out.pop();
+                }
+                out.push('\n');
+            }
+            Event::End(TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::CodeBlock | TagEnd::BlockQuote(_) | TagEnd::Table) => {
+                if list.is_empty() {
+                    while out.ends_with('\n') {
+                        out.pop();
+                    }
+                    out.push_str("\n\n");
+                } else if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+            _ => {}
+        }
+    }
+    out.trim_end().to_string()
+}
+
 pub fn to_html(md: &str, title: &str) -> String {
     // Turn reference-style links [text][id] into inline ones first.
     let mut md = md.to_string();
@@ -276,6 +341,14 @@ pub fn to_html(md: &str, title: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copies_as_html_and_plain_text() {
+        let md = "# Title\n\nSome **bold** and [a link](https://x.y).\n\n- one\n- two\n";
+        let html = to_html_fragment(md);
+        assert!(html.starts_with("<h1") && html.contains("<strong>bold</strong>") && !html.contains("<body"), "{html}");
+        assert_eq!(to_plain_text(md), "Title\n\nSome bold and a link.\n\n• one\n• two");
+    }
 
     #[test]
     fn exports_extended_syntax() {

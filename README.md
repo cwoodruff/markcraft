@@ -52,6 +52,10 @@ the one-time "Open Anyway" step macOS asks for.
 - **Code blocks** highlighted in 127+ languages.
 - **Paste that keeps formatting** from web pages, Word and Google Docs, turned
   into clean Markdown (or Paste and Match Style for plain text).
+- **A right-click menu** in the editor: Copy as Markdown, HTML or plain text,
+  Format, Paragraph and Insert submenus (tables, images, code, Mermaid diagrams),
+  Clear Format, open or copy the link under the pointer, search the web, and Ask
+  Assistant to improve, fix, shorten, explain or summarize the selection.
 - **Capitalize Title** in APA, AP, Chicago, MLA, AMA, Bluebook or New York Times style.
 - **Focus and typewriter modes**, and System, Light, Paper and Dark themes.
 - **Export and print.** PDF, Word (.docx) and HTML export, with diagrams
@@ -69,7 +73,13 @@ the one-time "Open Anyway" step macOS asks for.
 The newest release is always on the
 [Releases page](https://github.com/cwoodruff/markcraft/releases/latest).
 
-### Since 1.1.0 (not released yet)
+### 1.1.1
+- A right-click menu in the formatted view and source mode with Copy / Paste As,
+  Format, Paragraph, Insert, link, search and Ask Assistant actions; Clear Format
+  (⌘\) and Insert Mermaid Diagram also in the menu bar. Right-clicking selected
+  text keeps it selected, so the menu acts on it.
+- The assistant panel's bottom row no longer overlaps when the panel is narrow:
+  the Selection / Section / Document choice wraps and the Send button keeps its space.
 - Open files with the same name from different folders: File ▸ Open, Finder and
   links open a new tab, and tabs with the same name show their folder.
 - The assistant panel shows file paths as short names, so your folders don't

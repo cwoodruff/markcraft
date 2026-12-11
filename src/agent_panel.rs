@@ -39,6 +39,9 @@ pub struct Panel {
     confirm_delete: bool,
     /// The new name being typed for the shown session.
     pub(crate) renaming: Option<String>,
+    /// What the next message sends instead of the Send choice (set by the
+    /// editor's right-click Ask Assistant).
+    scope_once: Option<Scope>,
     /// The name box just opened (focus it and select the name).
     rename_fresh: bool,
 }
@@ -336,6 +339,7 @@ impl Default for Panel {
             sessions: Vec::new(),
             confirm_delete: false,
             renaming: None,
+            scope_once: None,
             rename_fresh: false,
         };
         p.load_sessions();
@@ -392,7 +396,7 @@ impl App {
         let n = self.text.chars().count();
         let sel = self.last_selection.filter(|s| s.1 < s.2).map(|s| (s.1.min(n), s.2.min(n)));
         let slice = |a: usize, b: usize| self.text.chars().skip(a).take(b - a).collect::<String>();
-        match self.agent.settings.scope {
+        match self.agent.scope_once.unwrap_or(self.agent.settings.scope) {
             Scope::Selection => match sel {
                 Some((a, b)) => ("The selected text".into(), slice(a, b)),
                 None => ("The whole document (nothing is selected)".into(), self.text.clone()),
@@ -404,6 +408,33 @@ impl App {
             }
             Scope::Document => ("The whole document".into(), self.text.clone()),
         }
+    }
+
+    /// The editor's right-click Ask Assistant item `k` (see `menu::ASK`):
+    /// opens the panel and sends the request about the selection (or, with
+    /// nothing selected, the section around the cursor). The last item only
+    /// opens the panel with the message box ready.
+    pub(crate) fn agent_ask(&mut self, ctx: &egui::Context, k: usize) {
+        let Some(&(_, request)) = crate::menu::ASK.get(k) else { return };
+        let has_sel = self.last_selection.is_some_and(|s| s.1 < s.2);
+        if !self.agent.settings.open {
+            self.agent.settings.open = true;
+            self.agent.settings.save();
+        }
+        self.agent.scope_once = Some(if has_sel { Scope::Selection } else { Scope::Section });
+        let what = if has_sel { "the selected text" } else { "the current section" };
+        if request.is_empty() || self.agent.busy {
+            if request.is_empty() {
+                self.agent.input = format!("About {what}: ");
+            } else {
+                self.agent.input = request.replace("the selected text", what);
+                self.flash(ctx, "The assistant is still working: your request is waiting in its message box");
+            }
+            ctx.memory_mut(|m| m.request_focus(egui::Id::new("agent-input")));
+            return;
+        }
+        let msg = request.replace("the selected text", what);
+        self.agent_say(ctx, &msg);
     }
 
     /// Testing aid: sends a message as if typed.
@@ -438,6 +469,7 @@ impl App {
             let _ = std::fs::write(&path, &self.text);
         }
         let (what, part) = self.agent_context();
+        self.agent.scope_once = None;
         let mut prompt = format!("{msg}\n\n---\nFrom MarkCraft: the open document is \"{}\" at {}.", self.doc_name(), path.display());
         if acp {
             prompt += " To change it, edit that file; MarkCraft shows the person your changes (it may have unsaved changes, so read it rather than relying on the copy on disk).";
@@ -1026,18 +1058,25 @@ impl App {
                     );
                 });
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            // What to send on the left (wrapping onto a second line when the
+            // panel is narrow), the Send / Stop button kept clear on the right.
+            ui.horizontal_top(|ui| {
                 ui.add_space(4.0);
-                let scope = &mut self.agent.settings.scope;
-                let before = *scope;
-                ui.label(RichText::new("Send").size(11.5).color(p.muted));
-                ui.selectable_value(scope, Scope::Selection, RichText::new("Selection").size(11.5));
-                ui.selectable_value(scope, Scope::Section, RichText::new("Section").size(11.5));
-                ui.selectable_value(scope, Scope::Document, RichText::new("Document").size(11.5));
-                if *scope != before {
-                    save = true;
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let button_w = 72.0;
+                let left_w = (ui.available_width() - button_w - 8.0).max(60.0);
+                ui.allocate_ui_with_layout(Vec2::new(left_w, 0.0), Layout::left_to_right(Align::Center).with_main_wrap(true), |ui| {
+                    ui.set_max_width(left_w);
+                    let scope = &mut self.agent.settings.scope;
+                    let before = *scope;
+                    ui.label(RichText::new("Send").size(11.5).color(p.muted));
+                    ui.selectable_value(scope, Scope::Selection, RichText::new("Selection").size(11.5));
+                    ui.selectable_value(scope, Scope::Section, RichText::new("Section").size(11.5));
+                    ui.selectable_value(scope, Scope::Document, RichText::new("Document").size(11.5));
+                    if *scope != before {
+                        save = true;
+                    }
+                });
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                     ui.add_space(4.0);
                     if self.agent.busy {
                         if ui.add(secondary("Stop", &p)).clicked() {

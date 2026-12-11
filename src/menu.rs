@@ -63,7 +63,30 @@ pub enum Cmd {
     ThemeLight,
     ThemeDark,
     ThemePaper,
+    // The editor's right-click menu (some are in the menu bar too).
+    CopyAsMarkdown,
+    CopyAsHtml,
+    CopyAsPlain,
+    ClearFormat,
+    InsertDiagram,
+    OpenLink,
+    CopyLink,
+    SearchWeb,
+    /// Ask the assistant about the selection: one of [`ASK`].
+    AskAssistant(u8),
 }
+
+/// The right-click menu's Ask Assistant actions: (label, what to ask). The
+/// request names "the selected text"; with nothing selected it becomes "the
+/// current section". The last one only opens the panel to type a question.
+pub const ASK: &[(&str, &str)] = &[
+    ("Improve Writing", "Improve the writing of the selected text. Keep its meaning, tone and Markdown formatting, and edit it in the document."),
+    ("Fix Spelling and Grammar", "Fix the spelling and grammar of the selected text. Change nothing else, and edit it in the document."),
+    ("Make Shorter", "Make the selected text shorter and clearer without losing anything important. Edit it in the document."),
+    ("Explain", "Explain the selected text in plain words. Don't change the document."),
+    ("Summarize", "Summarize the selected text in a few bullet points. Don't change the document."),
+    ("Ask About This…", ""),
+];
 
 impl Cmd {
     pub fn id(self) -> String {
@@ -149,6 +172,20 @@ pub const ALL: &[Cmd] = &[
     Cmd::ThemeLight,
     Cmd::ThemeDark,
     Cmd::ThemePaper,
+    Cmd::CopyAsMarkdown,
+    Cmd::CopyAsHtml,
+    Cmd::CopyAsPlain,
+    Cmd::ClearFormat,
+    Cmd::InsertDiagram,
+    Cmd::OpenLink,
+    Cmd::CopyLink,
+    Cmd::SearchWeb,
+    Cmd::AskAssistant(0),
+    Cmd::AskAssistant(1),
+    Cmd::AskAssistant(2),
+    Cmd::AskAssistant(3),
+    Cmd::AskAssistant(4),
+    Cmd::AskAssistant(5),
 ];
 
 /// One entry of a menu: a command, a separator, or a check item.
@@ -158,6 +195,112 @@ pub enum Entry {
     /// A submenu.
     Sub(&'static str, Vec<Entry>),
     Sep,
+}
+
+/// The editor's right-click menu (formatted view and source mode), modelled
+/// on Typora's (`#context-menu` in TypeMark/index.html and its
+/// "Copy / Paste As…" submenu in appsrc/window/frame.js): the link under the
+/// pointer, the clipboard, Copy / Paste As, Format, Paragraph and Insert
+/// submenus, then what MarkCraft adds (Ask Assistant, Capitalize Title), a
+/// web search for the selection, and Select All.
+pub fn context_layout(on_link: bool) -> Vec<Entry> {
+    use Entry::*;
+    let mut v = Vec::new();
+    if on_link {
+        v.extend([Item(Cmd::OpenLink, "Open Link", ""), Item(Cmd::CopyLink, "Copy Link Address", ""), Sep]);
+    }
+    v.extend([
+        Item(Cmd::Cut, "Cut", "CmdOrCtrl+X"),
+        Item(Cmd::Copy, "Copy", "CmdOrCtrl+C"),
+        Item(Cmd::Paste, "Paste", "CmdOrCtrl+V"),
+        Sub(
+            "Copy / Paste As",
+            vec![
+                Item(Cmd::CopyAsMarkdown, "Copy as Markdown", ""),
+                Item(Cmd::CopyAsHtml, "Copy as HTML Code", ""),
+                Item(Cmd::CopyAsPlain, "Copy as Plain Text", ""),
+                Sep,
+                Item(Cmd::PastePlain, "Paste as Plain Text", "CmdOrCtrl+Alt+Shift+V"),
+            ],
+        ),
+        Sep,
+        Sub(
+            "Format",
+            vec![
+                Item(Cmd::Bold, "Bold", "CmdOrCtrl+B"),
+                Item(Cmd::Italic, "Italic", "CmdOrCtrl+I"),
+                Item(Cmd::Strike, "Strikethrough", "CmdOrCtrl+Shift+X"),
+                Item(Cmd::InlineCode, "Code", "CmdOrCtrl+Shift+Backquote"),
+                Item(Cmd::Link, "Hyperlink", "CmdOrCtrl+K"),
+                Sep,
+                Item(Cmd::ClearFormat, "Clear Format", "CmdOrCtrl+Backslash"),
+            ],
+        ),
+        Sub(
+            "Paragraph",
+            vec![
+                Item(Cmd::Heading(1), "Heading 1", "CmdOrCtrl+1"),
+                Item(Cmd::Heading(2), "Heading 2", "CmdOrCtrl+2"),
+                Item(Cmd::Heading(3), "Heading 3", "CmdOrCtrl+3"),
+                Item(Cmd::Heading(4), "Heading 4", "CmdOrCtrl+4"),
+                Item(Cmd::Paragraph, "Paragraph", "CmdOrCtrl+0"),
+                Sep,
+                Item(Cmd::Quote, "Quote", "CmdOrCtrl+Alt+Q"),
+                Item(Cmd::BulletList, "Bullet List", "CmdOrCtrl+Alt+U"),
+                Item(Cmd::NumberList, "Numbered List", "CmdOrCtrl+Alt+O"),
+                Item(Cmd::TaskList, "Task List", "CmdOrCtrl+Alt+X"),
+            ],
+        ),
+        Sub(
+            "Insert",
+            vec![
+                Item(Cmd::Table, "Table", "CmdOrCtrl+Alt+T"),
+                Item(Cmd::Image, "Image", "CmdOrCtrl+Control+I"),
+                Item(Cmd::CodeBlock, "Code Block", "CmdOrCtrl+Alt+C"),
+                Item(Cmd::InsertDiagram, "Mermaid Diagram", ""),
+                Item(Cmd::Rule, "Horizontal Line", "CmdOrCtrl+Alt+Minus"),
+            ],
+        ),
+        Sep,
+        Sub("Ask Assistant", ASK.iter().enumerate().map(|(i, (label, _))| Item(Cmd::AskAssistant(i as u8), label, "")).collect()),
+        Item(Cmd::CapTitle, "Capitalize Title", "CmdOrCtrl+Alt+Shift+T"),
+        Item(Cmd::SearchWeb, "Search with Google", ""),
+        Sep,
+        Item(Cmd::SelectAll, "Select All", "CmdOrCtrl+A"),
+    ]);
+    v
+}
+
+/// Commands that act on selected text (greyed out without a selection).
+pub fn needs_selection(cmd: Cmd) -> bool {
+    matches!(cmd, Cmd::Cut | Cmd::Copy | Cmd::CopyAsMarkdown | Cmd::CopyAsHtml | Cmd::CopyAsPlain | Cmd::ClearFormat | Cmd::SearchWeb)
+}
+
+/// A shortcut as the menus show it: "⌘⇧X" on a Mac, "Ctrl+Shift+X" elsewhere.
+pub fn shortcut_label(keys: &str) -> String {
+    if keys.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<&str> = keys.split('+').collect();
+    let (mods, key) = parts.split_at(parts.len() - 1);
+    let key = match key[0] {
+        "Backquote" => "`",
+        "Backslash" => "\\",
+        "Minus" => "-",
+        "Slash" => "/",
+        "Equal" => "=",
+        k => k,
+    };
+    if cfg!(target_os = "macos") {
+        let order = [("Control", "⌃"), ("Alt", "⌥"), ("Shift", "⇧"), ("CmdOrCtrl", "⌘")];
+        let mut out: String = order.iter().filter(|(m, _)| mods.contains(m)).map(|(_, s)| *s).collect();
+        out.push_str(key);
+        out
+    } else {
+        let mut out: Vec<String> = mods.iter().map(|m| if *m == "CmdOrCtrl" { "Ctrl".into() } else { m.to_string() }).collect();
+        out.push(key.to_string());
+        out.join("+")
+    }
 }
 
 /// The menus, shared by the native macOS bar and the in-window bar elsewhere.
@@ -199,6 +342,14 @@ pub fn layout() -> Vec<(&'static str, Vec<Entry>)> {
                 Item(Cmd::Paste, "Paste", "CmdOrCtrl+V"),
                 Item(Cmd::PastePlain, "Paste and Match Style", "CmdOrCtrl+Alt+Shift+V"),
                 Item(Cmd::PasteFormatted, "Paste Formatted Text as Markdown", "CmdOrCtrl+Alt+V"),
+                Sub(
+                    "Copy As",
+                    vec![
+                        Item(Cmd::CopyAsMarkdown, "Copy as Markdown", ""),
+                        Item(Cmd::CopyAsHtml, "Copy as HTML Code", ""),
+                        Item(Cmd::CopyAsPlain, "Copy as Plain Text", ""),
+                    ],
+                ),
                 Item(Cmd::SelectAll, "Select All", "CmdOrCtrl+A"),
             ],
         ),
@@ -215,6 +366,7 @@ pub fn layout() -> Vec<(&'static str, Vec<Entry>)> {
                 Sep,
                 Item(Cmd::Table, "Table", "CmdOrCtrl+Alt+T"),
                 Item(Cmd::CodeBlock, "Code Block", "CmdOrCtrl+Alt+C"),
+                Item(Cmd::InsertDiagram, "Mermaid Diagram", ""),
                 Item(Cmd::Quote, "Quote", "CmdOrCtrl+Alt+Q"),
                 Sep,
                 Item(Cmd::NumberList, "Numbered List", "CmdOrCtrl+Alt+O"),
@@ -231,6 +383,7 @@ pub fn layout() -> Vec<(&'static str, Vec<Entry>)> {
                 Item(Cmd::Italic, "Italic", "CmdOrCtrl+I"),
                 Item(Cmd::InlineCode, "Code", "CmdOrCtrl+Shift+Backquote"),
                 Item(Cmd::Strike, "Strikethrough", "CmdOrCtrl+Shift+X"),
+                Item(Cmd::ClearFormat, "Clear Format", "CmdOrCtrl+Backslash"),
                 Sep,
                 Item(Cmd::Link, "Hyperlink", "CmdOrCtrl+K"),
                 Item(Cmd::Image, "Image", "CmdOrCtrl+Control+I"),

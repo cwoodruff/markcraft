@@ -2813,7 +2813,7 @@ dependencies = [
 
 [[package]]
 name = "markcraft"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "ab_glyph",
  "arboard",
