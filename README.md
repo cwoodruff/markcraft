@@ -96,7 +96,7 @@ the one-time "Open Anyway" step macOS asks for.
 The newest release is always on the
 [Releases page](https://github.com/cwoodruff/markcraft/releases/latest).
 
-### Since 1.2.1 (not released yet)
+### 1.2.2
 - Selecting text no longer makes the lines jump about.
 - Dragging a selection past the top or bottom of the page scrolls it, so you can
   select more than fits on screen.
