@@ -1993,10 +1993,13 @@ impl App {
         let mermaid = live::mermaid_ranges(&self.text);
         self.step_over_diagrams(ui.ctx(), id, &mermaid);
         let focused = ui.ctx().memory(|m| m.has_focus(id));
+        // The line whose Markdown marks show. While text is selected it stays
+        // the line the selection started on: following the moving end made
+        // each line it crossed open and close, so the page jumped about.
         let cursor = if focused {
             egui::text_edit::TextEditState::load(ui.ctx(), id)
                 .and_then(|s| s.cursor.char_range())
-                .map(|r| r.primary.index.0)
+                .map(|r| if r.primary.index != r.secondary.index { r.secondary.index.0 } else { r.primary.index.0 })
         } else {
             None
         };
@@ -2097,6 +2100,7 @@ impl App {
             area = area.vertical_scroll_offset(y);
         }
         let mut line_ys = Vec::new();
+        let mut auto_step = 0.0;
         let sa = area.show(ui, |ui| {
             let origin = ui.max_rect().top();
             let avail = ui.available_width();
@@ -2116,6 +2120,11 @@ impl App {
                     .lock_focus(true)
                     .layouter(&mut layouter)
                     .show(ui);
+                auto_step = autoscroll_while_selecting(ui, &o);
+                if std::env::var_os("MW_DEBUG_DRAG").is_some() {
+                    let r = o.cursor_range.map(|r| (r.secondary.index.0, r.primary.index.0));
+                    eprintln!("page height {:.0} selection {r:?} dragged {}", o.galley.rect.height(), o.response.response.dragged());
+                }
                 let galley_pos = o.galley_pos;
                 let rect_of = |c: usize| o.galley.pos_from_cursor(egui::text::CCursor::new(c)).translate(galley_pos.to_vec2());
                 // Painted extras: code boxes, quote bars, rules, bullets, boxes.
@@ -2425,6 +2434,10 @@ impl App {
             ui.add_space((ui.clip_rect().height() * if typewriter { 0.5 } else { 0.15 }).max(80.0));
         });
         self.panes[pane].record(line_ys, &sa);
+        if auto_step != 0.0 {
+            let max = (sa.content_size.y - sa.inner_rect.height()).max(0.0);
+            self.panes[pane].force = Some((sa.state.offset().y + auto_step).clamp(0.0, max));
+        }
         self.menu_link = menu_link;
         self.menu_word = menu_word;
         if let Some(pick) = spell_pick {
@@ -2575,6 +2588,7 @@ impl App {
             area = area.vertical_scroll_offset(y);
         }
         let mut line_ys = Vec::new();
+        let mut auto_step = 0.0;
         let sa = area.show(ui, |ui| {
             let origin = ui.max_rect().top();
             let avail = ui.available_width();
@@ -2595,6 +2609,11 @@ impl App {
                     .lock_focus(true)
                     .layouter(&mut layouter)
                     .show(ui);
+                auto_step = autoscroll_while_selecting(ui, &o);
+                if std::env::var_os("MW_DEBUG_DRAG").is_some() {
+                    let r = o.cursor_range.map(|r| (r.secondary.index.0, r.primary.index.0));
+                    eprintln!("page height {:.0} selection {r:?} dragged {}", o.galley.rect.height(), o.response.response.dragged());
+                }
                 let gp = o.galley_pos.to_vec2();
                 let rect_of = |c: usize| o.galley.pos_from_cursor(egui::text::CCursor::new(c)).translate(gp);
                 if !find_hits.is_empty() {
@@ -2627,6 +2646,10 @@ impl App {
             ui.add_space((ui.clip_rect().height() * if typewriter { 0.5 } else { 0.15 }).max(80.0));
         });
         self.panes[pane].record(line_ys, &sa);
+        if auto_step != 0.0 {
+            let max = (sa.content_size.y - sa.inner_rect.height()).max(0.0);
+            self.panes[pane].force = Some((sa.state.offset().y + auto_step).clamp(0.0, max));
+        }
         self.menu_link = menu_link;
         self.menu_word = menu_word;
         if let Some(pick) = spell_pick {
@@ -2808,6 +2831,32 @@ impl App {
         }
         if let (Ok(msg), 40) = (std::env::var("MW_AGENT_SAY"), self.frames) {
             self.agent_say(ctx, &msg);
+        }
+        // Testing aid: MW_DEMO_DRAG=x1,y1,x2,y2,frame: press at (x1,y1), drag to
+        // (x2,y2) over 20 frames, hold there 60 frames, then let go.
+        if let Some(v) = std::env::var("MW_DEMO_DRAG").ok().and_then(|v| v.split(',').map(|p| p.trim().parse::<f32>().ok()).collect::<Option<Vec<f32>>>()) {
+            if v.len() == 5 {
+                let (a, b, f) = (egui::pos2(v[0], v[1]), egui::pos2(v[2], v[3]), v[4] as u32);
+                let btn = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+                let n = self.frames;
+                if n == f {
+                    self.raw_events.push(egui::Event::PointerMoved(a));
+                } else if n == f + 1 {
+                    self.raw_events.push(btn(a, true));
+                } else if n > f + 1 && n <= f + 21 {
+                    let t = (n - f - 1) as f32 / 20.0;
+                    let p = a + (b - a) * t;
+                    // Leaving the window, it says so first (as the windowing system does).
+                    let inside = ctx.content_rect().contains(p);
+                    let was = ctx.content_rect().contains(a + (b - a) * ((n - f - 2) as f32 / 20.0));
+                    if was && !inside {
+                        self.raw_events.push(egui::Event::PointerGone);
+                    }
+                    self.raw_events.push(egui::Event::PointerMoved(p));
+                } else if n == f + 81 {
+                    self.raw_events.push(btn(b, false));
+                }
+            }
         }
         // Testing aid: MW_DEMO_CLICK2=x,y,frame: a second, left click (e.g. on a menu item).
         if let Some((x, y, f)) = std::env::var("MW_DEMO_CLICK2").ok().and_then(|v| {
@@ -4227,6 +4276,38 @@ fn editor_context_menu(ui: &mut egui::Ui, on_link: bool, has_sel: bool) -> Optio
     let mut picked = None;
     entries(ui, menu::context_layout(on_link), has_sel, &mut picked);
     picked
+}
+
+/// Dragging a selection near or past the top or bottom of the page scrolls
+/// it, so the selection goes on into text that isn't in view yet; the
+/// further, the faster. Returns how far to scroll (points, down positive);
+/// the caller moves the page by exactly that much, without egui's scroll
+/// animation, which restarted every frame and barely moved.
+fn autoscroll_while_selecting(ui: &mut egui::Ui, o: &egui::text_edit::TextEditOutput) -> f32 {
+    let r = &o.response.response;
+    if !r.dragged_by(egui::PointerButton::Primary) {
+        return 0.0;
+    }
+    let Some(pos) = ui.input(|i| i.pointer.latest_pos()) else { return 0.0 };
+    let view = ui.clip_rect();
+    // Scrolling starts in a band along the edge (a full-screen window leaves
+    // no room below it for the mouse), then speeds up the deeper the pointer
+    // goes into the band and beyond it.
+    let band = (view.height() * 0.08).clamp(24.0, 48.0);
+    let past = if pos.y > view.bottom() - band {
+        pos.y - (view.bottom() - band)
+    } else if pos.y < view.top() + band {
+        pos.y - (view.top() + band)
+    } else {
+        return 0.0;
+    };
+    // Points a frame: about 2 at the band's edge, 12 at the window's edge, up to 50 well past it.
+    let step = (2.0 + past.abs() * 0.4).min(50.0) * past.signum();
+    if std::env::var_os("MW_DEBUG_DRAG").is_some() {
+        eprintln!("autoscroll view {:?} pointer {:?} step {step:.1}", view.y_range(), pos.y);
+    }
+    ui.ctx().request_repaint();
+    step
 }
 
 /// What the right-click menu's spelling part chose.

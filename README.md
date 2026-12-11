@@ -96,6 +96,11 @@ the one-time "Open Anyway" step macOS asks for.
 The newest release is always on the
 [Releases page](https://github.com/cwoodruff/markcraft/releases/latest).
 
+### Since 1.2.1 (not released yet)
+- Selecting text no longer makes the lines jump about.
+- Dragging a selection past the top or bottom of the page scrolls it, so you can
+  select more than fits on screen.
+
 ### 1.2.1
 - Files opened from File Explorer (Windows) or a file manager (Linux) while
   MarkCraft is running open as new tabs in that window, instead of starting
