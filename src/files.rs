@@ -113,10 +113,13 @@ pub fn preview_of(path: &Path) -> String {
     let text = String::from_utf8_lossy(&buf);
     // Front matter and a [toc] line aren't the article's text.
     let text = crate::live::strip_front_matter(&text);
+    // Equations aren't readable as a preview: $$ blocks are left out and
+    // inline $…$ shows as "…".
+    let text = crate::live::map_math(text, &mut |_, display| if display { String::new() } else { "…".into() });
     let mut out = String::new();
     for line in text.lines() {
         let l = line.trim().trim_start_matches(['#', '>', '-', '*', '+', '|']).trim();
-        if l.is_empty() || l.starts_with("```") || l.starts_with("$$") || crate::live::is_hr(line) || crate::live::is_toc(line) {
+        if l.is_empty() || l.starts_with("```") || crate::live::is_hr(line) || crate::live::is_toc(line) {
             continue;
         }
         let cleaned: String = l.chars().filter(|c| !matches!(c, '*' | '_' | '`' | '[' | ']' | '|')).collect();

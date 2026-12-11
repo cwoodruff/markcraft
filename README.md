@@ -2,7 +2,7 @@
 
 **An AI-enhanced Markdown editor that formats as you write.**
 
-![MarkCraft 1.1.0: the AI assistant proposing a change as a before-and-after card with Accept and Reject](marketing/markcraft-1.2.0-featured.png)
+![MarkCraft 1.2.0: an equation typeset in the page, Find highlighting every match, and line numbers in a code block](marketing/markcraft-1.2.0-featured.png)
 
 MarkCraft is a calm, fast Markdown editor for Mac, Windows and Linux. You write
 in a clean formatted view where headings, lists, tables and code blocks look
@@ -43,7 +43,9 @@ the one-time "Open Anyway" step macOS asks for.
 - **A folder in the sidebar.** File ▸ Open Folder shows every Markdown file as a
   title and a short preview; an outline of the current document is one click away.
 - **Tabs.** Open as many documents as you like, including files with the same
-  name from different folders (each tab then shows its folder).
+  name from different folders (each tab then shows its folder). Files opened
+  from Finder, File Explorer or a file manager join the window that's already
+  open, each in a new tab.
 - **Tables that read well.** Full-width tables with shaded rows; long cells wrap
   inside their column instead of breaking the grid.
 - **Diagrams.** Mermaid code blocks become diagrams: flowcharts, sequence, class,
@@ -93,6 +95,15 @@ the one-time "Open Anyway" step macOS asks for.
 
 The newest release is always on the
 [Releases page](https://github.com/cwoodruff/markcraft/releases/latest).
+
+### 1.2.1
+- Files opened from File Explorer (Windows) or a file manager (Linux) while
+  MarkCraft is running open as new tabs in that window, instead of starting
+  another copy; several opened together all land in one window. (Finder on the
+  Mac already did this.)
+- The sidebar's preview of each file leaves out equations instead of showing
+  their TeX.
+- A new featured image and release posts for 1.2.0 in `marketing/`.
 
 ### 1.2.0
 - Git, read-only: the title bar shows the open folder's branch, changed files get
@@ -205,6 +216,7 @@ signs itself in; MarkCraft never sees a key.
 | `src/paste.rs` | Paste that keeps formatting (HTML / rich text to Markdown) |
 | `src/titlecase.rs` | Capitalize Title in APA, AP, Chicago, MLA, AMA, Bluebook, NYT |
 | `src/docmodel.rs`, `src/pdf_export.rs`, `src/docx_export.rs`, `src/export.rs`, `src/export_more.rs` | Export to PDF, Word, HTML, EPUB, LaTeX, RTF and PNG |
+| `src/instance.rs` | One MarkCraft at a time on Windows and Linux: files opened while it runs join its window |
 | `src/macos_open.rs`, `src/default_app.rs` | Opening files from Finder; "Make MarkCraft the Default for Markdown" |
 | `vendor/genpdf` | A copy of genpdf with PDF encoding and dependency compatibility fixes |
 | `vendor/printpdf` | A copy of printpdf 0.3.4 adapted to use a current lopdf |

@@ -4,7 +4,7 @@
 //!
 //!   cargo run --release --example feature_image -- SCREENSHOT.png OUT.png \
 //!       "MarkCraft 1.1.0" "An AI assistant that asks first" "github.com/cwoodruff/markcraft" \
-//!       "AI-enhanced Markdown editor"
+//!       "AI-enhanced Markdown editor" [CROP_LEFT]
 //!
 //! SCREENSHOT is a `--screenshot` picture of the app (any scale); its left
 //! sidebar is cropped away so the document and the Assistant panel fill the
@@ -113,6 +113,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let footer = a.get(5).map_or("github.com/cwoodruff/markcraft", |s| s.as_str());
     // What MarkCraft is, shown small in capitals above the headline.
     let tagline = a.get(6).map_or("AI-enhanced Markdown editor", |s| s.as_str());
+    // Where the picture starts, in window points (328 by default: just past the
+    // sidebar; less keeps a bar that spans the page, like Find, whole).
+    let crop_left: f32 = a.get(7).and_then(|s| s.parse().ok()).unwrap_or(328.0);
 
     let bold_data = std::fs::read("/System/Library/Fonts/Supplemental/Arial Bold.ttf")?;
     let reg_data = std::fs::read("/System/Library/Fonts/Supplemental/Arial.ttf")?;
@@ -126,7 +129,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     const TOP: u32 = 58;
     let shot = image::open(shot_path)?.to_rgba8();
     let scale = shot.width() as f32 / 1120.0;
-    let x0 = (328.0 * scale) as u32;
+    let x0 = (crop_left * scale) as u32;
     let crop_h = (((H - TOP) as f32 / PT) * scale).min(shot.height() as f32) as u32;
     let crop = imageops::crop_imm(&shot, x0, 0, shot.width() - x0, crop_h).to_image();
     // The app's own paper colour, from an empty part of the page.

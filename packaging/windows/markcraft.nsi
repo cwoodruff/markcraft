@@ -1,7 +1,7 @@
 ; MarkCraft installer for Windows (NSIS).
 ; Built by the GitHub workflow, or by hand on Windows with:
 ;   cargo build --release
-;   makensis /DVERSION=1.2.0 packaging\windows\markcraft.nsi
+;   makensis /DVERSION=1.2.1 packaging\windows\markcraft.nsi
 ; It installs for the current user (no administrator password needed), adds
 ; Start Menu and Desktop shortcuts, "Open with MarkCraft" for Markdown files,
 ; and an uninstaller in Settings > Apps.
@@ -10,7 +10,7 @@ Unicode true
 !include "MUI2.nsh"
 
 !ifndef VERSION
-  !define VERSION "1.2.0"
+  !define VERSION "1.2.1"
 !endif
 !define APP "MarkCraft"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\MarkCraft"

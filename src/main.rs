@@ -15,6 +15,7 @@ mod docx_export;
 mod files;
 mod git;
 mod highlight;
+mod instance;
 mod live;
 mod math;
 #[cfg(target_os = "macos")]
@@ -294,6 +295,9 @@ struct App {
     /// Edit ▸ Spelling and Grammar ▸ Check Spelling While Typing.
     spell_on: bool,
     spell: spell::Checker,
+    /// Files a later copy of MarkCraft handed over (opened from File Explorer
+    /// or a file manager while this one runs): each opens in a new tab.
+    handed_over: Option<Receiver<PathBuf>>,
     /// Equations ($…$ and $$ blocks), drawn in the background by MathJax.
     equations: math::Equations,
     /// The misspelled word under the pointer when the right-click menu
@@ -412,6 +416,7 @@ impl App {
             code_lines: false,
             spell_on: true,
             spell: Default::default(),
+            handed_over: None,
             equations: Default::default(),
             menu_word: None,
         };
@@ -3031,6 +3036,21 @@ impl eframe::App for App {
     /// Runs even while the window is minimized, hidden or covered (when its
     /// drawing code doesn't), so files sent by Finder open straight away.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Files opened while MarkCraft runs (File Explorer, a file manager):
+        // each in its own tab, and the window comes to the front.
+        let handed: Vec<PathBuf> = self.handed_over.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
+        if !handed.is_empty() {
+            for p in handed {
+                self.open_file(ctx, &p);
+                #[cfg(target_os = "macos")]
+                macos_open::debug_log(&format!("handed over {}: tabs now {}", p.display(), self.docs.len()));
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+            ctx.request_repaint();
+        }
         #[cfg(target_os = "macos")]
         {
             let files = macos_open::take();
@@ -3038,6 +3058,7 @@ impl eframe::App for App {
                 for p in files {
                     macos_open::debug_log(&format!("opening {}", p.display()));
                     self.open_file(ctx, &p);
+                    macos_open::debug_log(&format!("tabs now: {} (front: {:?})", self.docs.len(), self.path));
                 }
                 // Bring the window back and to the front.
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -4544,7 +4565,26 @@ fn main() -> eframe::Result {
     // Files double-clicked in Finder arrive as a message, not on the command line.
     #[cfg(target_os = "macos")]
     macos_open::install();
-    eframe::run_native("MarkCraft", options, Box::new(move |cc| Ok(Box::new(App::new(cc, file, shot)))))
+    // One MarkCraft at a time: a file opened while it runs goes to that window.
+    let ctx_slot: Arc<std::sync::OnceLock<egui::Context>> = Arc::new(std::sync::OnceLock::new());
+    let mut handed_over = None;
+    if shot.is_none() {
+        let (handed_on, rx) = instance::start(&file.iter().cloned().collect::<Vec<_>>(), ctx_slot.clone());
+        if handed_on {
+            return Ok(());
+        }
+        handed_over = rx;
+    }
+    eframe::run_native(
+        "MarkCraft",
+        options,
+        Box::new(move |cc| {
+            let _ = ctx_slot.set(cc.egui_ctx.clone());
+            let mut app = App::new(cc, file, shot);
+            app.handed_over = handed_over;
+            Ok(Box::new(app))
+        }),
+    )
 }
 
 #[cfg(test)]
