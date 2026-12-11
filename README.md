@@ -2,7 +2,7 @@
 
 **An AI-enhanced Markdown editor that formats as you write.**
 
-![MarkCraft 1.1.0: the AI assistant proposing a change as a before-and-after card with Accept and Reject](marketing/markcraft-1.1.0-featured.png)
+![MarkCraft 1.1.0: the AI assistant proposing a change as a before-and-after card with Accept and Reject](marketing/markcraft-1.2.0-featured.png)
 
 MarkCraft is a calm, fast Markdown editor for Mac, Windows and Linux. You write
 in a clean formatted view where headings, lists, tables and code blocks look
