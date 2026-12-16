@@ -25,6 +25,7 @@ mod paste;
 mod pdf_export;
 mod print;
 mod spell;
+mod themes;
 mod titlecase;
 
 use eframe::egui;
@@ -85,6 +86,7 @@ fn palette(t: Theme) -> Palette {
             selected: hex("#e9e9e9"),
             line: hex("#d3d3d3"),
             dark: false,
+            syntax: None,
         },
         Theme::Paper => Palette {
             bg: hex("#f3f2ee"),
@@ -101,6 +103,7 @@ fn palette(t: Theme) -> Palette {
             selected: hex("#dfdcd3"),
             line: hex("#cbc6b8"),
             dark: false,
+            syntax: None,
         },
         Theme::Dark => Palette {
             bg: hex("#25272c"),
@@ -117,6 +120,7 @@ fn palette(t: Theme) -> Palette {
             selected: hex("#2c2f35"),
             line: hex("#4a4e56"),
             dark: true,
+            syntax: None,
         },
     }
 }
@@ -294,6 +298,13 @@ struct App {
     code_lines: bool,
     /// Edit ▸ Spelling and Grammar ▸ Check Spelling While Typing.
     spell_on: bool,
+    /// Editor themes (built-in and from the Themes folder), and the formatted
+    /// view's and source view's choice by name ("" follows the app's theme).
+    themes: Vec<themes::EditorTheme>,
+    ed_theme: String,
+    src_theme: String,
+    /// The editor fonts set up last (formatted, code, source), to notice a change.
+    fonts_for: Option<(Vec<String>, Vec<String>, Vec<String>)>,
     spell: spell::Checker,
     /// Files a later copy of MarkCraft handed over (opened from File Explorer
     /// or a file manager while this one runs): each opens in a new tab.
@@ -305,10 +316,15 @@ struct App {
     menu_word: Option<(usize, usize, String, Vec<String>)>,
 }
 
-fn setup_fonts(ctx: &egui::Context) -> bool {
+/// The app's fonts, plus the editors' (from their themes): "ed", "ed-bold",
+/// "ed-italic", "ed-bolditalic" and "ed-mono" for the formatted view,
+/// "src-mono" for the source view. A theme font this computer doesn't have
+/// falls back to the app's.
+fn setup_fonts(ctx: &egui::Context, ed: Option<&themes::FontFiles>, ed_mono: Option<&themes::FontFiles>, src_mono: Option<&themes::FontFiles>) -> bool {
     use egui::{FontData, FontDefinitions, FontFamily};
     let mut defs = FontDefinitions::default();
     let fallbacks = defs.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    let mono_fallbacks = defs.families.get(&FontFamily::Monospace).cloned().unwrap_or_default();
     let dir = "/System/Library/Fonts/Supplemental/";
     let read = |f: &str| std::fs::read(format!("{dir}{f}")).ok();
     let files = [
@@ -334,6 +350,36 @@ fn setup_fonts(ctx: &egui::Context) -> bool {
         v.extend(fallbacks.iter().cloned());
         defs.families.insert(FontFamily::Name(fam.into()), v);
     }
+    // The editors' fonts.
+    let mut load = |name: &str, path: Option<&PathBuf>| -> Option<String> {
+        let data = std::fs::read(path?).ok()?;
+        defs.font_data.insert(name.into(), Arc::new(FontData::from_owned(data)));
+        Some(name.to_string())
+    };
+    let ed_files: [Option<String>; 4] = match ed {
+        Some(f) => [
+            load("ed-r", Some(&f.regular)),
+            load("ed-b", f.bold.as_ref()),
+            load("ed-i", f.italic.as_ref()),
+            load("ed-bi", f.bold_italic.as_ref()),
+        ],
+        None => [None, None, None, None],
+    };
+    let edm = ed_mono.and_then(|f| load("edm-r", Some(&f.regular)));
+    let srcm = src_mono.and_then(|f| load("srcm-r", Some(&f.regular)));
+    for (k, fam) in ["ed", "ed-bold", "ed-italic", "ed-bolditalic"].iter().enumerate() {
+        // A missing style uses the theme's regular face, else the app's.
+        let own = ed_files[k].clone().or_else(|| ed_files[0].clone());
+        let app = if *fam == "ed" { FontFamily::Proportional } else { FontFamily::Name(fam.replace("ed-", "").into()) };
+        let mut v: Vec<String> = own.into_iter().collect();
+        v.extend(defs.families.get(&app).cloned().unwrap_or_default());
+        defs.families.insert(FontFamily::Name((*fam).into()), v);
+    }
+    for (fam, own) in [("ed-mono", edm), ("src-mono", srcm)] {
+        let mut v: Vec<String> = own.into_iter().collect();
+        v.extend(mono_fallbacks.iter().cloned());
+        defs.families.insert(FontFamily::Name(fam.into()), v);
+    }
     ctx.set_fonts(defs);
     ok
 }
@@ -341,7 +387,7 @@ fn setup_fonts(ctx: &egui::Context) -> bool {
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, file: Option<PathBuf>, shot: Option<PathBuf>) -> Self {
         let ctx = &cc.egui_ctx;
-        let styled = setup_fonts(ctx);
+        let styled = setup_fonts(ctx, None, None, None);
         #[cfg(target_os = "macos")]
         macos_open::set_context(ctx.clone());
         live::STYLED_FONTS.store(styled, std::sync::atomic::Ordering::Relaxed);
@@ -415,6 +461,10 @@ impl App {
             draft_id: 0,
             code_lines: false,
             spell_on: true,
+            themes: themes::all().0,
+            ed_theme: String::new(),
+            src_theme: String::new(),
+            fonts_for: None,
             spell: Default::default(),
             handed_over: None,
             equations: Default::default(),
@@ -433,6 +483,13 @@ impl App {
             Ok("source") => app.mode = Mode::Source,
             Ok("split") => app.mode = Mode::Split,
             _ => {}
+        }
+        // Testing aids: MW_ED_THEME / MW_SRC_THEME pick the editors' themes by name.
+        if let Ok(t) = std::env::var("MW_ED_THEME") {
+            app.ed_theme = t;
+        }
+        if let Ok(t) = std::env::var("MW_SRC_THEME") {
+            app.src_theme = t;
         }
         if std::env::var_os("MW_CODE_LINES").is_some() {
             app.code_lines = true;
@@ -458,6 +515,43 @@ impl App {
 
     fn pal(&self) -> Palette {
         palette(self.effective_theme())
+    }
+
+    /// The editor theme chosen for the formatted view (`source`: the source view), if any.
+    fn editor_theme(&self, source: bool) -> Option<&themes::EditorTheme> {
+        let name = if source { &self.src_theme } else { &self.ed_theme };
+        if name.is_empty() {
+            return None;
+        }
+        self.themes.iter().find(|t| t.name == *name)
+    }
+
+    /// An editor's colours: its theme's, or the app's.
+    fn ed_pal(&self, source: bool) -> Palette {
+        self.editor_theme(source).map(|t| t.pal).unwrap_or_else(|| self.pal())
+    }
+
+    /// Sets up the editors' fonts again when their themes ask for others.
+    fn refresh_editor_fonts(&mut self, ctx: &egui::Context) {
+        let ed = self.editor_theme(false).map(|t| (t.font.clone(), t.mono.clone())).unwrap_or_default();
+        let src = self.editor_theme(true).map(|t| t.mono.clone()).unwrap_or_default();
+        let want = (ed.0, ed.1, src);
+        if self.fonts_for.as_ref() == Some(&want) {
+            return;
+        }
+        let (f, m, s) = (themes::find_font(&want.0), themes::find_font(&want.1), themes::find_font(&want.2));
+        let styled = setup_fonts(ctx, f.as_ref(), m.as_ref(), s.as_ref());
+        live::STYLED_FONTS.store(styled, std::sync::atomic::Ordering::Relaxed);
+        self.fonts_for = Some(want);
+    }
+
+    /// The names the Themes ▸ Formatted View / Source View menus list, and the chosen one.
+    fn theme_menu(&self, source: bool) -> (Vec<String>, usize) {
+        let mut names = vec!["Match App Theme".to_string()];
+        names.extend(self.themes.iter().map(|t| t.name.clone()));
+        let chosen = if source { &self.src_theme } else { &self.ed_theme };
+        let at = if chosen.is_empty() { 0 } else { names.iter().position(|n| n == chosen).unwrap_or(0) };
+        (names, at)
     }
 
     fn dirty(&self) -> bool {
@@ -510,6 +604,8 @@ impl App {
                 "auto_save" => self.auto_save = v == "1",
                 "code_lines" => self.code_lines = v == "1",
                 "spell" => self.spell_on = v != "0",
+                "editor_theme" => self.ed_theme = v.to_string(),
+                "source_theme" => self.src_theme = v.to_string(),
                 "recent_file" => self.recent.files.push(PathBuf::from(v)),
                 "recent_folder" => self.recent.folders.push(PathBuf::from(v)),
                 _ => {}
@@ -536,10 +632,26 @@ impl App {
             titlecase::KEEP_CAPS.load(std::sync::atomic::Ordering::Relaxed) as u8
         );
         s += &format!("auto_save={}\ncode_lines={}\nspell={}\n", self.auto_save as u8, self.code_lines as u8, self.spell_on as u8);
-        for f in &self.recent.files {
+        s += &format!("editor_theme={}\nsource_theme={}\n", self.ed_theme, self.src_theme);
+        // Other MarkCraft windows keep their own recent lists: keep theirs too
+        // (this window's first).
+        let mut files = self.recent.files.clone();
+        let mut folders = self.recent.folders.clone();
+        if let Ok(old) = std::fs::read_to_string(&p) {
+            for l in old.lines() {
+                if let Some(v) = l.strip_prefix("recent_file=").map(PathBuf::from).filter(|v| !files.contains(v)) {
+                    files.push(v);
+                } else if let Some(v) = l.strip_prefix("recent_folder=").map(PathBuf::from).filter(|v| !folders.contains(v)) {
+                    folders.push(v);
+                }
+            }
+        }
+        files.truncate(extras::RECENT_FILES);
+        folders.truncate(extras::RECENT_FOLDERS);
+        for f in &files {
             s += &format!("recent_file={}\n", f.display());
         }
-        for f in &self.recent.folders {
+        for f in &folders {
             s += &format!("recent_folder={}\n", f.display());
         }
         if let Some(f) = &self.folder {
@@ -936,10 +1048,7 @@ impl App {
                     self.set_folder(dir);
                 }
             }
-            Cmd::CloseFolder => {
-                self.folder = None;
-                self.tree = None;
-            }
+            Cmd::CloseFolder => self.close_folder(ctx),
             Cmd::Save => {
                 if self.save() {
                     self.flash(ctx, "Saved");
@@ -1217,6 +1326,13 @@ impl App {
             Cmd::OpenRecent(n) => self.open_recent(ctx, n as usize),
             Cmd::ClearRecent => {
                 self.recent = Default::default();
+                // Clear the saved list too, so other windows' entries don't come back.
+                if let Some(p) = state_path().filter(|_| self.shot.is_none()) {
+                    if let Ok(old) = std::fs::read_to_string(&p) {
+                        let kept: String = old.lines().filter(|l| !l.starts_with("recent_")).map(|l| format!("{l}\n")).collect();
+                        let _ = std::fs::write(&p, kept);
+                    }
+                }
                 self.save_state();
             }
             Cmd::ToggleAutoSave => {
@@ -1234,6 +1350,56 @@ impl App {
                 self.save_state();
             }
             Cmd::InsertImageFile => self.pick_picture(ctx),
+            Cmd::FormattedTheme(i) | Cmd::SourceTheme(i) => {
+                let source = matches!(cmd, Cmd::SourceTheme(_));
+                let name = if i == 0 { String::new() } else { self.themes.get(i as usize - 1).map(|t| t.name.clone()).unwrap_or_default() };
+                if source {
+                    self.src_theme = name;
+                } else {
+                    self.ed_theme = name;
+                }
+                self.save_state();
+                #[cfg(target_os = "macos")]
+                if let Some(n) = &self.native {
+                    n.refresh_themes();
+                }
+            }
+            Cmd::OpenThemesFolder => {
+                if let Some(dir) = themes::themes_dir() {
+                    let _ = std::fs::create_dir_all(&dir);
+                    let has_any = std::fs::read_dir(&dir).map(|rd| rd.flatten().any(|e| e.path().extension().is_some_and(|x| x == "json"))).unwrap_or(false);
+                    if !has_any {
+                        let _ = std::fs::write(dir.join("My Theme.json"), themes::EXAMPLE);
+                    }
+                    open_in_file_manager(&dir);
+                    self.flash(ctx, "Add or change a theme's .json file there, then choose Themes ▸ Reload Themes");
+                }
+            }
+            Cmd::ReloadThemes => {
+                let (list, problems) = themes::all();
+                self.themes = list;
+                self.fonts_for = None;
+                #[cfg(target_os = "macos")]
+                if let Some(n) = &self.native {
+                    n.refresh_themes();
+                }
+                if problems.is_empty() {
+                    self.flash(ctx, format!("{} editor themes", self.themes.len()));
+                } else {
+                    let _ = rfd::MessageDialog::new()
+                        .set_level(rfd::MessageLevel::Warning)
+                        .set_title("Some themes couldn't be read")
+                        .set_description(problems.join("\n\n"))
+                        .show();
+                }
+            }
+            Cmd::NewWindow => {
+                // Another MarkCraft, on its own: it doesn't take files meant for this one.
+                let r = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).arg("--new-window").spawn());
+                if let Err(e) = r {
+                    self.flash(ctx, format!("Couldn't open a new window: {e}"));
+                }
+            }
             // Everything else changes the text around the cursor.
             _ => self.apply_edit(ctx, cmd),
         }
@@ -1280,6 +1446,40 @@ impl App {
             }
         }
         ctx.memory_mut(|m| m.request_focus(id));
+    }
+
+    /// File ▸ Close Folder: closes the folder's open documents too (asking
+    /// about unsaved changes; Cancel keeps the folder and the rest open).
+    fn close_folder(&mut self, ctx: &egui::Context) {
+        if let Some(dir) = self.folder.clone() {
+            let dir = dir.canonicalize().unwrap_or(dir);
+            let inside = |p: &Option<PathBuf>| p.as_ref().is_some_and(|p| p.canonicalize().unwrap_or_else(|_| p.clone()).starts_with(&dir));
+            let original = self.path.clone();
+            let mut i = self.docs.len();
+            while i > 0 {
+                i -= 1;
+                let path = if i == self.active { self.path.clone() } else { self.docs[i].path.clone() };
+                if !inside(&path) {
+                    continue;
+                }
+                self.switch_tab(ctx, i);
+                if !self.confirm_discard() {
+                    return;
+                }
+                self.docs.remove(self.active);
+                if self.docs.is_empty() {
+                    self.docs.push(Doc::default());
+                }
+                let next = self.active.min(self.docs.len() - 1);
+                self.activate(next);
+            }
+            // Back to the tab that was in front, if it's still open.
+            if let Some(k) = (0..self.docs.len()).find(|&k| self.docs[k].path == original && original.is_some()) {
+                self.switch_tab(ctx, k);
+            }
+        }
+        self.folder = None;
+        self.tree = None;
     }
 
     /// A text box other than the editor has the keyboard (a search box, the
@@ -1379,6 +1579,7 @@ impl App {
     }
 
     fn apply_theme(&mut self, ctx: &egui::Context) {
+        self.refresh_editor_fonts(ctx);
         // Follow the Mac's appearance as it changes (System theme).
         self.system_dark = ctx.input(|i| i.raw.system_theme) == Some(egui::Theme::Dark);
         let want = self.effective_theme();
@@ -1988,7 +2189,8 @@ impl App {
 
     /// The formatted view: styled Markdown that is edited in place.
     fn live_editor(&mut self, ui: &mut egui::Ui, id: Id, max_col: f32) {
-        let p = self.pal();
+        let p = self.ed_pal(false);
+        paint_editor_ground(ui, &p, self.pal().bg);
         self.handle_enter(ui.ctx(), id);
         let mermaid = live::mermaid_ranges(&self.text);
         self.step_over_diagrams(ui.ctx(), id, &mermaid);
@@ -2553,7 +2755,8 @@ impl App {
 
     /// Source Code Mode: every character, monospace.
     fn source_editor(&mut self, ui: &mut egui::Ui, id: Id, max_col: f32) {
-        let p = self.pal();
+        let p = self.ed_pal(true);
+        paint_editor_ground(ui, &p, self.pal().bg);
         self.handle_enter(ui.ctx(), id);
         let size = (self.size * 0.875).round();
         let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
@@ -2767,6 +2970,18 @@ impl App {
                                 });
                             }
                             menu::Entry::Recent => self.recent_menu_ui(ui),
+                            menu::Entry::ThemeList(source) => {
+                                let (names, at) = self.theme_menu(source);
+                                ui.menu_button(if source { "Source View" } else { "Formatted View" }, |ui| {
+                                    for (i, n) in names.iter().enumerate() {
+                                        let l = if i == at { format!("✔ {n}") } else { n.clone() };
+                                        if ui.button(l).clicked() {
+                                            self.cmds.push(if source { Cmd::SourceTheme(i as u8) } else { Cmd::FormattedTheme(i as u8) });
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                            }
                             menu::Entry::Sep => {
                                 ui.separator();
                             }
@@ -3153,6 +3368,13 @@ impl eframe::App for App {
             self.spell.update(&ctx, &self.text);
         }
         self.sync_recent_menu();
+        #[cfg(target_os = "macos")]
+        if let Some(n) = &self.native {
+            let (names, at) = self.theme_menu(false);
+            n.set_themes(false, &names, at);
+            let (names, at) = self.theme_menu(true);
+            n.set_themes(true, &names, at);
+        }
 
         // Auto Save: documents that have a file are saved, not asked about.
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.auto_save {
@@ -4239,6 +4461,16 @@ impl App {
 }
 
 /// `s` made safe for a web address's query.
+/// Shows a folder in Finder, File Explorer or the file manager.
+fn open_in_file_manager(dir: &Path) {
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(dir).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("explorer").arg(dir).spawn();
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+}
+
 fn url_encode(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
@@ -4265,7 +4497,7 @@ fn editor_context_menu(ui: &mut egui::Ui, on_link: bool, has_sel: bool) -> Optio
                 menu::Entry::Sub(title, inner) => {
                     ui.menu_button(title, |ui| entries(ui, inner, has_sel, picked));
                 }
-                menu::Entry::Recent => {}
+                menu::Entry::Recent | menu::Entry::ThemeList(_) => {}
                 menu::Entry::Sep => {
                     ui.separator();
                 }
@@ -4308,6 +4540,22 @@ fn autoscroll_while_selecting(ui: &mut egui::Ui, o: &egui::text_edit::TextEditOu
     }
     ui.ctx().request_repaint();
     step
+}
+
+/// An editor's own background, selection and caret colours (its theme's).
+fn paint_editor_ground(ui: &mut egui::Ui, p: &Palette, app_bg: Color32) {
+    // The whole pane (in side by side, up to the divider).
+    ui.painter().rect_filled(ui.clip_rect(), 0.0, p.bg);
+    let v = ui.visuals_mut();
+    v.selection.bg_fill = p.selection;
+    v.text_cursor.stroke.color = p.text;
+    v.extreme_bg_color = p.bg;
+    v.panel_fill = p.bg;
+    v.window_fill = p.bg;
+    // egui fades the page's edges in the panel's (the app's) colour: off on another background.
+    if p.bg != app_bg {
+        ui.spacing_mut().scroll.fade.strength = 0.0;
+    }
 }
 
 /// What the right-click menu's spelling part chose.
@@ -4591,9 +4839,14 @@ fn main() -> eframe::Result {
     let mut args = std::env::args().skip(1);
     let mut shot = None;
     let mut file = None;
+    // File ▸ New Window starts a copy with --new-window: it runs on its own
+    // instead of handing over to (or taking files for) the first one.
+    let mut new_window = false;
     while let Some(a) = args.next() {
         if a == "--screenshot" {
             shot = args.next().map(PathBuf::from);
+        } else if a == "--new-window" {
+            new_window = true;
         } else if a == "--test-env" {
             // Testing aid: --test-env NAME=VALUE (for launches where the
             // environment can't be set, e.g. through Launch Services).
@@ -4649,7 +4902,7 @@ fn main() -> eframe::Result {
     // One MarkCraft at a time: a file opened while it runs goes to that window.
     let ctx_slot: Arc<std::sync::OnceLock<egui::Context>> = Arc::new(std::sync::OnceLock::new());
     let mut handed_over = None;
-    if shot.is_none() {
+    if shot.is_none() && !new_window {
         let (handed_on, rx) = instance::start(&file.iter().cloned().collect::<Vec<_>>(), ctx_slot.clone());
         if handed_on {
             return Ok(());

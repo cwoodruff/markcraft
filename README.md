@@ -80,7 +80,9 @@ the one-time "Open Anyway" step macOS asks for.
 - **Tables of contents** (`[toc]`), YAML front matter, and optional line
   numbers in code blocks.
 - **Capitalize Title** in APA, AP, Chicago, MLA, AMA, Bluebook or New York Times style.
-- **Focus and typewriter modes**, and System, Light, Paper and Dark themes.
+- **Focus and typewriter modes**, System, Light, Paper and Dark app themes, and
+  separate editor themes for the formatted and source views (nine built in, or
+  your own as a small .json file).
 - **Export and print.** PDF, Word (.docx), HTML, EPUB, LaTeX, RTF and image
   export, with diagrams included; File ▸ Print uses the system print dialog.
 - **AI assistant (optional).** A panel on the right (⌘J) for Claude Code and
@@ -95,6 +97,15 @@ the one-time "Open Anyway" step macOS asks for.
 
 The newest release is always on the
 [Releases page](https://github.com/cwoodruff/markcraft/releases/latest).
+
+### 1.2.3
+- Editor themes: choose the formatted view's and the source view's colours and
+  fonts separately (Themes ▸ Formatted View / Source View): GitHub, Newsprint,
+  Night, Pixyll and Whitey after Typora's themes, plus Solarized Light and Dark,
+  Dracula and Monokai, or your own in the Themes folder.
+- File ▸ New Window (⇧⌘N) opens another MarkCraft on every system.
+- Close Folder also closes the folder's open documents (asking about unsaved
+  changes first).
 
 ### 1.2.2
 - Selecting text no longer makes the lines jump about.
@@ -215,6 +226,7 @@ signs itself in; MarkCraft never sees a key.
 | `src/edit.rs` | Text changes behind the Paragraph and Format menus |
 | `src/menu.rs` | The commands and the native macOS menu bar |
 | `src/find.rs`, `src/extras.rs` | Find and Replace, folder search, Open Quickly, Open Recent, Auto Save and drafts, pictures by drop or paste |
+| `src/themes.rs` | Editor themes: built-in ones, custom .json themes and finding their fonts |
 | `src/spell.rs` | Spell checking with the Mac's spell checker |
 | `src/math.rs`, `vendor/mathjax` | Math, typeset by MathJax 4 running in the Boa JavaScript engine |
 | `src/files.rs` | The sidebar's folder / article list |

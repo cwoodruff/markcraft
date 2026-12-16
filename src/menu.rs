@@ -104,7 +104,17 @@ pub enum Cmd {
     InsertFrontMatter,
     InsertImageFile,
     ToggleCodeLineNumbers,
+    /// Themes ▸ Formatted View / Source View: theme n of the list (0: match the app).
+    FormattedTheme(u8),
+    SourceTheme(u8),
+    OpenThemesFolder,
+    ReloadThemes,
+    /// File ▸ New Window: another MarkCraft, independent of this one.
+    NewWindow,
 }
+
+/// How many editor themes the Themes menus can list (with "Match App Theme").
+pub const THEME_SLOTS: u8 = 40;
 
 /// How many recent files and folders File ▸ Open Recent can list.
 pub const RECENT_SLOTS: u8 = 15;
@@ -258,6 +268,89 @@ pub const ALL: &[Cmd] = &[
     Cmd::InsertFrontMatter,
     Cmd::InsertImageFile,
     Cmd::ToggleCodeLineNumbers,
+    Cmd::FormattedTheme(0),
+    Cmd::FormattedTheme(1),
+    Cmd::FormattedTheme(2),
+    Cmd::FormattedTheme(3),
+    Cmd::FormattedTheme(4),
+    Cmd::FormattedTheme(5),
+    Cmd::FormattedTheme(6),
+    Cmd::FormattedTheme(7),
+    Cmd::FormattedTheme(8),
+    Cmd::FormattedTheme(9),
+    Cmd::FormattedTheme(10),
+    Cmd::FormattedTheme(11),
+    Cmd::FormattedTheme(12),
+    Cmd::FormattedTheme(13),
+    Cmd::FormattedTheme(14),
+    Cmd::FormattedTheme(15),
+    Cmd::FormattedTheme(16),
+    Cmd::FormattedTheme(17),
+    Cmd::FormattedTheme(18),
+    Cmd::FormattedTheme(19),
+    Cmd::FormattedTheme(20),
+    Cmd::FormattedTheme(21),
+    Cmd::FormattedTheme(22),
+    Cmd::FormattedTheme(23),
+    Cmd::FormattedTheme(24),
+    Cmd::FormattedTheme(25),
+    Cmd::FormattedTheme(26),
+    Cmd::FormattedTheme(27),
+    Cmd::FormattedTheme(28),
+    Cmd::FormattedTheme(29),
+    Cmd::FormattedTheme(30),
+    Cmd::FormattedTheme(31),
+    Cmd::FormattedTheme(32),
+    Cmd::FormattedTheme(33),
+    Cmd::FormattedTheme(34),
+    Cmd::FormattedTheme(35),
+    Cmd::FormattedTheme(36),
+    Cmd::FormattedTheme(37),
+    Cmd::FormattedTheme(38),
+    Cmd::FormattedTheme(39),
+    Cmd::SourceTheme(0),
+    Cmd::SourceTheme(1),
+    Cmd::SourceTheme(2),
+    Cmd::SourceTheme(3),
+    Cmd::SourceTheme(4),
+    Cmd::SourceTheme(5),
+    Cmd::SourceTheme(6),
+    Cmd::SourceTheme(7),
+    Cmd::SourceTheme(8),
+    Cmd::SourceTheme(9),
+    Cmd::SourceTheme(10),
+    Cmd::SourceTheme(11),
+    Cmd::SourceTheme(12),
+    Cmd::SourceTheme(13),
+    Cmd::SourceTheme(14),
+    Cmd::SourceTheme(15),
+    Cmd::SourceTheme(16),
+    Cmd::SourceTheme(17),
+    Cmd::SourceTheme(18),
+    Cmd::SourceTheme(19),
+    Cmd::SourceTheme(20),
+    Cmd::SourceTheme(21),
+    Cmd::SourceTheme(22),
+    Cmd::SourceTheme(23),
+    Cmd::SourceTheme(24),
+    Cmd::SourceTheme(25),
+    Cmd::SourceTheme(26),
+    Cmd::SourceTheme(27),
+    Cmd::SourceTheme(28),
+    Cmd::SourceTheme(29),
+    Cmd::SourceTheme(30),
+    Cmd::SourceTheme(31),
+    Cmd::SourceTheme(32),
+    Cmd::SourceTheme(33),
+    Cmd::SourceTheme(34),
+    Cmd::SourceTheme(35),
+    Cmd::SourceTheme(36),
+    Cmd::SourceTheme(37),
+    Cmd::SourceTheme(38),
+    Cmd::SourceTheme(39),
+    Cmd::OpenThemesFolder,
+    Cmd::ReloadThemes,
+    Cmd::NewWindow,
 ];
 
 /// One entry of a menu: a command, a separator, or a check item.
@@ -268,6 +361,8 @@ pub enum Entry {
     Sub(&'static str, Vec<Entry>),
     /// File ▸ Open Recent, filled in with the recent files and folders.
     Recent,
+    /// Themes ▸ Formatted View (false) or Source View (true): the editor themes.
+    ThemeList(bool),
     Sep,
 }
 
@@ -482,6 +577,7 @@ pub fn layout() -> Vec<(&'static str, Vec<Entry>)> {
             vec![
                 Item(Cmd::NewFile, "New…", "CmdOrCtrl+N"),
                 Item(Cmd::New, "New Tab", "CmdOrCtrl+T"),
+                Item(Cmd::NewWindow, "New Window", "CmdOrCtrl+Shift+N"),
                 Item(Cmd::Open, "Open…", "CmdOrCtrl+O"),
                 Item(Cmd::QuickOpen, "Open Quickly…", "CmdOrCtrl+Shift+P"),
                 Recent,
@@ -631,6 +727,12 @@ pub fn layout() -> Vec<(&'static str, Vec<Entry>)> {
                 Check(Cmd::ThemeLight, "Light", ""),
                 Check(Cmd::ThemePaper, "Paper", ""),
                 Check(Cmd::ThemeDark, "Dark", ""),
+                Sep,
+                ThemeList(false),
+                ThemeList(true),
+                Sep,
+                Item(Cmd::OpenThemesFolder, "Open Themes Folder…", ""),
+                Item(Cmd::ReloadThemes, "Reload Themes", ""),
             ],
         ),
         (
@@ -662,12 +764,20 @@ pub mod native {
     use muda::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
     use std::sync::mpsc::Sender;
 
+    thread_local! {
+        /// The Themes ▸ Formatted View and Source View submenus, while the menu is built.
+        static THEME_MENUS: std::cell::RefCell<[Option<Submenu>; 2]> = const { std::cell::RefCell::new([None, None]) };
+    }
+
     pub struct NativeMenu {
         _menu: Menu,
         checks: Vec<(Cmd, CheckMenuItem)>,
         /// File ▸ Open Recent, and what it shows now.
         recent: Option<Submenu>,
         shown_recent: std::cell::RefCell<Option<(Vec<String>, Vec<String>)>>,
+        /// Themes ▸ Formatted View / Source View, and what they show now.
+        themes: [Option<Submenu>; 2],
+        shown_themes: std::cell::RefCell<[Option<(Vec<String>, usize)>; 2]>,
     }
 
     /// What the macOS About panel shows: name, version (from Cargo.toml), icon.
@@ -736,6 +846,11 @@ pub mod native {
                             let _ = sub.append(&child);
                             *recent = Some(child);
                         }
+                        Entry::ThemeList(source) => {
+                            let child = Submenu::new(if source { "Source View" } else { "Formatted View" }, true);
+                            let _ = sub.append(&child);
+                            THEME_MENUS.with(|t| t.borrow_mut()[source as usize] = Some(child));
+                        }
                         Entry::Sep => {
                             let _ = sub.append(&PredefinedMenuItem::separator());
                         }
@@ -771,9 +886,35 @@ pub mod native {
                 }
             })));
 
-            let me = NativeMenu { _menu: menu, checks, recent, shown_recent: std::cell::RefCell::new(None) };
+            let themes = THEME_MENUS.with(|t| std::mem::take(&mut *t.borrow_mut()));
+            let me = NativeMenu { _menu: menu, checks, recent, shown_recent: std::cell::RefCell::new(None), themes, shown_themes: Default::default() };
             me.set_recent(&[], &[]);
             me
+        }
+
+        /// Fills Themes ▸ Formatted View (or Source View) with the theme names,
+        /// ticking the chosen one.
+        pub fn set_themes(&self, source: bool, names: &[String], chosen: usize) {
+            let k = source as usize;
+            let Some(sub) = &self.themes[k] else { return };
+            let key = (names.to_vec(), chosen);
+            if self.shown_themes.borrow()[k].as_ref() == Some(&key) {
+                return;
+            }
+            while sub.remove_at(0).is_some() {}
+            for (i, name) in names.iter().enumerate().take(super::THEME_SLOTS as usize) {
+                let cmd = if source { Cmd::SourceTheme(i as u8) } else { Cmd::FormattedTheme(i as u8) };
+                let _ = sub.append(&CheckMenuItem::with_id(cmd.id(), name, true, i == chosen, None));
+                if i == 0 {
+                    let _ = sub.append(&PredefinedMenuItem::separator());
+                }
+            }
+            self.shown_themes.borrow_mut()[k] = Some(key);
+        }
+
+        /// Clicking a tick item flips it by itself: rebuild the theme lists next time.
+        pub fn refresh_themes(&self) {
+            *self.shown_themes.borrow_mut() = Default::default();
         }
 
         /// Fills File ▸ Open Recent: files, then folders, then Clear Items.

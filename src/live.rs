@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// True when real bold / italic font files were loaded.
 pub static STYLED_FONTS: AtomicBool = AtomicBool::new(false);
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Palette {
     pub bg: Color32,
     pub sidebar: Color32,
@@ -43,11 +43,17 @@ pub struct Palette {
     /// Visible outlines (tab strip, tables, rules).
     pub line: Color32,
     pub dark: bool,
+    /// An editor theme's own colours for highlighted code (highlight::Tok order);
+    /// None: the light or dark defaults below.
+    pub syntax: Option<[Color32; 11]>,
 }
 
 impl Palette {
     /// Colour of a highlighted piece of code.
     pub fn code(&self, t: Tok) -> Color32 {
+        if let Some(s) = &self.syntax {
+            return s[t as usize];
+        }
         let h = |s: &str| Color32::from_hex(s).unwrap_or(self.code_text);
         if self.dark {
             match t {
@@ -249,22 +255,32 @@ struct Sty {
     script: i8,
 }
 
+/// The formatted view's fonts: the editor theme's ("ed", set up in main.rs's
+/// setup_fonts), in the style asked for.
 fn family(bold: bool, italic: bool) -> (FontFamily, bool) {
     if STYLED_FONTS.load(Ordering::Relaxed) {
         let fam = match (bold, italic) {
-            (false, false) => FontFamily::Proportional,
-            (true, false) => FontFamily::Name("bold".into()),
-            (false, true) => FontFamily::Name("italic".into()),
-            (true, true) => FontFamily::Name("bolditalic".into()),
+            (false, false) => "ed",
+            (true, false) => "ed-bold",
+            (false, true) => "ed-italic",
+            (true, true) => "ed-bolditalic",
         };
-        (fam, false)
+        (FontFamily::Name(fam.into()), false)
     } else {
-        (FontFamily::Proportional, italic)
+        (FontFamily::Name("ed".into()), italic)
     }
 }
 
+/// Code in the formatted view, and all of the source view.
+pub fn code_family() -> FontFamily {
+    FontFamily::Name("ed-mono".into())
+}
+pub fn source_family() -> FontFamily {
+    FontFamily::Name("src-mono".into())
+}
+
 fn tf(s: &Sty) -> TextFormat {
-    let (fam, synth_italic) = if s.mono { (FontFamily::Monospace, s.italic) } else { family(s.bold, s.italic) };
+    let (fam, synth_italic) = if s.mono { (code_family(), s.italic) } else { family(s.bold, s.italic) };
     let fade = |c: Color32| if s.dim { c.gamma_multiply(0.28) } else { c };
     let color = fade(s.color);
     let size = if s.script != 0 { (s.size * 0.72).round().max(1.0) } else { s.size };
@@ -1635,7 +1651,7 @@ pub fn layout(text: &str, o: &Opts, measure: &mut Measure<'_>) -> (LayoutJob, Ve
         }
     }
     let mut code_line = 0usize;
-    let gutter = if o.code_lines { (lo.measure)("000", &FontId::monospace((o.size * 0.875).round())) + 14.0 } else { 0.0 };
+    let gutter = if o.code_lines { (lo.measure)("000", &FontId::new((o.size * 0.875).round(), code_family())) + 14.0 } else { 0.0 };
 
     // Mermaid blocks show only their diagram (their text is edited in the
     // source or side-by-side view).
@@ -2091,7 +2107,7 @@ pub fn link_at(text: &str, at: usize) -> Option<String> {
 pub fn source_layout(text: &str, size: f32, pal: &Palette) -> LayoutJob {
     let mut job = LayoutJob::default();
     let fmt = |color: Color32| TextFormat {
-        font_id: FontId::monospace(size),
+        font_id: FontId::new(size, source_family()),
         color,
         line_height: Some((size * 1.55).round()),
         ..Default::default()
@@ -2183,6 +2199,7 @@ mod tests {
             selected: c,
             line: c,
             dark: false,
+            syntax: None,
         }
     }
 

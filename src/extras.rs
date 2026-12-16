@@ -831,6 +831,8 @@ pub struct Drafts {
     /// The last session ended without closing properly.
     pub crashed: bool,
     started: bool,
+    /// This window's session file, locked while it runs (see drafts_start).
+    lock: Option<(PathBuf, std::fs::File)>,
 }
 
 #[derive(Clone, Debug)]
@@ -840,6 +842,8 @@ pub struct DraftInfo {
     pub path: Option<PathBuf>,
     pub when: std::time::SystemTime,
     pub preview: String,
+    /// The MarkCraft (process id) whose draft it is; None for drafts written before windows had their own.
+    pub owner: Option<u32>,
 }
 
 /// How often drafts are written (seconds), and how long Auto Save waits
@@ -888,21 +892,63 @@ pub fn list_drafts() -> Vec<DraftInfo> {
         }
         let meta = std::fs::read_to_string(f.with_extension("info")).unwrap_or_default();
         let mut path = None;
+        let mut owner = None;
         let mut title = String::from("Untitled");
         for l in meta.lines() {
             if let Some(v) = l.strip_prefix("path=") {
                 path = Some(PathBuf::from(v));
             } else if let Some(v) = l.strip_prefix("title=") {
                 title = v.to_string();
+            } else if let Some(v) = l.strip_prefix("owner=") {
+                owner = v.trim().parse().ok();
             }
         }
         let text = std::fs::read_to_string(&f).unwrap_or_default();
         let preview: String = text.lines().map(str::trim).filter(|l| !l.is_empty()).take(2).collect::<Vec<_>>().join(" ").chars().take(120).collect();
         let when = e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
-        out.push(DraftInfo { file: f, title, path, when, preview });
+        out.push(DraftInfo { file: f, title, path, when, preview, owner });
     }
     out.sort_by(|a, b| b.when.cmp(&a.when));
     out
+}
+
+/// The MarkCraft windows running now, by process id: each holds a lock on its
+/// own "session-<id>.lock" in the Drafts folder. A session file nobody holds
+/// is left over from one that stopped without closing properly: it's
+/// removed, and its id returned in the second list.
+pub fn sessions(dir: &Path) -> (Vec<u32>, Vec<u32>) {
+    let (mut live, mut ended) = (Vec::new(), Vec::new());
+    let Ok(rd) = std::fs::read_dir(dir) else { return (live, ended) };
+    for e in rd.flatten() {
+        let p = e.path();
+        let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let Some(id) = name.strip_prefix("session-").and_then(|n| n.strip_suffix(".lock")).and_then(|n| n.parse::<u32>().ok()) else {
+            // The single session file of earlier versions.
+            if name == "session.lock" {
+                let _ = std::fs::remove_file(&p);
+                ended.push(0);
+            }
+            continue;
+        };
+        if id == std::process::id() {
+            live.push(id);
+            continue;
+        }
+        let held = std::fs::OpenOptions::new().write(true).open(&p).map(|f| f.try_lock().is_err()).unwrap_or(false);
+        if held {
+            live.push(id);
+        } else {
+            let _ = std::fs::remove_file(&p);
+            ended.push(id);
+        }
+    }
+    (live, ended)
+}
+
+/// Drafts that belong to no running window (shown for recovery).
+pub fn orphan_drafts(dir: &Path) -> Vec<DraftInfo> {
+    let (live, _) = sessions(dir);
+    list_drafts().into_iter().filter(|d| d.owner.is_none_or(|o| !live.contains(&o) || o == std::process::id())).collect()
 }
 
 fn remove_draft(file: &Path) {
@@ -930,29 +976,46 @@ impl App {
             return;
         }
         let Some(dir) = drafts_dir() else { return };
-        let lock = dir.join("session.lock");
+        let _ = std::fs::create_dir_all(&dir);
         let old = std::time::Duration::from_secs(DRAFT_DAYS * 86_400);
         for d in list_drafts() {
             if std::time::SystemTime::now().duration_since(d.when).is_ok_and(|age| age > old) {
                 remove_draft(&d.file);
             }
         }
-        let drafts = list_drafts();
-        self.drafts.crashed = lock.exists() && !drafts.is_empty();
+        // Another MarkCraft window may be running: only a window that stopped
+        // without closing properly leaves drafts to recover.
+        let (_, ended) = sessions(&dir);
+        let drafts: Vec<DraftInfo> = list_drafts()
+            .into_iter()
+            .filter(|d| match d.owner {
+                Some(o) => ended.contains(&o),
+                None => ended.contains(&0),
+            })
+            .collect();
+        self.drafts.crashed = !drafts.is_empty();
         if self.drafts.crashed {
             self.drafts.window = Some(drafts);
         }
-        let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(&lock, std::process::id().to_string());
+        // This window's own session file, held locked while it runs.
+        let lock = dir.join(format!("session-{}.lock", std::process::id()));
+        if let Ok(f) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock) {
+            if f.try_lock().is_ok() {
+                self.drafts.lock = Some((lock, f));
+            }
+        }
     }
 
     /// A clean exit: the next start won't offer recovery.
-    pub(crate) fn drafts_end(&self) {
+    pub(crate) fn drafts_end(&mut self) {
         if drafts_off(self) {
             return;
         }
-        if let Some(dir) = drafts_dir() {
-            let _ = std::fs::remove_file(dir.join("session.lock"));
+        // Let go of the session file first: Windows won't delete a file that's open.
+        if let Some((path, file)) = self.drafts.lock.take() {
+            let _ = file.unlock();
+            drop(file);
+            let _ = std::fs::remove_file(path);
         }
     }
 
@@ -1024,7 +1087,7 @@ impl App {
             }
             let _ = std::fs::create_dir_all(&dir);
             let title = path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Untitled".into());
-            let mut info = format!("title={title}\n");
+            let mut info = format!("title={title}\nowner={}\n", std::process::id());
             if let Some(p) = path {
                 info += &format!("path={}\n", p.display());
             }
@@ -1037,7 +1100,7 @@ impl App {
     /// File ▸ Recover Unsaved Drafts…
     pub(crate) fn open_drafts(&mut self) {
         self.drafts.crashed = false;
-        self.drafts.window = Some(list_drafts());
+        self.drafts.window = Some(drafts_dir().map(|d| orphan_drafts(&d)).unwrap_or_default());
     }
 
     pub(crate) fn drafts_window(&mut self, ctx: &egui::Context) {
@@ -1120,13 +1183,13 @@ impl App {
                 self.new_tab(ctx, Doc { text, saved_text: saved, path, cursor: 0, draft_id: 0 });
             }
             remove_draft(&d.file);
-            let left = list_drafts();
+            let left = drafts_dir().map(|d| orphan_drafts(&d)).unwrap_or_default();
             self.drafts.window = (!left.is_empty()).then_some(left);
             self.flash(ctx, "Recovered the draft: save it to keep it");
         }
         if let Some(f) = delete {
             remove_draft(&f);
-            self.drafts.window = Some(list_drafts());
+            self.drafts.window = Some(drafts_dir().map(|d| orphan_drafts(&d)).unwrap_or_default());
         }
         if delete_all {
             for d in &list {
