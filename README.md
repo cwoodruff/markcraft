@@ -2,7 +2,7 @@
 
 **An AI-enhanced Markdown editor that formats as you write.**
 
-![MarkCraft 1.2.0: an equation typeset in the page, Find highlighting every match, and line numbers in a code block](marketing/markcraft-1.2.0-featured.png)
+![MarkCraft 1.2.3: an equation typeset in the page, Find highlighting every match, and line numbers in a code block](marketing/markcraft-1.2.3-featured.png)
 
 MarkCraft is a calm, fast Markdown editor for Mac, Windows and Linux. You write
 in a clean formatted view where headings, lists, tables and code blocks look
