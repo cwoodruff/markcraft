@@ -1,0 +1,63 @@
+{
+  "assignment_cast_snapshots": {
+    "cli-cast-r2-2026-12-23T12:42:35.762Z": {
+      "created_at": "2026-12-23T12:42:35.762Z",
+      "agents": [
+        "mal"
+      ],
+      "universe": "cli-cast"
+    },
+    "cli-cast-r3-2026-12-23T12:42:35.937Z": {
+      "created_at": "2026-12-23T12:42:35.937Z",
+      "agents": [
+        "kaylee"
+      ],
+      "universe": "cli-cast"
+    },
+    "cli-cast-r4-2026-12-23T12:42:36.118Z": {
+      "created_at": "2026-12-23T12:42:36.118Z",
+      "agents": [
+        "inara"
+      ],
+      "universe": "cli-cast"
+    },
+    "cli-cast-r5-2026-12-23T12:42:36.290Z": {
+      "created_at": "2026-12-23T12:42:36.290Z",
+      "agents": [
+        "wash"
+      ],
+      "universe": "cli-cast"
+    },
+    "cli-cast-r6-2026-12-23T12:42:36.464Z": {
+      "created_at": "2026-12-23T12:42:36.464Z",
+      "agents": [
+        "zoe"
+      ],
+      "universe": "cli-cast"
+    }
+  },
+  "universe_usage_history": [
+    {
+      "universe": "cli-cast",
+      "used_at": "2026-12-23T12:42:35.762Z"
+    },
+    {
+      "universe": "cli-cast",
+      "used_at": "2026-12-23T12:42:35.937Z"
+    },
+    {
+      "universe": "cli-cast",
+      "used_at": "2026-12-23T12:42:36.118Z"
+    },
+    {
+      "universe": "cli-cast",
+      "used_at": "2026-12-23T12:42:36.290Z"
+    },
+    {
+      "universe": "cli-cast",
+      "used_at": "2026-12-23T12:42:36.464Z"
+    }
+  ],
+  "transaction_id": "4b869e10-2706-4030-bcab-c65f7df9646f",
+  "registry_revision": 6
+}

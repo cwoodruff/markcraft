@@ -1,0 +1,54 @@
+{
+  "schema": "squad-agent-provenance/v1",
+  "schema_version": 1,
+  "revision": 6,
+  "generated_at": "2026-12-23T12:42:36.464Z",
+  "agents": {
+    "mal": {
+      "display_name": "Mal",
+      "persistent_name": "Mal",
+      "role": "Lead / Architect",
+      "universe": "cli-cast",
+      "status": "active",
+      "created_at": "2026-12-23T12:42:35.762Z",
+      "updated_at": "2026-12-23T12:42:35.762Z"
+    },
+    "kaylee": {
+      "display_name": "Kaylee",
+      "persistent_name": "Kaylee",
+      "role": "Rust Editor UI Engineer",
+      "universe": "cli-cast",
+      "status": "active",
+      "created_at": "2026-12-23T12:42:35.937Z",
+      "updated_at": "2026-12-23T12:42:35.937Z"
+    },
+    "inara": {
+      "display_name": "Inara",
+      "persistent_name": "Inara",
+      "role": "Rendering and Export Engineer",
+      "universe": "cli-cast",
+      "status": "active",
+      "created_at": "2026-12-23T12:42:36.118Z",
+      "updated_at": "2026-12-23T12:42:36.118Z"
+    },
+    "wash": {
+      "display_name": "Wash",
+      "persistent_name": "Wash",
+      "role": "Platform and Integrations Engineer",
+      "universe": "cli-cast",
+      "status": "active",
+      "created_at": "2026-12-23T12:42:36.290Z",
+      "updated_at": "2026-12-23T12:42:36.290Z"
+    },
+    "zoe": {
+      "display_name": "Zoe",
+      "persistent_name": "Zoe",
+      "role": "Test Engineer",
+      "universe": "cli-cast",
+      "status": "active",
+      "created_at": "2026-12-23T12:42:36.464Z",
+      "updated_at": "2026-12-23T12:42:36.464Z"
+    }
+  },
+  "transaction_id": "4b869e10-2706-4030-bcab-c65f7df9646f"
+}
