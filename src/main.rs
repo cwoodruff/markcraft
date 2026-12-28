@@ -26,6 +26,7 @@ mod menu;
 mod paste;
 mod pdf_export;
 mod print;
+mod question;
 mod safe_write;
 mod spell;
 mod themes;
@@ -35,6 +36,7 @@ use eframe::egui;
 use egui::{Align, Align2, Color32, CornerRadius, FontId, Id, Key, Modifiers, Pos2, Rect, Sense, Shape, Stroke, Vec2};
 use live::{Deco, Palette};
 use menu::Cmd;
+use question::ShowBox;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -404,6 +406,8 @@ impl App {
         let styled = setup_fonts(ctx, None, None, None);
         #[cfg(target_os = "macos")]
         macos_open::set_context(ctx.clone());
+        #[cfg(windows)]
+        question::watch(cc);
         live::STYLED_FONTS.store(styled, std::sync::atomic::Ordering::Relaxed);
         let (tx, rx) = channel();
 
@@ -814,7 +818,7 @@ impl App {
                         "Don't Save".into(),
                         "Cancel".into(),
                     ))
-                    .show();
+                    .show_box();
                 let close = match r {
                     rfd::MessageDialogResult::Yes => self.save_all(ctx).1,
                     rfd::MessageDialogResult::Custom(s) if s == "Save All" => self.save_all(ctx).1,
@@ -967,7 +971,7 @@ impl App {
                 .set_level(rfd::MessageLevel::Error)
                 .set_title("Some documents couldn't be saved")
                 .set_description(errors.join("\n"))
-                .show();
+                .show_box();
         }
         (saved, self.unsaved_count() == 0)
     }
@@ -1041,7 +1045,7 @@ impl App {
                     .set_level(rfd::MessageLevel::Error)
                     .set_title("Couldn't open the file")
                     .set_description(format!("{}\n\n{e}", p.display()))
-                    .show();
+                    .show_box();
             }
         }
     }
@@ -1083,7 +1087,7 @@ impl App {
                     .set_level(rfd::MessageLevel::Error)
                     .set_title("Couldn't save the file")
                     .set_description(format!("{}\n\n{e}", p.display()))
-                    .show();
+                    .show_box();
                 false
             }
         }
@@ -1121,7 +1125,7 @@ impl App {
                 self.save_problems(self.active..self.active + 1)
             ))
             .set_buttons(rfd::MessageButtons::YesNoCancelCustom("Save".into(), "Don't Save".into(), "Cancel".into()))
-            .show();
+            .show_box();
         match r {
             rfd::MessageDialogResult::Yes => self.save(),
             rfd::MessageDialogResult::No => true,
@@ -1227,7 +1231,7 @@ impl App {
                                 .set_level(rfd::MessageLevel::Error)
                                 .set_title("Couldn't create the document")
                                 .set_description(format!("{}\n\n{why}", p.display()))
-                                .show();
+                                .show_box();
                         }
                     }
                 }
@@ -1284,14 +1288,14 @@ impl App {
                         "MarkCraft {}\n\nA calm Markdown editor that formats as you write.\n\n© 2026 MarkCraft",
                         env!("CARGO_PKG_VERSION")
                     ))
-                    .show();
+                    .show_box();
             }
             Cmd::MakeDefault => {
                 let (level, title, text) = match default_app::make_default() {
                     Ok(msg) => (rfd::MessageLevel::Info, "MarkCraft and Markdown files", msg),
                     Err(e) => (rfd::MessageLevel::Warning, "Couldn't make MarkCraft the default", e),
                 };
-                let _ = rfd::MessageDialog::new().set_level(level).set_title(title).set_description(text).show();
+                let _ = rfd::MessageDialog::new().set_level(level).set_title(title).set_description(text).show_box();
             }
             Cmd::SaveAll => {
                 let (saved, _) = self.save_all(ctx);
@@ -1389,7 +1393,7 @@ impl App {
                                 .set_level(rfd::MessageLevel::Error)
                                 .set_title("Export failed")
                                 .set_description(e)
-                                .show();
+                                .show_box();
                         }
                     }
                 }
@@ -1444,7 +1448,7 @@ impl App {
                                 .set_level(rfd::MessageLevel::Error)
                                 .set_title("Export failed")
                                 .set_description(e)
-                                .show();
+                                .show_box();
                         }
                     }
                 }
@@ -1607,7 +1611,7 @@ impl App {
                         .set_level(rfd::MessageLevel::Warning)
                         .set_title("Some themes couldn't be read")
                         .set_description(problems.join("\n\n"))
-                        .show();
+                        .show_box();
                 }
             }
             Cmd::NewWindow => {
@@ -3529,6 +3533,8 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         #[cfg(target_os = "macos")]
         let _running = macos_open::running();
+        #[cfg(windows)]
+        let _running = question::Running::new(ctx);
         // Quitting: the unsaved text is kept, also when the window can't be shown to ask.
         #[cfg(target_os = "macos")]
         if macos_open::take_keep_drafts() {
@@ -3600,6 +3606,8 @@ impl eframe::App for App {
         #[cfg(target_os = "macos")]
         let _running = macos_open::running();
         let ctx = ui.ctx().clone();
+        #[cfg(windows)]
+        let _running = question::Running::new(&ctx);
         self.apply_theme(&ctx);
 
         // Run queued commands (menu clicks arrive here).

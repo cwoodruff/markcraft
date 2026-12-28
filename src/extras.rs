@@ -4,6 +4,7 @@
 
 use crate::menu::Cmd;
 use crate::safe_write::{Holds, LEFT, UNFINISHED};
+use crate::question::ShowBox;
 use crate::{App, Doc, Tab, find};
 use eframe::egui;
 use egui::{Align, Align2, Color32, FontId, Id, Key, Pos2, Rect, Sense, Shape, Stroke, Vec2};
@@ -1265,7 +1266,7 @@ impl App {
                     .set_level(rfd::MessageLevel::Error)
                     .set_title("Auto Save couldn't save")
                     .set_description(format!("{}\n\nAuto Save tries again when the text changes. You can also save it yourself.", failed.join("\n\n")))
-                    .show();
+                    .show_box();
             }
         } else if self.auto_save && self.dirty() && self.path.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64((AUTO_SAVE_AFTER - (now - self.drafts.last_edit)).max(0.0) + 0.05));
