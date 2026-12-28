@@ -1217,10 +1217,29 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
         self.agent_settle(true);
     }
 
-    /// The window closes: puts back what line endings still can be.
+    /// The window closes: puts back what line endings still can be. What
+    /// can't be written stays as it is.
     pub(crate) fn agent_closing(&mut self) {
-        self.agent.stop_all();
-        self.agent_settle(true);
+        self.agent_look();
+        if self.agent.endings_due() {
+            self.agent.stop_all();
+            self.agent_settle(true);
+        }
+    }
+
+    /// Notes what agents did to their files since the last check, for the line
+    /// endings only. (While the window isn't drawn, nothing is checked.)
+    pub(crate) fn agent_look(&mut self) {
+        let a = &mut self.agent;
+        let watches: Vec<_> = a.sessions.iter().map(|s| &s.watch).chain([&a.watch]).flatten().collect();
+        for d in a.due.iter_mut().filter(|d| watches.iter().any(|w| agent::same_file(&w.path, &d.path))) {
+            if let Ok(raw) = std::fs::read_to_string(&d.path) {
+                if raw != d.last {
+                    d.last = raw;
+                    d.tried = false;
+                }
+            }
+        }
     }
 
     /// Decides the line endings of files agents wrote themselves, once that's
@@ -4530,6 +4549,96 @@ read -r l; printf '%s\n' '{{"id":101,"method":"fs/write_text_file","params":{{"p
             };
             assert_eq!(has(&a), want);
             let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// An agent at work on a CRLF file, which it writes with `\n`: `seen` by
+    /// the watch, or just now. The window isn't drawn if `minimized`.
+    fn leaving(name: &str, seen: bool, minimized: bool) -> (PathBuf, egui::Context, App, egui::RawInput) {
+        let (dir, ctx, mut app) = asked_about(name, "a\r\nb\r\n", true);
+        app.drafts.dir = Some(dir.join("Drafts"));
+        let a = dir.join("a.md");
+        if seen {
+            write_file(&ctx, &mut app, &a, "a\nbetter\n");
+        } else {
+            std::fs::write(&a, "a\nbetter\n").unwrap();
+        }
+        assert_eq!((app.agent.endings_due(), app.unsaved_count()), (seen, 0));
+        let mut raw = egui::RawInput { time: Some(1.0), ..Default::default() };
+        eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
+        if !minimized {
+            ctx.run_ui(raw.clone(), |_| {}).textures_delta.clear();
+        }
+        assert_eq!(app.drawn(&ctx), !minimized);
+        (dir, ctx, app, raw)
+    }
+
+    #[test]
+    fn closing_a_minimized_window_puts_line_endings_back_where_it_is() {
+        for locked in [false, true] {
+            for seen in [true, false] {
+                for given_up in [false, true] {
+                    println!("locked {locked}, seen {seen}, given up {given_up}");
+                    let (dir, ctx, mut app, mut raw) = leaving("close-minimized", seen, true);
+                    let a = dir.join("a.md");
+                    if given_up {
+                        // Another document is unsaved, and the window never came back to ask.
+                        app.docs[1].text.push_str("mine\n");
+                        app.close_waits = Instant::now().checked_sub(crate::GIVE_UP);
+                    }
+                    raw.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+                    crate::lock_file(&a, locked);
+                    let mut show = true;
+                    let mut out = ctx.run_logic(&raw, |ctx| show = app.close_unseen(ctx));
+                    crate::lock_file(&a, false);
+                    let sent = out.viewport_commands.remove(&egui::ViewportId::ROOT).unwrap_or_default();
+                    assert!(!show && !sent.contains(&egui::ViewportCommand::CancelClose), "it closes, and isn't brought back");
+                    assert_eq!(has(&a), if locked { "a\nbetter\n" } else { "a\r\nbetter\r\n" });
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_minimized_window_that_has_to_ask_leaves_the_agent_at_work() {
+        let (dir, ctx, mut app, mut raw) = leaving("close-asks", true, true);
+        app.docs[1].text.push_str("mine\n");
+        raw.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+        let mut show = false;
+        let _ = ctx.run_logic(&raw, |ctx| show = app.close_unseen(ctx));
+        assert!(show && app.agent.endings_due());
+        assert_eq!(has(&dir.join("a.md")), "a\nbetter\n", "the person may still choose Cancel");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn quitting_puts_line_endings_back_first() {
+        for minimized in [false, true] {
+            for locked in [false, true] {
+                for seen in [true, false] {
+                    println!("minimized {minimized}, locked {locked}, seen {seen}");
+                    let (dir, ctx, mut app, raw) = leaving("quit-endings", seen, minimized);
+                    let a = dir.join("a.md");
+                    crate::lock_file(&a, locked);
+                    if minimized {
+                        // All of it happens before the quit is answered.
+                        let _ = ctx.run_logic(&raw, |ctx| app.quit_asked(ctx));
+                        assert_eq!(app.asks_before_closing(), locked);
+                    } else {
+                        app.quit_asked(&ctx);
+                        assert!(app.asks_before_closing(), "put off, for the window to do it");
+                        assert_eq!(has(&a), "a\nbetter\n");
+                        crate::macos_open::put_off_for_test();
+                        app.closing(&ctx);
+                        assert!(app.allow_close && !app.asks_before_closing(), "it closes, locked or not");
+                    }
+                    crate::lock_file(&a, false);
+                    assert_eq!(has(&a), if locked { "a\nbetter\n" } else { "a\r\nbetter\r\n" });
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+            }
         }
     }
 

@@ -837,6 +837,9 @@ pub struct Drafts {
     /// fingerprint then, and why. Auto Save leaves that text alone until it
     /// changes or is saved.
     failed: HashMap<u64, (PathBuf, u64, String)>,
+    /// The Drafts folder for a test, which otherwise keeps no drafts.
+    #[cfg(test)]
+    pub dir: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -1015,6 +1018,12 @@ impl App {
         if drafts_off(self) {
             return;
         }
+        // What was saved on the way out needs no draft any more.
+        if let Some(dir) = drafts_dir() {
+            for i in 0..self.docs.len() {
+                self.draft_done(i, &dir);
+            }
+        }
         // Let go of the session file first: Windows won't delete a file that's open.
         if let Some((path, file)) = self.drafts.lock.take() {
             let _ = file.unlock();
@@ -1121,17 +1130,31 @@ impl App {
             return;
         }
         self.drafts.last_tick = now;
-        let Some(dir) = drafts_dir() else { return };
+        self.write_drafts();
+    }
+
+    /// Removes tab `i`'s draft if it has no unsaved changes. True when it hasn't.
+    fn draft_done(&mut self, i: usize, dir: &Path) -> bool {
+        let (dirty, id) = if i == self.active { (self.dirty(), self.draft_id) } else { (self.docs[i].dirty(), self.docs[i].draft_id) };
+        if !dirty && id != 0 && self.drafts.written.remove(&id).is_some() {
+            remove_draft(&dir.join(format!("{id:016x}.md")));
+        }
+        !dirty
+    }
+
+    /// Copies every document with unsaved changes to its draft now.
+    pub(crate) fn write_drafts(&mut self) {
+        let dir = if drafts_off(self) { None } else { drafts_dir() };
+        #[cfg(test)]
+        let dir = self.drafts.dir.clone().or(dir);
+        let Some(dir) = dir else { return };
         let file = |id: u64| dir.join(format!("{id:016x}.md"));
         for i in 0..self.docs.len() {
-            let active = i == self.active;
-            let (dirty, id) = if active { (self.dirty(), self.draft_id) } else { (self.docs[i].dirty(), self.docs[i].draft_id) };
-            if !dirty {
-                if id != 0 && self.drafts.written.remove(&id).is_some() {
-                    remove_draft(&file(id));
-                }
+            if self.draft_done(i, &dir) {
                 continue;
             }
+            let active = i == self.active;
+            let id = if active { self.draft_id } else { self.docs[i].draft_id };
             let id = if id != 0 {
                 id
             } else {

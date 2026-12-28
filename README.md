@@ -108,6 +108,25 @@ change into the wrong document.
   could overwrite it, also with automatic edits on. If the document has been
   closed, no other document is changed and the assistant panel says so; an
   assistant that writes files itself may already have changed the file on disk.
+- Mac: quitting with unsaved changes now asks first, as closing the window does.
+  Before, ⌘Q closed MarkCraft without asking, and so did the quit request macOS
+  sends when you quit from the Dock or log out. Drafts were still offered at the
+  next start, but the last few seconds of typing could be lost, also with Auto
+  Save on. If you're logging out, that stops while MarkCraft asks or saves: log
+  out again afterwards. With unsaved text behind an open file window, close that
+  window first, then quit again.
+- Closing MarkCraft while it was minimized, for example from the Windows
+  taskbar, closed it without asking about unsaved changes, and without saving
+  them when Auto Save was on. Now it asks, or saves first. Where MarkCraft isn't
+  allowed to bring its window back, as on some Linux desktops, open the window
+  yourself to answer. If you close it again after 10 seconds instead, it closes,
+  and your unsaved text is offered at the next start.
+- Mac: quitting while an Open, Open Folder or Save As window was showing, with
+  nothing unsaved, could crash MarkCraft. Now it quits normally. No text was
+  lost.
+- What you type, paste or choose in a menu just before closing the window or
+  quitting is now in the document before MarkCraft asks or saves. Before, the
+  last key could be missing from the saved file, also with Auto Save on.
 - Assistant: when its version may be missing words you typed, the change waits
   for you, even with automatic edits on. The button then says **Accept and
   Replace** (see the known issues for the exceptions).
