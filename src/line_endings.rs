@@ -524,4 +524,49 @@ mod routes {
             }
         }
     }
+    #[test]
+    fn text_from_an_interrupted_save_keeps_its_line_endings() {
+        const HOME: &str = "MARKCRAFT_TEST_LEFT_ENDINGS";
+        let Some(dir) = std::env::var_os(HOME).map(PathBuf::from) else {
+            let dir = folder("left");
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "line_endings::routes::text_from_an_interrupted_save_keeps_its_line_endings", "--nocapture"])
+                .env(HOME, &dir)
+                .env("MW_DRAFTS_DIR", dir.join("drafts"))
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        };
+        let (docs, drafts) = (dir.join("docs"), dir.join("drafts"));
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::create_dir_all(&drafts).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 86_400);
+        let nanos = old.duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        for (n, raw) in ["one\r\ntwo\r\n", "one\r\ntwo\nx\r\n", "one\ntwo\n"].into_iter().enumerate() {
+            let left = docs.join(format!("{}markcraft-4000000002-{nanos:x}-{n}.tmp", if cfg!(windows) { '~' } else { '.' }));
+            std::fs::write(&left, raw).unwrap();
+            std::fs::OpenOptions::new().write(true).open(&left).unwrap().set_modified(old).unwrap();
+            assert_eq!(crate::safe_write::clear_leftovers(&docs, crate::safe_write::Holds::Documents, &drafts, |_| false), 1);
+            // Seen in the recovery window first, which writes its note again.
+            let ctx = egui::Context::default();
+            let mut app = App::for_test();
+            app.drafts.window = Some(crate::extras::list_drafts(&drafts));
+            for _ in 0..3 {
+                let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1200.0, 900.0)));
+                ctx.run_ui(egui::RawInput { screen_rect, ..Default::default() }, |ui| app.drafts_window(&ui.ctx().clone())).textures_delta.clear();
+            }
+            let list = crate::extras::list_drafts(&drafts);
+            assert!(list.len() == 1 && list[0].shown.is_some(), "{list:?}");
+            let mut app = App::for_test();
+            app.drafts.window = Some(list);
+            recover(&egui::Context::default(), &mut app);
+            assert_eq!(app.text, raw.replace("\r\n", "\n"));
+            let file = docs.join("a.md");
+            app.write_to(&file).unwrap();
+            assert_eq!(bytes(&file), raw);
+        }
+    }
 }

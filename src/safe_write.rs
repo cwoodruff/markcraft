@@ -38,6 +38,7 @@
 //!
 //! A crash can leave the temporary file behind: see `clear_leftovers`.
 
+use crate::line_endings::{Endings, plain};
 use std::fs::{File, OpenOptions};
 use std::io::{Error, ErrorKind, Result, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -616,9 +617,12 @@ fn clear(path: &Path, found: &std::fs::Metadata, written: SystemTime, holds: Hol
     let about = draft.with_extension("info");
     let from = std::path::absolute(folder_of(path))?.to_string_lossy().replace(['\n', '\r'], " ");
     let when = written.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let copied = write_private(&about, format!("title={UNFINISHED}\nfrom={from}\nwritten={when}\n").as_bytes())
-        // With the line ends that open documents have.
-        .and_then(|_| write_private(&draft, text.replace("\r\n", "\n").as_bytes()))
+    // With the line ends that open documents have, and a note of the file's own.
+    // (Which lines end how in a file with both kinds only its text can say.)
+    let crlf = Endings::of(text) == Endings::Crlf;
+    let kept = if crlf { plain(text) } else { text.into() };
+    let copied = write_private(&about, format!("title={UNFINISHED}\nfrom={from}\nwritten={when}\n{}", if crlf { CRLF_NOTE } else { "" }).as_bytes())
+        .and_then(|_| write_private(&draft, kept.as_bytes()))
         .and_then(|_| (steps.settle)(drafts));
     let r = match copied {
         // An error doesn't always mean that nothing was deleted, and another
@@ -719,6 +723,8 @@ fn is_ours(file: &File, drafts: &Path) -> Result<bool> {
 
 /// What the note about a leftover in Drafts calls it.
 pub const UNFINISHED: &str = "Unfinished save";
+/// Its line when all the lines ended with `\r\n`; the text in Drafts has `\n`.
+pub const CRLF_NOTE: &str = "endings=crlf\n";
 
 /// How the names of leftovers in Drafts start, so that they're known without the note.
 pub const LEFT: &str = "left-";

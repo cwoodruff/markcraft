@@ -2,9 +2,10 @@
 //! Recent, Auto Save with draft recovery, and pictures added by drag-and-drop
 //! or paste.
 
+use crate::line_endings::Endings;
 use crate::menu::Cmd;
-use crate::safe_write::{Holds, LEFT, UNFINISHED};
 use crate::question::ShowBox;
+use crate::safe_write::{CRLF_NOTE, Holds, LEFT, UNFINISHED};
 use crate::{App, Doc, Tab, find};
 use eframe::egui;
 use egui::{Align, Align2, Color32, FontId, Id, Key, Pos2, Rect, Sense, Shape, Stroke, Vec2};
@@ -870,6 +871,8 @@ pub struct DraftInfo {
     pub written: Option<std::time::SystemTime>,
     /// When such text was last seen in the recovery window.
     pub shown: Option<std::time::SystemTime>,
+    /// Such text whose lines all ended with `\r\n` in its file.
+    pub crlf: bool,
 }
 
 /// How often drafts are written (seconds), and how long Auto Save waits
@@ -948,10 +951,11 @@ pub fn list_drafts(dir: &Path) -> Vec<DraftInfo> {
                 shown = time(v);
             }
         }
+        let crlf = unfinished && meta.contains(&format!("\n{CRLF_NOTE}"));
         let text = std::fs::read_to_string(&f).unwrap_or_default();
         let preview: String = text.lines().map(str::trim).filter(|l| !l.is_empty()).take(2).collect::<Vec<_>>().join(" ").chars().take(120).collect();
         let when = e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
-        out.push(DraftInfo { file: f, title, path, when, preview, owner, unfinished, left_in, written, shown });
+        out.push(DraftInfo { file: f, title, path, when, preview, owner, unfinished, left_in, written, shown, crlf });
     }
     out.sort_by(|a, b| b.when.cmp(&a.when));
     out
@@ -1058,7 +1062,7 @@ fn note_shown(d: &DraftInfo) {
     let secs = |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH).map(|t| t.as_secs()).unwrap_or(0);
     let from = d.left_in.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
     let (written, now) = (secs(d.written.unwrap_or(d.when)), secs(std::time::SystemTime::now()));
-    let _ = crate::safe_write::write_private(&info, format!("title={UNFINISHED}\nfrom={from}\nwritten={written}\nshown={now}\n").as_bytes());
+    let _ = crate::safe_write::write_private(&info, format!("title={UNFINISHED}\nfrom={from}\nwritten={written}\nshown={now}\n{}", if d.crlf { CRLF_NOTE } else { "" }).as_bytes());
 }
 
 fn remove_draft(file: &Path) {
@@ -1513,7 +1517,8 @@ impl App {
                 self.new_tab(ctx, Doc { text, saved_text: saved, path, cursor: 0, draft_id: 0 });
                 // A draft has its document's line endings. One without \r\n
                 // may be from an earlier version, which didn't keep them.
-                self.set_endings(self.active, crate::line_endings::Endings::of(if draft.contains("\r\n") { &draft } else { &on_disk }));
+                let endings = if d.crlf { Endings::Crlf } else { Endings::of(if draft.contains("\r\n") { &draft } else { &on_disk }) };
+                self.set_endings(self.active, endings);
             }
             remove_draft(&d.file);
             wait_for_pointer();
