@@ -505,7 +505,7 @@ mod routes {
                 app.text = app.text.replace("two", "TWO");
                 let mut out = ctx.run_ui(Default::default(), |ui| app.drafts_tick(&ui.ctx().clone()));
                 out.textures_delta.clear();
-                let drafts = crate::extras::list_drafts();
+                let drafts = crate::extras::list_drafts(&crate::extras::drafts_dir().unwrap());
                 assert_eq!(drafts.len(), 1);
                 if how == "an older draft" {
                     // 1.2.4 and before kept drafts with \n only.
@@ -519,7 +519,7 @@ mod routes {
                 assert_eq!((app.text.as_str(), app.dirty(), app.path.is_some()), (&*want.replace("\r\n", "\n"), true, how != "its file is gone"));
                 app.write_to(&file).unwrap();
                 assert_eq!(bytes(&file), want);
-                assert!(crate::extras::list_drafts().is_empty());
+                assert!(crate::extras::list_drafts(&crate::extras::drafts_dir().unwrap()).is_empty());
                 let _ = std::fs::remove_dir_all(&dir);
             }
         }

@@ -18,6 +18,7 @@ mod highlight;
 mod instance;
 mod line_endings;
 mod live;
+mod made_here;
 mod math;
 #[cfg(target_os = "macos")]
 mod macos_open;
@@ -1050,6 +1051,7 @@ impl App {
         self.write_doc(self.active, p)?;
         self.saved_text = self.text.clone();
         self.save_worked(self.active);
+        self.saved_in_folder_of(p);
         self.recent.note_file(p);
         self.path = Some(p.to_path_buf());
         if self.folder.is_some() {
@@ -1065,6 +1067,7 @@ impl App {
             self.write_doc(i, &p)?;
             self.docs[i].saved_text = self.docs[i].text.clone();
             self.save_worked(i);
+            self.saved_in_folder_of(&p);
         }
         Ok(())
     }
@@ -5166,6 +5169,7 @@ fn main() -> eframe::Result {
             let _ = ctx_slot.set(cc.egui_ctx.clone());
             let mut app = App::new(cc, file, shot);
             app.handed_over = handed_over;
+            app.note_session();
             Ok(Box::new(app))
         }),
     )
