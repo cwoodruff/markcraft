@@ -185,7 +185,7 @@ impl Settings {
         if let Some(d) = p.parent() {
             let _ = std::fs::create_dir_all(d);
         }
-        let _ = std::fs::write(p, serde_json::to_string_pretty(&v).unwrap_or_default());
+        let _ = crate::safe_write::write_if_changed(&p, serde_json::to_string_pretty(&v).unwrap_or_default());
     }
 }
 
@@ -218,9 +218,13 @@ pub enum Ev {
     Ask { title: String, edit: bool, diff: Option<(String, String)>, choices: Vec<Choice>, reply: Sender<Option<String>> },
     /// It reads the document (gets the live text, saved or not).
     ReadDoc { reply: Sender<String> },
+    /// The same, but the agent gets only part of it, or nothing.
+    ReadPart { reply: Sender<String> },
     /// It writes the document (whole new text). `approved`: it already had
     /// the person's OK for this edit.
     WriteDoc { text: String, approved: bool, reply: Sender<Result<(), String>> },
+    /// It replaces one passage: `text` is the live text `base` with only that changed.
+    EditDoc { base: String, text: String, reply: Sender<Result<(), String>> },
     /// A local model's own tools: save the document, open a file.
     Action { what: String, arg: String, reply: Sender<Result<String, String>> },
     /// The turn finished.
@@ -596,15 +600,15 @@ impl Served {
         match method {
             "fs/read_text_file" => {
                 let path = p["path"].as_str().unwrap_or("");
+                let line = p["line"].as_u64().map(|l| l.max(1) as usize);
+                let limit = p["limit"].as_u64().map(|l| l as usize);
                 let text = if self.is_doc(path) {
                     let (tx, rx) = mpsc::channel();
-                    self.w.send(Ev::ReadDoc { reply: tx });
+                    self.w.send(if line.is_some() || limit.is_some() { Ev::ReadPart { reply: tx } } else { Ev::ReadDoc { reply: tx } });
                     rx.recv().map_err(|_| "the app closed".to_string())?
                 } else {
                     std::fs::read_to_string(path).map_err(|e| e.to_string())?
                 };
-                let line = p["line"].as_u64().map(|l| l.max(1) as usize);
-                let limit = p["limit"].as_u64().map(|l| l as usize);
                 let text = if line.is_some() || limit.is_some() {
                     let from = line.unwrap_or(1) - 1;
                     let lines: Vec<&str> = text.split_inclusive('\n').skip(from).take(limit.unwrap_or(usize::MAX)).collect();
@@ -641,7 +645,7 @@ impl Served {
                     if let Some(d) = PathBuf::from(&path).parent() {
                         let _ = std::fs::create_dir_all(d);
                     }
-                    std::fs::write(&path, content).map_err(|e| e.to_string())?;
+                    crate::safe_write::write(std::path::Path::new(&path), content).map_err(|e| e.to_string())?;
                     Ok(Value::Null)
                 }
             }
@@ -892,30 +896,31 @@ fn short(s: &str) -> String {
 }
 
 fn run_local_tool(name: &str, a: &Value, w: &Waker) -> Result<String, String> {
-    let read = || {
+    let ask = |ev: fn(Sender<String>) -> Ev| {
         let (tx, rx) = mpsc::channel();
-        w.send(Ev::ReadDoc { reply: tx });
+        w.send(ev(tx));
         rx.recv().map_err(|_| "the app closed".to_string())
     };
-    let write = |text: String| {
+    let write = |ev: &dyn Fn(Sender<Result<(), String>>) -> Ev| {
         let (tx, rx) = mpsc::channel();
-        w.send(Ev::WriteDoc { text, approved: false, reply: tx });
+        w.send(ev(tx));
         rx.recv().map_err(|_| "the app closed".to_string())?
     };
     match name {
-        "read_document" => read(),
+        "read_document" => ask(|reply| Ev::ReadDoc { reply }),
         "edit_document" => {
             let old = a["old_text"].as_str().unwrap_or("");
             let new = a["new_text"].as_str().unwrap_or("");
-            let doc = read()?;
+            // (The model isn't shown this text.)
+            let doc = ask(|reply| Ev::ReadPart { reply })?;
             let n = if old.is_empty() { 0 } else { doc.matches(old).count() };
             match n {
                 0 => Err("old_text isn't in the document; read it again and copy the passage exactly.".into()),
-                1 => write(doc.replacen(old, new, 1)).map(|_| "Done.".into()),
+                1 => write(&|reply| Ev::EditDoc { base: doc.clone(), text: doc.replacen(old, new, 1), reply }).map(|_| "Done.".into()),
                 _ => Err("old_text appears more than once; include more of the passage.".into()),
             }
         }
-        "replace_document" => write(a["text"].as_str().unwrap_or("").to_string()).map(|_| "Done.".into()),
+        "replace_document" => write(&|reply| Ev::WriteDoc { text: a["text"].as_str().unwrap_or("").to_string(), approved: false, reply }).map(|_| "Done.".into()),
         "save_document" | "open_file" => {
             let (tx, rx) = mpsc::channel();
             w.send(Ev::Action { what: name.to_string(), arg: a["path"].as_str().unwrap_or("").to_string(), reply: tx });
@@ -1122,11 +1127,11 @@ pub fn cli_test(name: &str, message: &str) -> i32 {
                 let c = choices.iter().find(|c| c.kind.starts_with("allow")).map(|c| c.id.clone());
                 let _ = reply.send(c);
             }
-            Ok(Ev::ReadDoc { reply }) => {
+            Ok(Ev::ReadDoc { reply } | Ev::ReadPart { reply }) => {
                 println!("\n[read document]");
                 let _ = reply.send(doc.clone());
             }
-            Ok(Ev::WriteDoc { text, reply, .. }) => {
+            Ok(Ev::WriteDoc { text, reply, .. } | Ev::EditDoc { text, reply, .. }) => {
                 println!("\n[write document]\n{text}");
                 doc = text;
                 let _ = reply.send(Ok(()));

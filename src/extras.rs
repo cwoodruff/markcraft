@@ -833,6 +833,10 @@ pub struct Drafts {
     started: bool,
     /// This window's session file, locked while it runs (see drafts_start).
     lock: Option<(PathBuf, std::fs::File)>,
+    /// Documents (by draft id) that couldn't be saved: their file and text's
+    /// fingerprint then, and why. Auto Save leaves that text alone until it
+    /// changes or is saved.
+    failed: HashMap<u64, (PathBuf, u64, String)>,
 }
 
 #[derive(Clone, Debug)]
@@ -1019,6 +1023,69 @@ impl App {
         }
     }
 
+    /// Saves every changed document that has a file, in front or not. Returns
+    /// what couldn't be saved, which isn't tried (or returned) again until
+    /// its text changes or the person saves it.
+    pub(crate) fn auto_save_now(&mut self) -> Vec<String> {
+        let mut failed = Vec::new();
+        for i in 0..self.docs.len() {
+            let front = i == self.active;
+            let (path, dirty) = if front { (self.path.clone(), self.dirty()) } else { (self.docs[i].path.clone(), self.docs[i].dirty()) };
+            let Some(p) = path else { continue };
+            if !dirty {
+                self.save_worked(i);
+                continue;
+            }
+            if self.save_problem(i).is_some() || self.agent_holds(i) {
+                continue;
+            }
+            if let Err(e) = if front { self.write_to(&p) } else { self.write_tab(i) } {
+                self.save_failed(i, &e);
+                failed.push(format!("{}\n{e}", p.display()));
+            }
+        }
+        failed
+    }
+
+    /// Notes that tab `i` couldn't be saved with the text it has now.
+    pub(crate) fn save_failed(&mut self, i: usize, e: &std::io::Error) {
+        let (path, text, id) = if i == self.active {
+            (&self.path, &self.text, &mut self.draft_id)
+        } else {
+            let d = &mut self.docs[i];
+            (&d.path, &d.text, &mut d.draft_id)
+        };
+        if let Some(p) = path {
+            if *id == 0 {
+                *id = new_draft_id();
+            }
+            self.drafts.failed.insert(*id, (p.clone(), text_hash(text), e.to_string()));
+        }
+    }
+
+    /// Why tab `i` couldn't be saved, when its text is still the same.
+    pub(crate) fn save_problem(&self, i: usize) -> Option<String> {
+        let (path, text, id) = if i == self.active { (&self.path, &self.text, self.draft_id) } else { (&self.docs[i].path, &self.docs[i].text, self.docs[i].draft_id) };
+        let (p, h, e) = self.drafts.failed.get(&id)?;
+        (path.as_ref() == Some(p) && *h == text_hash(text)).then(|| format!("{}\n{e}", p.display()))
+    }
+
+    /// Added to a question about unsaved changes: which of the tabs `of`
+    /// couldn't be saved, and why.
+    pub(crate) fn save_problems(&self, of: std::ops::Range<usize>) -> String {
+        let list: Vec<String> = of
+            .filter(|&i| if i == self.active { self.dirty() } else { self.docs[i].dirty() })
+            .filter_map(|i| self.save_problem(i))
+            .collect();
+        if list.is_empty() { String::new() } else { format!("\n\nCouldn't be saved so far:\n{}", list.join("\n")) }
+    }
+
+    /// Tab `i` is saved: Auto Save starts afresh with it.
+    pub(crate) fn save_worked(&mut self, i: usize) {
+        let id = if i == self.active { self.draft_id } else { self.docs[i].draft_id };
+        self.drafts.failed.remove(&id);
+    }
+
     /// Every frame: keep drafts current, and Auto Save when it's on.
     pub(crate) fn drafts_tick(&mut self, ctx: &egui::Context) {
         if !self.drafts.started {
@@ -1035,17 +1102,13 @@ impl App {
         }
         // Auto Save: documents that have a file are saved shortly after typing stops.
         if self.auto_save && now - self.drafts.last_edit >= AUTO_SAVE_AFTER {
-            if self.dirty() && self.path.is_some() {
-                self.save();
-            }
-            for i in 0..self.docs.len() {
-                if i != self.active && self.docs[i].dirty() {
-                    if let Some(p) = self.docs[i].path.clone() {
-                        if std::fs::write(&p, &self.docs[i].text).is_ok() {
-                            self.docs[i].saved_text = self.docs[i].text.clone();
-                        }
-                    }
-                }
+            let failed = self.auto_save_now();
+            if !failed.is_empty() {
+                let _ = rfd::MessageDialog::new()
+                    .set_level(rfd::MessageLevel::Error)
+                    .set_title("Auto Save couldn't save")
+                    .set_description(format!("{}\n\nAuto Save tries again when the text changes. You can also save it yourself.", failed.join("\n\n")))
+                    .show();
             }
         } else if self.auto_save && self.dirty() && self.path.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64((AUTO_SAVE_AFTER - (now - self.drafts.last_edit)).max(0.0) + 0.05));
@@ -1091,7 +1154,7 @@ impl App {
             if let Some(p) = path {
                 info += &format!("path={}\n", p.display());
             }
-            if std::fs::write(file(id), text).is_ok() && std::fs::write(file(id).with_extension("info"), info).is_ok() {
+            if crate::safe_write::write(&file(id), text).is_ok() && crate::safe_write::write(&file(id).with_extension("info"), info).is_ok() {
                 self.drafts.written.insert(id, th);
             }
         }

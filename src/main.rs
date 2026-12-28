@@ -24,6 +24,7 @@ mod menu;
 mod paste;
 mod pdf_export;
 mod print;
+mod safe_write;
 mod spell;
 mod themes;
 mod titlecase;
@@ -396,7 +397,19 @@ impl App {
         #[cfg(target_os = "macos")]
         let native = Some(menu::native::NativeMenu::install(ctx.clone(), tx.clone()));
 
-        let mut app = App {
+        let dark = cc.egui_ctx.system_theme() == Some(egui::Theme::Dark);
+        let mut app = App::blank((tx, rx), dark, shot);
+        #[cfg(target_os = "macos")]
+        {
+            app.native = native;
+        }
+        app.load_state();
+        app.start(file)
+    }
+
+    /// A window with one empty page, before the settings are read.
+    fn blank((tx, rx): (Sender<Cmd>, Receiver<Cmd>), system_dark: bool, shot: Option<PathBuf>) -> Self {
+        App {
             text: String::new(),
             saved_text: String::new(),
             path: None,
@@ -407,7 +420,7 @@ impl App {
             toolbar: true,
             tab: Tab::Files,
             theme: Theme::System,
-            system_dark: cc.egui_ctx.system_theme() == Some(egui::Theme::Dark),
+            system_dark,
             applied_theme: None,
             size: 16.0,
             folder: None,
@@ -447,7 +460,7 @@ impl App {
             pending_cursor_carry: false,
             status: None,
             #[cfg(target_os = "macos")]
-            native,
+            native: None,
             shot,
             frames: 0,
             shot_slot: Arc::new(Mutex::new(None)),
@@ -469,8 +482,12 @@ impl App {
             handed_over: None,
             equations: Default::default(),
             menu_word: None,
-        };
-        app.load_state();
+        }
+    }
+
+    /// Opens what the app was started with.
+    fn start(mut self, file: Option<PathBuf>) -> Self {
+        let app = &mut self;
         if let Some(f) = file {
             if f.is_dir() {
                 app.set_folder(f);
@@ -501,7 +518,7 @@ impl App {
             Ok("system") => app.theme = Theme::System,
             _ => {}
         }
-        app
+        self
     }
 
     /// The theme in use: System resolves to Light or Dark like the Mac.
@@ -660,7 +677,7 @@ impl App {
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let _ = std::fs::write(p, s);
+        let _ = safe_write::write_if_changed(&p, s);
     }
 
     // ---------------------------------------------------------------- tabs
@@ -732,12 +749,12 @@ impl App {
                 continue;
             }
             if let Some(p) = self.docs[i].path.clone() {
-                match std::fs::write(&p, &self.docs[i].text) {
-                    Ok(()) => {
-                        self.docs[i].saved_text = self.docs[i].text.clone();
-                        saved += 1;
+                match self.write_tab(i) {
+                    Ok(()) => saved += 1,
+                    Err(e) => {
+                        self.save_failed(i, &e);
+                        errors.push(format!("{}: {e}", p.display()));
                     }
-                    Err(e) => errors.push(format!("{}: {e}", p.display())),
                 }
             }
         }
@@ -853,19 +870,39 @@ impl App {
         }
     }
 
+    /// Writes the document in front to this file, which becomes its own.
+    fn write_to(&mut self, p: &Path) -> std::io::Result<()> {
+        safe_write::write(p, &self.text)?;
+        self.saved_text = self.text.clone();
+        self.agent.saved(p, &self.text);
+        self.save_worked(self.active);
+        self.recent.note_file(p);
+        self.path = Some(p.to_path_buf());
+        if self.folder.is_some() {
+            self.rescan();
+        }
+        self.git.refresh();
+        Ok(())
+    }
+
+    /// Writes the document in tab `i` (not the one in front) to its file.
+    fn write_tab(&mut self, i: usize) -> std::io::Result<()> {
+        if let Some(p) = self.docs[i].path.clone() {
+            safe_write::write(&p, &self.docs[i].text)?;
+            self.docs[i].saved_text = self.docs[i].text.clone();
+            self.agent.saved(&p, &self.docs[i].text);
+            self.save_worked(i);
+        }
+        Ok(())
+    }
+
     fn save_to(&mut self, p: PathBuf) -> bool {
-        match std::fs::write(&p, &self.text) {
-            Ok(()) => {
-                self.saved_text = self.text.clone();
-                self.recent.note_file(&p);
-                self.path = Some(p);
-                if self.folder.is_some() {
-                    self.rescan();
-                }
-                self.git.refresh();
-                true
-            }
+        match self.write_to(&p) {
+            Ok(()) => true,
             Err(e) => {
+                if self.path.as_ref() == Some(&p) {
+                    self.save_failed(self.active, &e);
+                }
                 let _ = rfd::MessageDialog::new()
                     .set_level(rfd::MessageLevel::Error)
                     .set_title("Couldn't save the file")
@@ -903,8 +940,9 @@ impl App {
         let r = rfd::MessageDialog::new()
             .set_title("Save changes?")
             .set_description(format!(
-                "Do you want to save the changes you made to “{}”?",
-                name.unwrap_or_else(|| "Untitled".into())
+                "Do you want to save the changes you made to “{}”?{}",
+                name.unwrap_or_else(|| "Untitled".into()),
+                self.save_problems(self.active..self.active + 1)
             ))
             .set_buttons(rfd::MessageButtons::YesNoCancelCustom("Save".into(), "Don't Save".into(), "Cancel".into()))
             .show();
@@ -987,11 +1025,9 @@ impl App {
                 if let Some(dir) = &dir {
                     d = d.set_directory(dir);
                 }
-                if let Some(mut p) = d.save_file() {
-                    if p.extension().is_none() {
-                        p.set_extension("md");
-                    }
-                    match std::fs::write(&p, "") {
+                if let Some(chosen) = d.save_file() {
+                    let (p, made) = make_document(chosen);
+                    match made {
                         Ok(()) => {
                             if let Some(folder) = self.folder.clone() {
                                 if p.starts_with(&folder) {
@@ -1006,10 +1042,15 @@ impl App {
                             ctx.memory_mut(|m| m.request_focus(self.editor_ids()[0]));
                         }
                         Err(e) => {
+                            let why = if e.kind() == std::io::ErrorKind::AlreadyExists {
+                                "A file with this name already exists, and it hasn't been changed. Choose another name, or open that file instead.".to_string()
+                            } else {
+                                e.to_string()
+                            };
                             let _ = rfd::MessageDialog::new()
                                 .set_level(rfd::MessageLevel::Error)
                                 .set_title("Couldn't create the document")
-                                .set_description(format!("{}\n\n{e}", p.display()))
+                                .set_description(format!("{}\n\n{why}", p.display()))
                                 .show();
                         }
                     }
@@ -1330,7 +1371,7 @@ impl App {
                 if let Some(p) = state_path().filter(|_| self.shot.is_none()) {
                     if let Ok(old) = std::fs::read_to_string(&p) {
                         let kept: String = old.lines().filter(|l| !l.starts_with("recent_")).map(|l| format!("{l}\n")).collect();
-                        let _ = std::fs::write(&p, kept);
+                        let _ = safe_write::write_if_changed(&p, kept);
                     }
                 }
                 self.save_state();
@@ -1785,7 +1826,7 @@ impl App {
             n += 1;
             path = dir.join(format!("Untitled {n}.md"));
         }
-        if std::fs::write(&path, "").is_ok() {
+        if std::fs::File::create_new(&path).is_ok() {
             self.rescan();
             self.open_file_here(ctx, &path);
         }
@@ -2929,10 +2970,20 @@ impl App {
         for id in [Id::new(LIVE_ID), Id::new(SOURCE_ID)] {
             let mut st = egui::text_edit::TextEditState::default();
             let at = self.restore_cursor.min(self.text.chars().count());
-            st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(at))));
+            let range = egui::text::CCursorRange::one(egui::text::CCursor::new(at));
+            st.cursor.set_char_range(Some(range));
+            // What the assistant changed while this tab was in the background
+            // can be undone here.
+            let mut undo = st.undoer();
+            for (_, before) in self.agent.undo.iter().filter(|u| u.0 == self.draft_id) {
+                undo.add_undo(&(range, before.clone()));
+            }
+            st.set_undoer(undo);
             st.store(ctx, id);
             self.scroll_to = Some((id, 0, Align::TOP));
         }
+        let front = self.draft_id;
+        self.agent.undo.retain(|u| u.0 != front);
         let at = self.restore_cursor.min(self.text.chars().count());
         self.scroll_to = Some((self.editor_ids()[0], at, if at == 0 { Align::TOP } else { Align::Center }));
         self.restore_cursor = 0;
@@ -3377,19 +3428,9 @@ impl eframe::App for App {
         }
 
         // Auto Save: documents that have a file are saved, not asked about.
+        // One that can't be is asked about below, with the reason.
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.auto_save {
-            if self.dirty() && self.path.is_some() {
-                self.save();
-            }
-            for i in 0..self.docs.len() {
-                if i != self.active && self.docs[i].dirty() {
-                    if let Some(p) = self.docs[i].path.clone() {
-                        if std::fs::write(&p, &self.docs[i].text).is_ok() {
-                            self.docs[i].saved_text = self.docs[i].text.clone();
-                        }
-                    }
-                }
-            }
+            self.auto_save_now();
         }
         // Closing with unsaved changes asks first.
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
@@ -3405,7 +3446,11 @@ impl eframe::App for App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 let r = rfd::MessageDialog::new()
                     .set_title("Save changes?")
-                    .set_description(format!("{unsaved} documents have unsaved changes. Do you want to save them before closing?"))
+                    .set_description(format!(
+                        "{} unsaved changes. Do you want to save before closing?{}",
+                        if unsaved == 1 { "1 document has".to_string() } else { format!("{unsaved} documents have") },
+                        self.save_problems(0..self.docs.len())
+                    ))
                     .set_buttons(rfd::MessageButtons::YesNoCancelCustom(
                         "Save All".into(),
                         "Don't Save".into(),
@@ -3580,8 +3625,10 @@ struct CloneUi {
     parent: PathBuf,
 }
 
-/// The open document's history.
+/// A document's history.
 struct History {
+    /// The document's draft id: it may not be the one in front any more.
+    doc: u64,
     title: String,
     root: PathBuf,
     commits: Vec<git::Commit>,
@@ -3710,28 +3757,40 @@ impl App {
     }
 
     /// Saves open documents that have unsaved changes in these files (so the
-    /// commit includes what's on screen).
-    fn save_before_commit(&mut self, changes: &[git::Change]) {
+    /// commit includes what's on screen). The error lists the documents that
+    /// couldn't be saved and why.
+    fn save_before_commit(&mut self, changes: &[git::Change]) -> Result<(), String> {
         let hit = |p: &Path| changes.iter().any(|c| c.path == p || same_file(&c.path, p));
-        if self.dirty() && self.path.as_deref().is_some_and(hit) {
-            self.save();
+        let mut errors: Vec<String> = Vec::new();
+        if let Some(p) = self.path.clone().filter(|p| self.dirty() && hit(p)) {
+            if let Err(e) = self.write_to(&p) {
+                self.save_failed(self.active, &e);
+                errors.push(format!("{}: {e}", p.display()));
+            }
         }
         for i in 0..self.docs.len() {
             if i == self.active || !self.docs[i].dirty() {
                 continue;
             }
             if let Some(p) = self.docs[i].path.clone().filter(|p| hit(p)) {
-                if std::fs::write(&p, &self.docs[i].text).is_ok() {
-                    self.docs[i].saved_text = self.docs[i].text.clone();
+                if let Err(e) = self.write_tab(i) {
+                    self.save_failed(i, &e);
+                    errors.push(format!("{}: {e}", p.display()));
                 }
             }
         }
+        // Some may have been saved all the same.
+        self.git.refresh();
+        if errors.is_empty() { Ok(()) } else { Err(errors.join("\n")) }
     }
 
     fn git_commit(&mut self, ctx: &egui::Context) {
         let Some(root) = self.git.repo.as_ref().map(|r| r.root.clone()) else { return };
         let changes = self.ticked_changes();
-        self.save_before_commit(&changes);
+        if let Err(e) = self.save_before_commit(&changes) {
+            self.git_ui.status = Some((format!("Nothing was committed, because these changes couldn't be saved:\n{e}"), true));
+            return;
+        }
         let msg = self.git_ui.message.clone();
         self.git_start(ctx, "Committing…", GitJob::Commit, move || git::commit(&root, &changes, &msg));
     }
@@ -3754,7 +3813,10 @@ impl App {
             self.git_ui.status = Some(("Tick at least one file for the assistant to describe.".into(), true));
             return;
         }
-        self.save_before_commit(&changes);
+        if let Err(e) = self.save_before_commit(&changes) {
+            self.git_ui.status = Some((format!("The assistant can't describe the changes, because these couldn't be saved:\n{e}"), true));
+            return;
+        }
         let diff = git::diff_text(&root, &changes, 12_000);
         self.agent_draft_commit(ctx, &diff, changes.len());
     }
@@ -4069,7 +4131,7 @@ impl App {
     /// Opens File History for the open document.
     fn open_history(&mut self) {
         let title = self.tab_labels().get(self.active).cloned().unwrap_or_else(|| self.doc_name());
-        let mut h = History { title, root: PathBuf::new(), commits: Vec::new(), selected: 0, text: None, full: false, confirm: false, note: None };
+        let mut h = History { doc: self.agent_front_id(), title, root: PathBuf::new(), commits: Vec::new(), selected: 0, text: None, full: false, confirm: false, note: None };
         match self.path.clone() {
             None => h.note = Some("Save the document in a git repository to see its history.".into()),
             Some(p) => match git::file_history(&p) {
@@ -4092,7 +4154,11 @@ impl App {
             return;
         }
         let p = self.pal();
-        let current = self.text.clone();
+        let auto_save = self.auto_save;
+        let doc = self.git_ui.history.as_ref().map_or(0, |h| h.doc);
+        let tab = self.agent_tab(doc);
+        let current = tab.map(|i| if i == self.active { self.text.clone() } else { self.docs[i].text.clone() });
+        let name = tab.map(|i| self.tab_info(i).0).unwrap_or_default();
         let h = self.git_ui.history.as_mut().unwrap();
         let mut open = true;
         let mut pick: Option<usize> = None;
@@ -4111,6 +4177,9 @@ impl App {
                 ui.label(egui::RichText::new(&h.title).strong().color(p.heading));
                 if let Some(n) = &h.note {
                     ui.label(egui::RichText::new(n).size(12.0).color(p.muted));
+                }
+                if current.is_none() {
+                    ui.label(egui::RichText::new("This document has been closed. To compare or restore a version, open the document, then its history again.").size(12.0).color(p.muted));
                 }
                 if h.commits.is_empty() {
                     ui.add_space(8.0);
@@ -4166,8 +4235,8 @@ impl App {
                                 egui::ScrollArea::vertical().id_salt("history-text").auto_shrink([false, false]).show(ui, |ui| {
                                     if h.full {
                                         ui.add(egui::Label::new(egui::RichText::new(old).monospace().size(12.0).color(p.text)).wrap());
-                                    } else {
-                                        let lines = agent::diff(old, &current);
+                                    } else if let Some(current) = &current {
+                                        let lines = agent::diff(old, current);
                                         if lines.iter().all(|l| matches!(l, agent::DiffLine::Same(_) | agent::DiffLine::Gap(_))) {
                                             ui.label(egui::RichText::new("Same as the document now.").size(12.0).color(p.muted));
                                         } else {
@@ -4187,8 +4256,9 @@ impl App {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     let ok = matches!(h.text, Some(Ok(_)));
-                    if h.confirm {
-                        ui.label(egui::RichText::new("Replace the document's text with this version? It isn't saved until you save.").size(12.0).color(p.text));
+                    if h.confirm && current.is_some() {
+                        let ask = format!("Replace the text of “{name}” with this version?{}", if auto_save { "" } else { " It isn't saved until you save." });
+                        ui.label(egui::RichText::new(ask).size(12.0).color(p.text));
                         if ui.add(agent_panel::primary("Restore", &p)).clicked() {
                             restore = true;
                         }
@@ -4196,7 +4266,7 @@ impl App {
                             h.confirm = false;
                         }
                     } else {
-                        if ui.add_enabled(ok, agent_panel::primary("Restore This Version…", &p)).on_hover_text("Put this version's text in the document").clicked() {
+                        if ui.add_enabled(ok && current.is_some(), agent_panel::primary("Restore This Version…", &p)).on_hover_text("Put this version's text in the document").clicked() {
                             h.confirm = true;
                         }
                         if ui.add_enabled(ok, agent_panel::secondary("Copy Text", &p)).clicked() {
@@ -4232,9 +4302,14 @@ impl App {
             }
         }
         if restore {
-            if let Some(t) = old {
-                self.agent_apply(ctx, t);
-                self.flash(ctx, format!("Restored the version from {date}: save to keep it, or ⌘Z to undo"));
+            match (old, self.agent_tab(doc)) {
+                (Some(t), Some(i)) => {
+                    self.change_tab(ctx, i, t);
+                    let next = if i == self.active { "save to keep it, or ⌘Z to undo".to_string() } else { format!("it's in the tab “{name}”, where you can save or undo it") };
+                    self.flash(ctx, format!("Restored the version from {date}: {next}"));
+                }
+                (Some(_), None) => self.flash(ctx, "The document has been closed, so nothing was restored"),
+                _ => {}
             }
         }
     }
@@ -4673,6 +4748,23 @@ fn right_click_target(o: &egui::text_edit::TextEditOutput, text: &str, ctx: &egu
     Some((at, live::link_at(text, at)))
 }
 
+/// Makes the empty document chosen in File ▸ New File's save window, with
+/// ".md" added to a name without an ending. Only a file with exactly the name
+/// chosen is replaced: the save window has asked about that one, not about
+/// the name with ".md".
+fn make_document(chosen: PathBuf) -> (PathBuf, std::io::Result<()>) {
+    if chosen.extension().is_some() && chosen.exists() {
+        let made = std::fs::write(&chosen, "");
+        return (chosen, made);
+    }
+    let mut p = chosen;
+    if p.extension().is_none() {
+        p.set_extension("md");
+    }
+    let made = std::fs::File::create_new(&p).map(|_| ());
+    (p, made)
+}
+
 /// True when two paths name the same file (resolving links and `..`).
 fn same_file(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
@@ -4922,8 +5014,221 @@ fn main() -> eframe::Result {
 }
 
 #[cfg(test)]
+impl App {
+    /// A window for tests, without the person's settings, which it never saves
+    /// either (as in a --screenshot run).
+    pub(crate) fn for_test() -> App {
+        agent::NO_SAVE.store(true, std::sync::atomic::Ordering::Relaxed);
+        App::blank(channel(), false, Some(PathBuf::new()))
+    }
+}
+
+/// Makes a file read-only, so that saving it fails, or writable again.
+#[cfg(test)]
+pub(crate) fn lock_file(p: &Path, locked: bool) {
+    let mut m = std::fs::metadata(p).unwrap().permissions();
+    #[cfg(unix)]
+    std::os::unix::fs::PermissionsExt::set_mode(&mut m, if locked { 0o444 } else { 0o644 });
+    #[cfg(not(unix))]
+    m.set_readonly(locked);
+    std::fs::set_permissions(p, m).unwrap();
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_document_never_empties_a_file_nobody_agreed_to_replace() {
+        let dir = std::env::temp_dir().join(format!("markcraft-new-document-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let notes = dir.join("Notes.md");
+        std::fs::write(&notes, "months of work").unwrap();
+        // "Notes" was typed: the save window saw no such file and didn't ask.
+        let (p, made) = make_document(dir.join("Notes"));
+        assert_eq!(p, notes);
+        assert_eq!(made.unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&notes).unwrap(), "months of work");
+        // Replacing a file called "Notes" doesn't mean "Notes.md" either.
+        std::fs::write(dir.join("Notes"), "plain").unwrap();
+        assert!(make_document(dir.join("Notes")).1.is_err());
+        assert_eq!(std::fs::read_to_string(&notes).unwrap(), "months of work");
+        assert_eq!(std::fs::read_to_string(dir.join("Notes")).unwrap(), "plain");
+        // A free name is made, with ".md" only when it has no ending.
+        for (typed, name) in [("Plan", "Plan.md"), ("Diary.markdown", "Diary.markdown")] {
+            let (p, made) = make_document(dir.join(typed));
+            made.unwrap();
+            assert_eq!((p.clone(), std::fs::read_to_string(&p).unwrap()), (dir.join(name), String::new()));
+        }
+        // "Notes.md" itself was chosen, and the save window asked.
+        make_document(notes.clone()).1.unwrap();
+        assert_eq!(std::fs::read_to_string(&notes).unwrap(), "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nothing_is_committed_when_a_document_cant_be_saved() {
+        let Some(git) = git::program() else {
+            // A failure on the build server, elsewhere a note the test runner doesn't hide.
+            assert!(std::env::var_os("CI").is_none(), "NOT TESTED: committing needs git");
+            let _ = std::io::Write::write_all(&mut std::io::stderr(), b"\nNOT TESTED: committing needs git\n");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("markcraft-commit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            let o = std::process::Command::new(&git).arg("-C").arg(&dir).args(args).output().unwrap();
+            assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        run(&["init", "-q", "-b", "main"]);
+        for (k, v) in [("user.name", "Test"), ("user.email", "test@example.com"), ("core.autocrlf", "false"), ("commit.gpgsign", "false")] {
+            run(&["config", k, v]);
+        }
+        let (front, back) = (dir.join("front.md"), dir.join("back.md"));
+        for p in [&front, &back] {
+            std::fs::write(p, "one\n").unwrap();
+        }
+        run(&["add", "-A"]);
+        run(&["commit", "-q", "-m", "first"]);
+        for p in [&front, &back] {
+            std::fs::write(p, "two\n").unwrap();
+        }
+        let ctx = egui::Context::default();
+        let mut app = App::for_test();
+        app.text = "three\n".into();
+        app.saved_text = "two\n".into();
+        app.path = Some(front.clone());
+        app.docs.push(Doc { text: "three\n".into(), saved_text: "two\n".into(), path: Some(back.clone()), cursor: 0, draft_id: 0 });
+        app.git.repo = git::read(&git::root_of(&dir).unwrap());
+        assert_eq!(app.ticked_changes().len(), 2);
+        app.git_ui.message = "My message".into();
+        // The tab in front, then one in the background.
+        for (locked, name) in [(&front, "front.md"), (&back, "back.md")] {
+            app.saved_text = "two\n".into();
+            app.docs[1].saved_text = "two\n".into();
+            lock_file(locked, true);
+            app.git_commit(&ctx);
+            lock_file(locked, false);
+            assert!(app.git_ui.busy.is_none(), "{name}: nothing was started");
+            let (text, error) = app.git_ui.status.take().unwrap();
+            assert!(error && text.contains(name) && text.starts_with("Nothing was committed"), "{text}");
+            assert_eq!(app.git_ui.message, "My message");
+            assert_eq!(run(&["rev-list", "--count", "HEAD"]), "1");
+        }
+        assert_eq!((app.dirty(), app.docs[1].dirty()), (false, true), "what could be saved is; the rest stays unsaved");
+        // The assistant isn't asked to describe the old text.
+        lock_file(&back, true);
+        app.git_write_message(&ctx);
+        lock_file(&back, false);
+        assert!(app.git_ui.status.take().is_some_and(|(t, error)| error && t.contains("back.md")));
+        // Once both can be saved, both are committed as they are on screen.
+        app.git_commit(&ctx);
+        let (_, _, result) = app.git_ui.busy.take().unwrap();
+        result.recv_timeout(std::time::Duration::from_secs(30)).unwrap().unwrap();
+        for f in ["HEAD:front.md", "HEAD:back.md"] {
+            assert_eq!(run(&["show", f]), "three");
+        }
+        assert_eq!(run(&["log", "-1", "--format=%s"]), "My message");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Shows File History for a frame: every text in it and where it is.
+    fn history_frame(ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>) -> Vec<(String, Rect)> {
+        fn texts(s: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+            match s {
+                egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect())),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 900.0)));
+        let mut all = ctx.run_ui(egui::RawInput { screen_rect, events, ..Default::default() }, |ui| app.history_window(&ui.ctx().clone()));
+        all.textures_delta.clear();
+        let mut out = Vec::new();
+        all.shapes.iter().for_each(|c| texts(&c.shape, &mut out));
+        out
+    }
+
+    /// Clicks the button `label` in File History, if it's there.
+    fn history_click(ctx: &egui::Context, app: &mut App, label: &str) -> bool {
+        history_frame(ctx, app, Vec::new());
+        let Some(at) = history_frame(ctx, app, Vec::new()).iter().rev().find(|t| t.0 == label).map(|t| t.1.center()) else { return false };
+        let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        for e in [egui::Event::PointerMoved(at), press(true), press(false)] {
+            history_frame(ctx, app, vec![e]);
+        }
+        true
+    }
+
+    #[test]
+    fn file_history_stays_with_the_document_it_was_opened_for() {
+        let Some(git) = git::program() else {
+            assert!(std::env::var_os("CI").is_none(), "NOT TESTED: File History needs git");
+            let _ = std::io::Write::write_all(&mut std::io::stderr(), b"\nNOT TESTED: File History needs git\n");
+            return;
+        };
+        for how in ["in front", "switched", "saved as", "closed"] {
+            println!("{how}");
+            let dir = std::env::temp_dir().join(format!("markcraft-history-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let run = |args: &[&str]| assert!(std::process::Command::new(&git).arg("-C").arg(&dir).args(args).output().unwrap().status.success(), "git {args:?}");
+            run(&["init", "-q", "-b", "main"]);
+            for (k, v) in [("user.name", "Test"), ("user.email", "test@example.com"), ("core.autocrlf", "false"), ("commit.gpgsign", "false")] {
+                run(&["config", k, v]);
+            }
+            std::fs::write(dir.join("a.md"), "old\n").unwrap();
+            run(&["add", "-A"]);
+            run(&["commit", "-q", "-m", "first"]);
+            let doc = |f: &str, text: &str| {
+                std::fs::write(dir.join(f), text).unwrap();
+                Doc { text: text.into(), saved_text: text.into(), path: Some(dir.join(f)), cursor: 0, draft_id: 0 }
+            };
+            let ctx = egui::Context::default();
+            let mut app = App::for_test();
+            app.docs = vec![doc("a.md", "a now\n"), doc("b.md", "bee\n")];
+            app.activate(0);
+            app.open_history();
+            match how {
+                "saved as" => app.write_to(&dir.join("c.md")).unwrap(),
+                "closed" => app.close_tab(&ctx, 0),
+                _ => {}
+            }
+            if how == "switched" || how == "saved as" {
+                app.switch_tab(&ctx, 1);
+            }
+            app.reset_editor_state(&ctx);
+            // Changes Since: against A, never B.
+            history_frame(&ctx, &mut app, Vec::new());
+            let shown: Vec<String> = history_frame(&ctx, &mut app, Vec::new()).into_iter().map(|t| t.0).collect();
+            assert!(!shown.iter().any(|t| t.ends_with(" bee")), "{shown:?}");
+            assert_eq!(shown.iter().any(|t| t.contains("a now")), how != "closed", "{shown:?}");
+            assert_eq!(shown.iter().any(|t| t.contains("has been closed")), how == "closed", "{shown:?}");
+            history_click(&ctx, &mut app, "Restore This Version…");
+            assert_eq!(history_click(&ctx, &mut app, "Restore"), how != "closed");
+            if how != "in front" {
+                assert_eq!((app.text.as_str(), app.dirty()), ("bee\n", false), "B is as it was");
+            }
+            app.auto_save_now();
+            assert_eq!(std::fs::read_to_string(dir.join("b.md")).unwrap(), "bee\n");
+            let file = if how == "saved as" { "c.md" } else { "a.md" };
+            assert_eq!(std::fs::read_to_string(dir.join(file)).unwrap(), if how == "closed" { "a now\n" } else { "old\n" });
+            if how != "closed" {
+                assert!(app.status.as_ref().is_some_and(|s| s.0.starts_with("Restored the version from")));
+                // Undone in A.
+                app.switch_tab(&ctx, 0);
+                app.reset_editor_state(&ctx);
+                assert_eq!(app.text, "old\n");
+                let st = egui::text_edit::TextEditState::load(&ctx, app.editor_ids()[0]).unwrap();
+                let now = (st.cursor.char_range().unwrap(), app.text.clone());
+                assert_eq!(st.undoer().undo(&now).map(|s| s.1.as_str()), Some("a now\n"));
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 
     /// Shows a text box for one frame and returns its selection afterwards.
     fn frame(ctx: &egui::Context, text: &mut String, id: Id) -> Option<(usize, usize)> {
