@@ -149,7 +149,7 @@ change into the wrong document.
 - Equations are typeset faster: about 40% less time in our test build, and 37%
   fewer processor instructions per equation in the release build.
 - Installers are only published once the tests pass on macOS, Windows and Linux
-  (for this release, except one speed test on Windows).
+  (for this release, except one speed test).
 
 Known issues:
 - On Windows, if you close MarkCraft while it's minimized and it has unsaved text
