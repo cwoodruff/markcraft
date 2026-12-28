@@ -84,6 +84,83 @@
       "overrides": [],
       "updatedAt": "2026-12-28T14:17:31.053Z",
       "successor": "kaylee"
+    },
+    {
+      "subject": "mac-quit",
+      "paths": [
+        "src/macos_open.rs"
+      ],
+      "state": "cleared",
+      "lockedAuthors": [
+        "kaylee",
+        "wash"
+      ],
+      "reviewer": "mal",
+      "reason": "Closing a window whose ui isn't running (minimized) skips the unsaved question; must come back and ask, with drafts written, test and true docs",
+      "overrides": [],
+      "updatedAt": "2026-12-28T16:29:50.103Z",
+      "successor": "zoe"
+    },
+    {
+      "subject": "line-endings",
+      "paths": [
+        "src/line_endings.rs"
+      ],
+      "state": "cleared",
+      "lockedAuthors": [
+        "kaylee"
+      ],
+      "reviewer": "mal",
+      "reason": "endings_to_put_back must skip files whose change still waits, so a quit or logout isn't held up; tested; items 2 and 3 accepted as limits by the coordinator for 1.2.5",
+      "overrides": [],
+      "updatedAt": "2026-12-28T17:32:49.693Z",
+      "successor": "wash"
+    },
+    {
+      "subject": "temp-files",
+      "paths": [
+        "src/safe_write.rs",
+        "src/made_here.rs"
+      ],
+      "state": "cleared",
+      "lockedAuthors": [
+        "wash"
+      ],
+      "reviewer": "mal",
+      "reason": "Failed Recover must also wait for the pointer; the draft's owner note must be written before its text; both tested, nothing else changed",
+      "overrides": [],
+      "updatedAt": "2026-12-28T17:34:06.866Z",
+      "successor": "zoe"
+    },
+    {
+      "subject": "release-125-git-window",
+      "paths": [
+        "src/git.rs"
+      ],
+      "state": "cleared",
+      "lockedAuthors": [
+        "kaylee"
+      ],
+      "reviewer": "mal",
+      "reason": "Git reads started without a window can ask for a password in a partial clone and freeze MarkCraft. Clears when no windowless Git command can wait for an answer, the 4-second check stays windowless, a test covers File History's log and show, and the docs list any extra commands that keep a window",
+      "overrides": [],
+      "updatedAt": "2026-12-28T19:07:21.629Z",
+      "successor": "zoe"
+    },
+    {
+      "subject": "release-125-notes",
+      "paths": [
+        "README.md"
+      ],
+      "state": "cleared",
+      "lockedAuthors": [
+        "wash"
+      ],
+      "reviewer": "mal",
+      "reason": "The 1.2.5 notes don't mention Dropbox or other shared folders. Clears when they say that leftovers made by another computer in such a folder stay",
+      "overrides": [],
+      "updatedAt": "2026-12-28T19:07:21.729Z",
+      "successor": "zoe"
     }
   ]
 }
