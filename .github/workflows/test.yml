@@ -45,10 +45,12 @@ jobs:
       # takes about 60% longer on Windows and measures the busy machine instead.
       TIMING_TEST: math::tests::twenty_inline_equations_are_quick
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: stable
       - name: System libraries (Linux)
         if: runner.os == 'Linux'
         # The installer build's libraries, plus the fonts PDF export needs.
@@ -62,7 +64,7 @@ jobs:
         run: |
           git config --global user.name "MarkCraft tests"
           git config --global user.email "tests@example.invalid"
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # Other branches and tags reuse main's cache, to stay within GitHub's limit.
           save-if: ${{ github.ref == 'refs/heads/main' }}

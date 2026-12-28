@@ -16,7 +16,9 @@ mod files;
 mod git;
 mod highlight;
 mod instance;
+mod line_endings;
 mod live;
+mod made_here;
 mod math;
 #[cfg(target_os = "macos")]
 mod macos_open;
@@ -24,6 +26,7 @@ mod menu;
 mod paste;
 mod pdf_export;
 mod print;
+mod question;
 mod safe_write;
 mod spell;
 mod themes;
@@ -33,6 +36,7 @@ use eframe::egui;
 use egui::{Align, Align2, Color32, CornerRadius, FontId, Id, Key, Modifiers, Pos2, Rect, Sense, Shape, Stroke, Vec2};
 use live::{Deco, Palette};
 use menu::Cmd;
+use question::ShowBox;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -304,6 +308,8 @@ struct App {
     drafts: extras::Drafts,
     /// The active document's draft id (see Doc::draft_id).
     draft_id: u64,
+    /// Line endings by draft id (see App::set_endings).
+    endings: std::collections::HashMap<u64, line_endings::Endings>,
     /// View ▸ Line Numbers in Code Blocks.
     code_lines: bool,
     /// Edit ▸ Spelling and Grammar ▸ Check Spelling While Typing.
@@ -400,6 +406,8 @@ impl App {
         let styled = setup_fonts(ctx, None, None, None);
         #[cfg(target_os = "macos")]
         macos_open::set_context(ctx.clone());
+        #[cfg(windows)]
+        question::watch(cc);
         live::STYLED_FONTS.store(styled, std::sync::atomic::Ordering::Relaxed);
         let (tx, rx) = channel();
 
@@ -483,6 +491,7 @@ impl App {
             auto_save: false,
             drafts: Default::default(),
             draft_id: 0,
+            endings: Default::default(),
             code_lines: false,
             spell_on: true,
             themes: themes::all().0,
@@ -752,7 +761,7 @@ impl App {
     /// too, with its question in `closing`.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fn asks_before_closing(&self) -> bool {
-        !self.allow_close && self.unsaved_count() > 0
+        !self.allow_close && (self.unsaved_count() > 0 || self.agent.endings_to_put_back())
     }
 
     /// Closing the window, and quitting on the Mac. This comes after the editor
@@ -809,7 +818,7 @@ impl App {
                         "Don't Save".into(),
                         "Cancel".into(),
                     ))
-                    .show();
+                    .show_box();
                 let close = match r {
                     rfd::MessageDialogResult::Yes => self.save_all(ctx).1,
                     rfd::MessageDialogResult::Custom(s) if s == "Save All" => self.save_all(ctx).1,
@@ -836,6 +845,31 @@ impl App {
         // Leaving normally: the next start won't offer to recover drafts.
         if self.allow_close || asked && self.unsaved_count() == 0 {
             self.drafts_end();
+            self.agent_closing();
+        }
+    }
+
+    /// Whether the window is being drawn. When it isn't, eframe runs only
+    /// `logic`, and egui still has the time of the last frame.
+    fn drawn(&self, ctx: &egui::Context) -> bool {
+        ctx.input(|i| i.raw.time) == self.last_input.0
+    }
+
+    /// A quit on the Mac, before it's answered. An agent may have changed its
+    /// file since the last check. With nothing else to do, a window that isn't
+    /// drawn puts the line endings back here, and stays where it is.
+    #[cfg(target_os = "macos")]
+    fn quit_asked(&mut self, ctx: &egui::Context) {
+        self.write_drafts();
+        self.agent_look();
+        if !self.drawn(ctx) && !self.last_input.1 && self.unsaved_count() == 0 && self.agent.endings_to_put_back() {
+            self.agent_closing();
+            // Also when they couldn't be: that never holds up a quit.
+            if self.native.is_some() {
+                macos_open::set_ask_first(false, false);
+            }
+        } else {
+            self.tell_quit(&[]);
         }
     }
 
@@ -843,18 +877,18 @@ impl App {
     /// only `logic`, and closes unless told not to. True when the window has to
     /// be shown first, so that `closing` can ask or save.
     fn close_unseen(&mut self, ctx: &egui::Context) -> bool {
-        let (time, waiting) = self.last_input;
-        // Without a frame, egui still has the time of the last one.
-        let drawn = ctx.input(|i| i.raw.time) == time;
-        if drawn || !ctx.input(|i| i.viewport().close_requested()) {
+        let waiting = self.last_input.1;
+        if self.drawn(ctx) || !ctx.input(|i| i.viewport().close_requested()) {
             return false;
         }
         if self.allow_close || !waiting && self.unsaved_count() == 0 {
             self.drafts_end();
+            self.agent_closing();
             return false;
         }
         self.write_drafts();
         if self.close_waits.get_or_insert_with(std::time::Instant::now).elapsed() >= GIVE_UP {
+            self.agent_closing();
             return false;
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -937,7 +971,7 @@ impl App {
                 .set_level(rfd::MessageLevel::Error)
                 .set_title("Some documents couldn't be saved")
                 .set_description(errors.join("\n"))
-                .show();
+                .show_box();
         }
         (saved, self.unsaved_count() == 0)
     }
@@ -992,12 +1026,13 @@ impl App {
 
     fn load(&mut self, p: &Path) {
         match std::fs::read_to_string(p) {
-            Ok(t) => {
-                let t = t.replace("\r\n", "\n");
+            Ok(raw) => {
+                let t = line_endings::plain(&raw).into_owned();
                 self.text = t.clone();
                 self.saved_text = t;
                 self.path = Some(p.to_path_buf());
                 self.draft_id = 0;
+                self.endings_of_file(self.active, p, &raw);
                 self.recent.note_file(p);
                 self.save_state();
                 self.show_folder_of(p);
@@ -1010,17 +1045,17 @@ impl App {
                     .set_level(rfd::MessageLevel::Error)
                     .set_title("Couldn't open the file")
                     .set_description(format!("{}\n\n{e}", p.display()))
-                    .show();
+                    .show_box();
             }
         }
     }
 
     /// Writes the document in front to this file, which becomes its own.
     fn write_to(&mut self, p: &Path) -> std::io::Result<()> {
-        safe_write::write(p, &self.text)?;
+        self.write_doc(self.active, p)?;
         self.saved_text = self.text.clone();
-        self.agent.saved(p, &self.text);
         self.save_worked(self.active);
+        self.saved_in_folder_of(p);
         self.recent.note_file(p);
         self.path = Some(p.to_path_buf());
         if self.folder.is_some() {
@@ -1033,10 +1068,10 @@ impl App {
     /// Writes the document in tab `i` (not the one in front) to its file.
     fn write_tab(&mut self, i: usize) -> std::io::Result<()> {
         if let Some(p) = self.docs[i].path.clone() {
-            safe_write::write(&p, &self.docs[i].text)?;
+            self.write_doc(i, &p)?;
             self.docs[i].saved_text = self.docs[i].text.clone();
-            self.agent.saved(&p, &self.docs[i].text);
             self.save_worked(i);
+            self.saved_in_folder_of(&p);
         }
         Ok(())
     }
@@ -1052,7 +1087,7 @@ impl App {
                     .set_level(rfd::MessageLevel::Error)
                     .set_title("Couldn't save the file")
                     .set_description(format!("{}\n\n{e}", p.display()))
-                    .show();
+                    .show_box();
                 false
             }
         }
@@ -1090,7 +1125,7 @@ impl App {
                 self.save_problems(self.active..self.active + 1)
             ))
             .set_buttons(rfd::MessageButtons::YesNoCancelCustom("Save".into(), "Don't Save".into(), "Cancel".into()))
-            .show();
+            .show_box();
         match r {
             rfd::MessageDialogResult::Yes => self.save(),
             rfd::MessageDialogResult::No => true,
@@ -1196,7 +1231,7 @@ impl App {
                                 .set_level(rfd::MessageLevel::Error)
                                 .set_title("Couldn't create the document")
                                 .set_description(format!("{}\n\n{why}", p.display()))
-                                .show();
+                                .show_box();
                         }
                     }
                 }
@@ -1253,14 +1288,14 @@ impl App {
                         "MarkCraft {}\n\nA calm Markdown editor that formats as you write.\n\n© 2026 MarkCraft",
                         env!("CARGO_PKG_VERSION")
                     ))
-                    .show();
+                    .show_box();
             }
             Cmd::MakeDefault => {
                 let (level, title, text) = match default_app::make_default() {
                     Ok(msg) => (rfd::MessageLevel::Info, "MarkCraft and Markdown files", msg),
                     Err(e) => (rfd::MessageLevel::Warning, "Couldn't make MarkCraft the default", e),
                 };
-                let _ = rfd::MessageDialog::new().set_level(level).set_title(title).set_description(text).show();
+                let _ = rfd::MessageDialog::new().set_level(level).set_title(title).set_description(text).show_box();
             }
             Cmd::SaveAll => {
                 let (saved, _) = self.save_all(ctx);
@@ -1358,7 +1393,7 @@ impl App {
                                 .set_level(rfd::MessageLevel::Error)
                                 .set_title("Export failed")
                                 .set_description(e)
-                                .show();
+                                .show_box();
                         }
                     }
                 }
@@ -1413,7 +1448,7 @@ impl App {
                                 .set_level(rfd::MessageLevel::Error)
                                 .set_title("Export failed")
                                 .set_description(e)
-                                .show();
+                                .show_box();
                         }
                     }
                 }
@@ -1576,7 +1611,7 @@ impl App {
                         .set_level(rfd::MessageLevel::Warning)
                         .set_title("Some themes couldn't be read")
                         .set_description(problems.join("\n\n"))
-                        .show();
+                        .show_box();
                 }
             }
             Cmd::NewWindow => {
@@ -3498,10 +3533,12 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         #[cfg(target_os = "macos")]
         let _running = macos_open::running();
+        #[cfg(windows)]
+        let _running = question::Running::new(ctx);
         // Quitting: the unsaved text is kept, also when the window can't be shown to ask.
         #[cfg(target_os = "macos")]
         if macos_open::take_keep_drafts() {
-            self.write_drafts();
+            self.quit_asked(ctx);
         }
         // Files opened while MarkCraft runs (File Explorer, a file manager):
         // each in its own tab, and the window comes to the front.
@@ -3569,6 +3606,8 @@ impl eframe::App for App {
         #[cfg(target_os = "macos")]
         let _running = macos_open::running();
         let ctx = ui.ctx().clone();
+        #[cfg(windows)]
+        let _running = question::Running::new(&ctx);
         self.apply_theme(&ctx);
 
         // Run queued commands (menu clicks arrive here).
@@ -3856,8 +3895,9 @@ impl App {
         };
         if let Some(p) = self.path.clone() {
             if wanted(&p, self.dirty()) {
-                if let Ok(t) = std::fs::read_to_string(&p) {
-                    let t = t.replace("\r\n", "\n");
+                if let Ok(raw) = std::fs::read_to_string(&p) {
+                    let t = line_endings::plain(&raw).into_owned();
+                    self.endings_of_file(self.active, &p, &raw);
                     if t != self.text || self.dirty() {
                         self.text = t.clone();
                         self.saved_text = t;
@@ -3872,8 +3912,9 @@ impl App {
             }
             let Some(p) = self.docs[i].path.clone() else { continue };
             if wanted(&p, self.docs[i].dirty()) {
-                if let Ok(t) = std::fs::read_to_string(&p) {
-                    let t = t.replace("\r\n", "\n");
+                if let Ok(raw) = std::fs::read_to_string(&p) {
+                    let t = line_endings::plain(&raw).into_owned();
+                    self.endings_of_file(i, &p, &raw);
                     self.docs[i].text = t.clone();
                     self.docs[i].saved_text = t;
                 }
@@ -5136,6 +5177,7 @@ fn main() -> eframe::Result {
             let _ = ctx_slot.set(cc.egui_ctx.clone());
             let mut app = App::new(cc, file, shot);
             app.handed_over = handed_over;
+            app.note_session();
             Ok(Box::new(app))
         }),
     )
@@ -5643,6 +5685,51 @@ mod tests {
                 let now = (st.cursor.char_range().unwrap(), app.text.clone());
                 assert_eq!(st.undoer().undo(&now).map(|s| s.1.as_str()), Some("a now\n"));
             }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_restored_version_is_saved_with_the_documents_line_endings() {
+        let Some(git) = git::program() else {
+            assert!(std::env::var_os("CI").is_none(), "NOT TESTED: File History needs git");
+            let _ = std::io::Write::write_all(&mut std::io::stderr(), b"\nNOT TESTED: File History needs git\n");
+            return;
+        };
+        // What the commit has, and the file: git may keep other line endings.
+        for (commit, file, want) in [("old\r\ntext\r\n", "new\r\ntext\r\n", "old\r\ntext\r\n"), ("old\ntext\n", "new\r\ntext\r\n", "old\r\ntext\r\n"), ("old\r\ntext\r\n", "new\ntext\n", "old\ntext\n")] {
+            let dir = std::env::temp_dir().join(format!("markcraft-history-endings-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let run = |args: &[&str]| assert!(std::process::Command::new(&git).arg("-C").arg(&dir).args(args).output().unwrap().status.success(), "git {args:?}");
+            run(&["init", "-q", "-b", "main"]);
+            for (k, v) in [("user.name", "Test"), ("user.email", "test@example.com"), ("core.autocrlf", "false"), ("commit.gpgsign", "false")] {
+                run(&["config", k, v]);
+            }
+            let a = dir.join("a.md");
+            std::fs::write(&a, commit).unwrap();
+            run(&["add", "-A"]);
+            run(&["commit", "-q", "-m", "first"]);
+            std::fs::write(&a, file).unwrap();
+            // What the assistant is told changed: one line, without \r.
+            let repo = git::read(&git::root_of(&a).unwrap()).unwrap();
+            let diff = git::diff_text(&repo.root, &repo.changes, 10_000);
+            assert!(diff.contains("-old\n+new\n text"), "{diff:?}");
+            assert!(!diff.contains('\r'), "{diff:?}");
+            // Nothing but the line endings.
+            std::fs::write(&a, if commit.contains('\r') { "old\ntext\n" } else { "old\r\ntext\r\n" }).unwrap();
+            assert!(git::diff_text(&repo.root, &repo.changes, 10_000).contains("line endings"));
+            std::fs::write(&a, file).unwrap();
+            let ctx = egui::Context::default();
+            let mut app = App::for_test();
+            app.load(&a);
+            app.open_history();
+            app.reset_editor_state(&ctx);
+            history_click(&ctx, &mut app, "Restore This Version…");
+            assert!(history_click(&ctx, &mut app, "Restore"));
+            assert_eq!((app.text.as_str(), app.dirty()), ("old\ntext\n", true));
+            assert!(app.save());
+            assert_eq!(std::fs::read_to_string(&a).unwrap(), want);
             let _ = std::fs::remove_dir_all(&dir);
         }
     }

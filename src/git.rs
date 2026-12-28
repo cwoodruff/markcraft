@@ -13,6 +13,8 @@ use std::sync::OnceLock;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
+use crate::line_endings::plain;
+
 /// How a file differs from the last commit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mark {
@@ -129,8 +131,30 @@ pub fn program() -> Option<&'static PathBuf> {
     .as_ref()
 }
 
+/// Git without a window. In a partial clone (`git clone --filter=…`) even
+/// reading may fetch missing text, and ssh would then wait unseen for a
+/// password. So it may not use any way to reach a remote: it fails instead.
+/// (`GIT_NO_LAZY_FETCH` does this too, but only since Git 2.45.)
+fn unseen(program: &Path) -> Command {
+    let mut c = crate::agent::quiet(program);
+    c.env("GIT_ALLOW_PROTOCOL", "none");
+    c
+}
+
+/// Why git couldn't read something, when `root` is a partial clone; `get` is
+/// the git command that fetches it.
+fn not_fetched(root: &Path, get: &str) -> Option<String> {
+    git(root, &["rev-parse", "--verify", "-q", "HEAD"])?; // no commits, nothing to fetch
+    git(root, &["config", "--get-regexp", r"^(remote\..*\.promisor|extensions\.partialclone)$"])?;
+    Some(format!(
+        "This repository is a partial clone, and the text needed here isn't on this computer yet. MarkCraft doesn't fetch it. Run this once in Terminal, in the repository's folder, then try again:\n  git {get}"
+    ))
+}
+
+/// Reads something from git. This also runs by itself every few seconds while
+/// a document is open.
 fn git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let out = Command::new(program()?)
+    let out = unseen(program()?)
         .arg("-C")
         .arg(dir)
         .args(["-c", "core.quotepath=off", "--no-optional-locks"])
@@ -163,7 +187,9 @@ pub fn read(root: &Path) -> Option<Repo> {
                 .unwrap_or_else(|| "no commits yet".into())
         }
     };
-    let status = git(root, &["status", "--porcelain=v1", "-z", "--untracked-files=all"])?;
+    let status = ["status", "--porcelain=v1", "-z", "--untracked-files=all"];
+    // Finding renames may need text a partial clone doesn't have.
+    let status = git(root, &status).or_else(|| git(root, &[&["-c", "status.renames=false", "-c", "diff.renames=false"], &status[..]].concat()))?;
     let on_branch = git(root, &["symbolic-ref", "-q", "HEAD"]).is_some() && git(root, &["rev-parse", "--verify", "-q", "HEAD"]).is_some();
     let ahead_behind = git(root, &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"]).and_then(|o| {
         let t = String::from_utf8_lossy(&o).to_string();
@@ -219,11 +245,16 @@ pub fn file_history(path: &Path) -> Result<(PathBuf, Vec<Commit>), String> {
     }
     let root = root_of(path).ok_or("This file isn't in a git repository.")?;
     let rel = relative(&root, path).ok_or("This file isn't in a git repository.")?;
-    let out = run(
+    let log = run(
         &root,
         &["log", "--follow", "-n", "500", "--format=%x1e%H%x1f%h%x1f%an%x1f%ad%x1f%s", "--date=format:%Y-%m-%d %H:%M", "--name-only", "--", &rel],
-    )
-    .unwrap_or_default();
+    );
+    if log.is_err() {
+        if let Some(why) = not_fetched(&root, &format!("log --follow -- \"{rel}\"")) {
+            return Err(why);
+        }
+    }
+    let out = log.unwrap_or_default();
     Ok((root, parse_log(&out, &rel)))
 }
 
@@ -245,9 +276,10 @@ pub fn parse_log(out: &str, current: &str) -> Vec<Commit> {
 
 /// A file's text in a commit.
 pub fn text_at(root: &Path, commit: &Commit) -> Result<String, String> {
-    git(root, &["show", &format!("{}:{}", commit.hash, commit.path)])
-        .map(|b| String::from_utf8_lossy(&b).replace("\r\n", "\n"))
-        .ok_or_else(|| format!("Git couldn't read the version from {}.", commit.date))
+    let spec = format!("{}:{}", commit.hash, commit.path);
+    git(root, &["show", &spec])
+        .map(|b| plain(&String::from_utf8_lossy(&b)).into_owned())
+        .ok_or_else(|| not_fetched(root, &format!("show \"{spec}\"")).unwrap_or_else(|| format!("Git couldn't read the version from {}.", commit.date)))
 }
 
 /// Switches to a branch (a remote-only branch becomes a local one that tracks
@@ -324,7 +356,11 @@ pub fn parse_changes(root: &Path, out: &[u8]) -> Vec<Change> {
 /// Runs git for an action; the error is git's own message.
 fn run(root: &Path, args: &[&str]) -> Result<String, String> {
     let prog = program().ok_or("Git isn't installed on this computer.")?;
-    let out = Command::new(prog)
+    // These may reach a remote or sign a commit, and then ask for a password in
+    // their console window (ssh does): without one they would wait unseen.
+    let may_ask = matches!(args.first(), Some(&("clone" | "commit" | "pull" | "push" | "restore" | "switch")));
+    let mut cmd = if may_ask { Command::new(prog) } else { unseen(prog) };
+    let out = cmd
         .arg("-C")
         .arg(root)
         .args(["-c", "core.quotepath=off"])
@@ -466,11 +502,17 @@ pub fn diff_text(root: &Path, changes: &[Change], max: usize) -> String {
     let mut out = String::new();
     let tracked: Vec<String> = changes.iter().filter(|c| c.kind != Kind::New).flat_map(|c| paths_of(std::slice::from_ref(c))).collect();
     if !tracked.is_empty() {
-        let mut args = vec!["diff", "HEAD", "--no-color", "-M", "--"];
+        let mut args = vec!["diff", "HEAD", "--no-color", "--ignore-cr-at-eol", "-M", "--"];
         args.extend(tracked.iter().map(String::as_str));
-        if let Ok(d) = run(root, &args) {
-            out.push_str(&d);
-            out.push('\n');
+        match run(root, &args) {
+            Ok(d) => {
+                out.push_str(&plain(if d.is_empty() { "(only line endings changed)" } else { &d }));
+                out.push('\n');
+            }
+            Err(_) if not_fetched(root, "diff HEAD").is_some() => {
+                out.push_str(&format!("(changed, but the old text isn't on this computer: {})\n", tracked.join(", ")));
+            }
+            Err(_) => {}
         }
     }
     for c in changes.iter().filter(|c| c.kind == Kind::New) {
@@ -524,9 +566,13 @@ pub fn head_text(path: &Path) -> Result<Option<String>, String> {
     }
     let spec = format!("HEAD:{rel}");
     match git(&root, &["cat-file", "-e", &spec]) {
-        None => Ok(None),
+        // Not in the commit, or in a partial clone perhaps only not here.
+        None => match not_fetched(&root, &format!("show \"{spec}\"")) {
+            Some(why) if git(&root, &["ls-tree", "HEAD", "--", &rel]).is_none_or(|o| !o.is_empty()) => Err(why),
+            _ => Ok(None),
+        },
         Some(_) => git(&root, &["show", &spec])
-            .map(|b| Some(String::from_utf8_lossy(&b).replace("\r\n", "\n")))
+            .map(|b| Some(plain(&String::from_utf8_lossy(&b)).into_owned()))
             .ok_or_else(|| "Git couldn't read the last commit.".into()),
     }
 }
@@ -692,6 +738,152 @@ mod tests {
         assert_eq!(repo.branch, "main");
         assert_eq!(repo.changes.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A console window would take the letters being typed. MarkCraft has no
+    /// console of its own, and neither has this test's second process; the
+    /// third one, which git starts, says whether git was given a window.
+    /// Fetching from a remote keeps its window: ssh asks for a password there.
+    #[cfg(windows)]
+    #[test]
+    fn only_git_that_may_ask_has_a_window() {
+        use std::os::windows::process::CommandExt;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetConsoleWindow() -> *mut std::ffi::c_void;
+        }
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn IsWindowVisible(window: *mut std::ffi::c_void) -> i32;
+        }
+        const DETACHED_PROCESS: u32 = 0x8;
+        const STEP: &str = "MARKCRAFT_TEST_GIT_WINDOW";
+        let me = std::env::current_exe().unwrap();
+        let args = ["--exact", "git::tests::only_git_that_may_ask_has_a_window", "--nocapture"];
+        match std::env::var(STEP).as_deref() {
+            Err(_) => {
+                if program().is_none() {
+                    assert!(std::env::var_os("CI").is_none(), "git is needed for this test");
+                    eprintln!("NOT TESTED: git isn't installed");
+                    return;
+                }
+                let out = Command::new(&me).args(args).env(STEP, "app").env("GIT_SSH_VARIANT", "simple").creation_flags(DETACHED_PROCESS).output().unwrap();
+                let said = String::from_utf8_lossy(&out.stdout);
+                assert!(said.contains("console window: "), "git didn't run the check: {said}{}", String::from_utf8_lossy(&out.stderr));
+                assert!(said.contains("reading: console window: hidden"), "git opened a window: {said}");
+                assert!(said.contains("cloning: console window: shown"), "ssh couldn't ask for a password: {said}");
+            }
+            Ok("app") => {
+                let probe = format!("{STEP}=git '{}' {}", me.display().to_string().replace('\\', "/"), args.join(" "));
+                let alias = format!("alias.probe=!{probe}");
+                let out = git(&std::env::temp_dir(), &["-c", &alias, "probe"]).expect("git runs the check");
+                let line = |s: &str| s.lines().find_map(|l| l.find("console window: ").map(|i| l[i..].to_string())).unwrap_or_else(|| s.to_string());
+                println!("reading: {}", line(&String::from_utf8_lossy(&out)));
+                // Its "ssh" is the check, so this clone always fails.
+                let to = std::env::temp_dir().join(format!("markcraft-window-{}", std::process::id()));
+                std::fs::create_dir_all(&to).unwrap();
+                // SAFETY: this process runs only this test.
+                unsafe { std::env::set_var("GIT_SSH_COMMAND", &probe) };
+                let e = clone("ssh://example.invalid/a.git", &to).unwrap_err();
+                let _ = std::fs::remove_dir_all(&to);
+                println!("cloning: {}", line(&e));
+            }
+            Ok(_) => {
+                // SAFETY: both take no pointers but the window just returned, which may be null.
+                let shown = unsafe { IsWindowVisible(GetConsoleWindow()) } != 0;
+                let said = format!("console window: {}", if shown { "shown" } else { "hidden" });
+                println!("{said}");
+                eprintln!("{said}");
+            }
+        }
+    }
+
+    /// Its "ssh" only notes that it was called: a real one could wait unseen
+    /// for a password. (It's set for a second process, as in the test above.)
+    #[test]
+    fn a_partial_clone_is_read_without_fetching() {
+        if program().is_none() {
+            assert!(std::env::var_os("CI").is_none(), "git is needed for this test");
+            eprintln!("NOT TESTED: git isn't installed");
+            return;
+        }
+        const CALLED: &str = "MARKCRAFT_TEST_SSH_CALLED";
+        let slashes = |p: &Path| p.display().to_string().replace('\\', "/");
+        let Some(called) = std::env::var_os(CALLED).map(PathBuf::from) else {
+            let dir = std::env::temp_dir().join(format!("markcraft-git-partial-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("ssh.sh"), format!("echo called >> \"${CALLED}\"\nexit 1\n")).unwrap();
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "git::tests::a_partial_clone_is_read_without_fetching"])
+                .env(CALLED, slashes(&dir.join("called")))
+                .env("GIT_SSH_COMMAND", format!("sh '{}'", slashes(&dir.join("ssh.sh"))))
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        };
+        let dir = called.parent().unwrap().to_path_buf();
+        let source = dir.join("source");
+        std::fs::create_dir_all(source.join("d")).unwrap();
+        let try_git = |at: &Path, args: &[&str]| {
+            Command::new(program().unwrap())
+                .arg("-C")
+                .arg(at)
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"])
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let git_ok = |at: &Path, args: &[&str]| {
+            let out = try_git(at, args);
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let lines = |n: usize| (1..=n).map(|i| format!("line {i}\n")).collect::<String>();
+        git_ok(&source, &["init", "-q", "-b", "main"]);
+        git_ok(&source, &["config", "uploadpack.allowFilter", "true"]);
+        git_ok(&source, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+        std::fs::write(source.join("d/old.md"), lines(40)).unwrap();
+        git_ok(&source, &["add", "."]);
+        git_ok(&source, &["commit", "-q", "-m", "first"]);
+        git_ok(&source, &["mv", "d/old.md", "d/new.md"]);
+        std::fs::write(source.join("d/new.md"), lines(42)).unwrap();
+        git_ok(&source, &["commit", "-q", "-a", "-m", "renamed"]);
+        let first = git_ok(&source, &["rev-parse", "HEAD~1"]);
+        let url = format!("file://{}{}", if cfg!(windows) { "/" } else { "" }, slashes(&source));
+        for filter in ["blob:none", "tree:0"] {
+            let repo = dir.join(filter.replace(':', "-"));
+            git_ok(&dir, &["clone", "-q", "--no-checkout", &format!("--filter={filter}"), &url, &slashes(&repo)]);
+            git_ok(&repo, &["reset", "-q"]); // the names, still without the text
+            git_ok(&repo, &["remote", "set-url", "origin", "ssh://example.invalid/source"]);
+            // A staged rename, which needs the old text to be recognised.
+            std::fs::create_dir_all(repo.join("d")).unwrap();
+            std::fs::write(repo.join("d/newer.md"), lines(43)).unwrap();
+            git_ok(&repo, &["add", "d/newer.md"]);
+            git_ok(&repo, &["rm", "-q", "--cached", "d/new.md"]);
+
+            let changes = read(&repo).expect("still a repository").changes;
+            let changes: Vec<(&str, Kind)> = changes.iter().map(|c| (c.rel.as_str(), c.kind)).collect();
+            assert_eq!(changes, [("d/new.md", Kind::Deleted), ("d/newer.md", Kind::New)], "{filter}");
+            std::fs::write(repo.join("d/new.md"), "mine\n").unwrap();
+            let partial = |e: String| assert!(e.contains("partial clone"), "{filter}: {e}");
+            partial(file_history(&repo.join("d/new.md")).unwrap_err());
+            let old = Commit { hash: first.clone(), short: String::new(), author: String::new(), date: String::new(), subject: String::new(), path: "d/old.md".into() };
+            partial(text_at(&repo, &old).unwrap_err());
+            partial(head_text(&repo.join("d/new.md")).unwrap_err());
+            assert_eq!(head_text(&repo.join("d/newer.md")), Ok(None), "{filter}: it isn't in the commit");
+            let changed = [Change { path: repo.join("d/new.md"), rel: "d/new.md".into(), from: None, kind: Kind::Modified }];
+            let diff = diff_text(&repo, &changed, 10_000);
+            assert!(diff.contains("isn't on this computer: d/new.md"), "{filter}: {diff}");
+            assert!(!called.exists(), "{filter}: git tried to fetch");
+            // Without the guard it does.
+            assert!(!try_git(&repo, &["show", &format!("{first}:d/old.md")]).status.success());
+            assert!(called.exists(), "{filter}: the check doesn't work");
+            std::fs::remove_file(&called).unwrap();
+        }
     }
 
     #[test]

@@ -99,6 +99,62 @@ the one-time "Open Anyway" step macOS asks for.
 The newest release is always on the
 [Releases page](https://github.com/cwoodruff/markcraft/releases/latest).
 
+### 1.2.5
+- Windows: closing MarkCraft while it's minimized, with unsaved text to ask
+  about, now shows its question in front. In 1.2.4 the question stayed hidden,
+  and a key could answer it. A question now also ignores the keyboard until you
+  can see it and have stopped typing for half a second.
+- Windows: letters no longer go missing while you type. Every few seconds
+  MarkCraft asked Git for news, and Git's own window opened for a moment and
+  took what you typed. We measured this in 1.2.4; 1.2.0 to 1.2.3 start Git in
+  the same way.
+- Line endings: Windows and other systems mark the end of a line differently. A
+  file now keeps the kind it has when you save it, also when the assistant edits
+  it. Before, saving a Windows file changed every line, and Git showed all of
+  them as changed.
+- After a crash or a power cut in the middle of a save, text could stay behind
+  in a hidden file. MarkCraft now moves such text to its drafts and offers it at
+  each start, until you recover or delete it. (Once you've seen it there, it's
+  kept for 14 days.) This happens a day or more after the crash: at the next
+  start, or for a document's folder when you save something in it. In your
+  document folders MarkCraft only touches files it made on this computer.
+  Leftovers on network folders and most USB drives, and those from 1.2.4 and
+  earlier, stay where they are. In Dropbox and other shared folders, leftovers
+  made by another computer stay where they are too.
+- Recover Unsaved Drafts: Delete All asks first, and a double-click takes only
+  one draft. A draft that can't be read is kept, and MarkCraft says why. Text
+  that's still open in MarkCraft isn't listed.
+- Mac: a hidden file stays hidden after you save it.
+- Mac: saving a new document in a folder where you may add files but not delete
+  them no longer leaves an extra hidden file there.
+- The ready-made GitHub tools that build and test MarkCraft are now locked to
+  exact versions, so a change to one of them can't slip in unnoticed.
+- Installers are only published once the tests pass on macOS, Windows and Linux
+  (for this release too, except one speed test).
+
+Known issues:
+- The assistant can still replace something you typed without asking, in two
+  cases. One: you typed a short word it hasn't seen (while it works, or before
+  you asked without saving), and the same word is elsewhere in the document.
+  Two: it works from an older version of the text, from the file on disk or
+  remembered from earlier in the conversation, even though MarkCraft gave it the
+  newer one; then whole sentences can go. This mostly matters with **Auto-accept
+  document edits** on, but also after you allow a single edit. Until it's fixed:
+  turn that setting off, save before you ask, and wait until the assistant
+  finishes before you type. Undo brings your text back until you leave the
+  document's tab.
+- On Windows, signing out, restarting or shutting down with unsaved text closes
+  MarkCraft without asking, and the last few seconds of typing can be lost, also
+  with Auto Save on. Earlier text is kept in the recovery drafts and offered at
+  the next start. Save before you sign out. A fix is planned for a later release.
+- On Windows, Git's own window can still open for a moment when you commit, pull,
+  push, clone, discard changes or switch branches, because Git may ask for a
+  password there. Wait until it's gone before you type.
+- Text you chose not to keep with **Don't Save** can still be listed in **File ▸
+  Recover Unsaved Drafts…**.
+- If you quit right after saving, the next start can offer an older draft of that
+  document. The saved file is the right one: delete the draft.
+
 ### 1.2.4
 **If you use the assistant, please update.** Earlier versions could put its
 change into the wrong document.
@@ -310,7 +366,9 @@ signs itself in; MarkCraft never sees a key.
 | `src/edit.rs` | Text changes behind the Paragraph and Format menus |
 | `src/menu.rs` | The commands and the native macOS menu bar |
 | `src/find.rs`, `src/extras.rs` | Find and Replace, folder search, Open Quickly, Open Recent, Auto Save and drafts, pictures by drop or paste |
-| `src/safe_write.rs` | Saving without leaving a half-written file, keeping the file's permissions |
+| `src/safe_write.rs`, `src/made_here.rs` | Saving without leaving a half-written file, keeping the file's permissions, and clearing up after interrupted saves |
+| `src/line_endings.rs` | Keeping each file's own line endings |
+| `src/question.rs` | Question and error boxes, and what Windows needs to show them |
 | `src/themes.rs` | Editor themes: built-in ones, custom .json themes and finding their fonts |
 | `src/spell.rs` | Spell checking with the Mac's spell checker |
 | `src/math.rs`, `vendor/mathjax` | Math, typeset by MathJax 4 running in the Boa JavaScript engine |

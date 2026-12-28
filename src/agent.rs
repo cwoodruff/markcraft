@@ -21,6 +21,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::line_endings::{Endings, plain};
+
 // ------------------------------------------------------------------ settings
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -332,6 +334,22 @@ pub fn shell_path() -> &'static str {
     })
 }
 
+/// A program that works out of sight. Windows would otherwise give a
+/// command-line program a console window of its own, and that window takes the
+/// letters being typed until the program ends. A question the program asks in
+/// its console can't be seen.
+pub fn quiet(program: &std::path::Path) -> Command {
+    #[allow(unused_mut)]
+    let mut c = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        c.creation_flags(CREATE_NO_WINDOW);
+    }
+    c
+}
+
 /// The full path of a program, looked up on [`shell_path`].
 pub fn find_program(name: &str) -> Option<PathBuf> {
     let p = PathBuf::from(name);
@@ -358,7 +376,7 @@ fn acp_run(def: AgentDef, cwd: PathBuf, doc: DocInfo, rx: Receiver<Cmd>, w: Wake
         return;
     };
     w.status(false, format!("Starting {}…", def.name));
-    let mut child = match Command::new(&prog)
+    let mut child = match quiet(&prog)
         .args(&def.args)
         .current_dir(&cwd)
         .env("PATH", shell_path())
@@ -607,7 +625,7 @@ impl Served {
                     self.w.send(if line.is_some() || limit.is_some() { Ev::ReadPart { reply: tx } } else { Ev::ReadDoc { reply: tx } });
                     rx.recv().map_err(|_| "the app closed".to_string())?
                 } else {
-                    std::fs::read_to_string(path).map_err(|e| e.to_string())?
+                    plain(&std::fs::read_to_string(path).map_err(|e| e.to_string())?).into_owned()
                 };
                 let text = if line.is_some() || limit.is_some() {
                     let from = line.unwrap_or(1) - 1;
@@ -630,8 +648,10 @@ impl Served {
                     Ok(Value::Null)
                 } else {
                     // Another file: written to disk, with the same OK as edits.
+                    let old = std::fs::read_to_string(&path).unwrap_or_default();
+                    // (A file without lines has no line endings to keep.)
+                    let content = if old.contains('\n') { Endings::of(&old).apply(&plain(&content)).into_owned() } else { content };
                     if !approved {
-                        let old = std::fs::read_to_string(&path).unwrap_or_default();
                         let (tx, rx) = mpsc::channel();
                         let choices = vec![
                             Choice { id: "allow".into(), name: "Accept".into(), kind: "allow_once".into() },
@@ -911,6 +931,7 @@ fn run_local_tool(name: &str, a: &Value, w: &Waker) -> Result<String, String> {
         "edit_document" => {
             let old = a["old_text"].as_str().unwrap_or("");
             let new = a["new_text"].as_str().unwrap_or("");
+            let (old, new) = (&*plain(old), &*plain(new));
             // (The model isn't shown this text.)
             let doc = ask(|reply| Ev::ReadPart { reply })?;
             let n = if old.is_empty() { 0 } else { doc.matches(old).count() };
@@ -1076,6 +1097,69 @@ mod tests {
         let thought: String = got.iter().filter(|g| g.0).map(|g| g.1.as_str()).collect();
         let said: String = got.iter().filter(|g| !g.0).map(|g| g.1.as_str()).collect();
         assert_eq!((thought.as_str(), said.as_str()), ("hmm", "Hello there"));
+    }
+
+    #[test]
+    fn another_file_keeps_its_line_endings() {
+        let dir = std::env::temp_dir().join(format!("markcraft-other-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // (Any program will do: nothing is sent to it.)
+        let mut child = Command::new(std::env::current_exe().unwrap()).arg("--list").stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let mut served = Served {
+            w: Waker { tx, ctx: Default::default() },
+            doc: DocInfo { path: dir.join("doc.md") },
+            out: Arc::new(Mutex::new(child.stdin.take().unwrap())),
+            cancel: Default::default(),
+            approved_edits: 0,
+            diffs: HashMap::new(),
+        };
+        let path = dir.join("other.md");
+        for (raw, sent, want) in [
+            (Some("a\r\nb\r\n"), "a\nbetter\n", "a\r\nbetter\r\n"),
+            (Some("a\r\nb\r\n"), "a\r\nbetter\r\n", "a\r\nbetter\r\n"),
+            (Some("a\nb\n"), "a\r\nbetter\r\n", "a\nbetter\n"),
+            (Some("a\r\nb\nc\n"), "a\nb\nbetter\n", "a\r\nb\nbetter\n"),
+            // Nothing to go by: as the agent has it.
+            (None, "a\r\nb\r\n", "a\r\nb\r\n"),
+            (Some(""), "a\r\nb\r\n", "a\r\nb\r\n"),
+        ] {
+            println!("{raw:?} {sent:?}");
+            let _ = std::fs::remove_file(&path);
+            if let Some(raw) = raw {
+                std::fs::write(&path, raw).unwrap();
+                let got = served.request("fs/read_text_file", &json!({ "path": path })).unwrap();
+                assert_eq!(got["content"], raw.replace("\r\n", "\n"));
+            }
+            served.approved_edits = 1;
+            served.request("fs/write_text_file", &json!({ "path": path, "content": sent })).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), want);
+        }
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_local_models_passage_is_found_and_put_in_without_carriage_returns() {
+        let (tx, rx) = mpsc::channel();
+        let app = std::thread::spawn(move || {
+            let mut got = None;
+            for e in rx {
+                match e {
+                    Ev::ReadPart { reply } => drop(reply.send("a\nb\nc\n".into())),
+                    Ev::EditDoc { text, reply, .. } => {
+                        got = Some(text);
+                        let _ = reply.send(Ok(()));
+                    }
+                    _ => {}
+                }
+            }
+            got
+        });
+        let edit = json!({ "old_text": "a\r\nb", "new_text": "a\r\nbetter" });
+        assert!(run_local_tool("edit_document", &edit, &Waker { tx, ctx: Default::default() }).is_ok());
+        assert_eq!(app.join().unwrap().as_deref(), Some("a\nbetter\nc\n"));
     }
 
     #[test]
