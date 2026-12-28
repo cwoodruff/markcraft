@@ -756,7 +756,7 @@ impl App {
     /// too, with its question in `closing`.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fn asks_before_closing(&self) -> bool {
-        !self.allow_close && (self.unsaved_count() > 0 || self.agent.endings_due())
+        !self.allow_close && (self.unsaved_count() > 0 || self.agent.endings_to_put_back())
     }
 
     /// Closing the window, and quitting on the Mac. This comes after the editor
@@ -857,7 +857,7 @@ impl App {
     fn quit_asked(&mut self, ctx: &egui::Context) {
         self.write_drafts();
         self.agent_look();
-        if !self.drawn(ctx) && !self.last_input.1 && self.unsaved_count() == 0 && self.agent.endings_due() {
+        if !self.drawn(ctx) && !self.last_input.1 && self.unsaved_count() == 0 && self.agent.endings_to_put_back() {
             self.agent_closing();
             // Also when they couldn't be: that never holds up a quit.
             if self.native.is_some() {

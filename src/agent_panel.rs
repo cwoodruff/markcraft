@@ -250,6 +250,12 @@ impl Panel {
         self.due.iter().any(|d| d.last != d.start)
     }
 
+    /// Whether closing has line endings to put back: an agent changed a file's
+    /// text, and its line endings too. Nothing else about it holds up a quit.
+    pub(crate) fn endings_to_put_back(&self) -> bool {
+        self.due.iter().any(|d| d.last != d.with_endings(&d.last) && (d.text || plain(&d.last) != plain(&d.start)))
+    }
+
     /// The window closes: no agent is at work any more.
     fn stop_all(&self) {
         self.sessions.iter().map(|s| &s.conn).chain([&self.conn]).flatten().for_each(agent::Conn::stop);
@@ -1271,9 +1277,9 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
             Ok(raw) => raw,
             Err(e) => return watched || e.kind() != std::io::ErrorKind::NotFound,
         };
-        // As it should be, or someone else's text since: nothing to put back.
+        // As it should be, or changed by someone else since: nothing to put back.
         let kept = Endings::of(&d.start);
-        if raw == d.start || !d.start.contains('\n') || raw == kept.apply(&plain(&raw)) || plain(&raw) != plain(&d.last) {
+        if raw == d.start || !d.start.contains('\n') || raw == kept.apply(&plain(&raw)) || raw != d.last {
             return watched;
         }
         if !d.text && plain(&raw) == plain(&d.start) {
@@ -1474,7 +1480,7 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
                 return;
             }
             if let Some(d) = self.agent.due_at(&path) {
-                d.last = before.clone();
+                (d.start, d.last) = (before.clone(), before.clone());
             }
             if let Some(w) = self.agent.watch.as_mut().filter(|w| agent::same_file(&w.path, &path)) {
                 w.text = before;
@@ -4770,6 +4776,63 @@ read -r l; printf '%s\n' '{{"id":101,"method":"fs/write_text_file","params":{{"p
         app.agent.switch_to(1);
         done(&ctx, &mut app);
         assert_eq!((app.text.as_str(), has(&a).as_str(), notes(&app)), ("a\nbetter\n", "a\r\nbetter\r\n", 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A change waits as a card, and its turn is over. Someone else then gives
+    /// the file other line endings: the assistant didn't, so they stay.
+    #[test]
+    fn line_endings_another_program_changed_while_a_card_waits_stay() {
+        for (raw, theirs, others) in [("a\nb\n", "a\nbetter\n", "a\r\nbetter\r\n"), ("a\r\nb\r\n", "a\r\nbetter\r\n", "a\nbetter\n")] {
+            let (dir, ctx, mut app) = asked_about("card-others", raw, false);
+            let a = dir.join("a.md");
+            write_file(&ctx, &mut app, &a, theirs);
+            done(&ctx, &mut app);
+            std::fs::write(&a, others).unwrap();
+            app.agent_edit_decide(&ctx, last_change(&app), true);
+            assert_eq!((has(&a).as_str(), notes(&app)), (others, 0), "{raw:?}: the assistant kept the line endings");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// The same, and another question is asked before the card is rejected.
+    #[test]
+    fn a_card_rejected_during_the_next_turn_puts_back_the_bytes_that_were_saved() {
+        let raw = "a\nb\n";
+        let (dir, ctx, mut app) = asked_about("card-next-turn", raw, false);
+        let a = dir.join("a.md");
+        write_file(&ctx, &mut app, &a, "a\nbetter\n");
+        done(&ctx, &mut app);
+        std::fs::write(&a, "a\r\nbetter\r\n").unwrap();
+        ask(&ctx, &mut app, true, false);
+        app.agent_edit_decide(&ctx, last_change(&app), false);
+        assert_eq!(has(&a), raw);
+        done(&ctx, &mut app);
+        assert_eq!((has(&a).as_str(), notes(&app)), (raw, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Or a quit is put off, and a logout cancelled, for nothing.
+    #[test]
+    fn an_assistant_that_kept_the_line_endings_doesnt_hold_up_a_quit() {
+        for (raw, theirs) in [("a\nb\n", "a\nbetter\n"), ("a\r\nb\r\n", "a\r\nbetter\r\n")] {
+            let (dir, ctx, mut app) = asked_about("kept-quit", raw, true);
+            write_file(&ctx, &mut app, &dir.join("a.md"), theirs);
+            assert_eq!(app.unsaved_count(), 0);
+            assert!(!app.asks_before_closing(), "{raw:?}: nothing to save, ask or put back");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Nothing is put back then: the document takes them over.
+    #[test]
+    fn an_assistant_that_changed_only_the_line_endings_doesnt_hold_up_a_quit() {
+        let (dir, ctx, mut app) = asked_about("only-quit", "a\r\nb\r\n", true);
+        let a = dir.join("a.md");
+        write_file(&ctx, &mut app, &a, "a\nb\n");
+        assert!(!app.asks_before_closing());
+        app.agent_closing();
+        assert_eq!(has(&a), "a\nb\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
