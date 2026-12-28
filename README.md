@@ -162,6 +162,11 @@ Known issues:
   document's tab.
 - On a Mac, saving a file marked Hidden makes it visible again. This will be
   fixed in the next release.
+- On Windows, signing out, restarting or shutting down with unsaved text closes
+  MarkCraft without asking, and the last few seconds of typing can be lost, also
+  with Auto Save on. Earlier text is kept in the recovery drafts and offered at
+  the next start. Save before you sign out. This will be fixed in the next
+  release.
 
 ### 1.2.3
 - Editor themes: choose the formatted view's and the source view's colours and
