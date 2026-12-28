@@ -119,7 +119,8 @@ The newest release is always on the
   start, or for a document's folder when you save something in it. In your
   document folders MarkCraft only touches files it made on this computer.
   Leftovers on network folders and most USB drives, and those from 1.2.4 and
-  earlier, stay where they are.
+  earlier, stay where they are. In Dropbox and other shared folders, leftovers
+  made by another computer stay where they are too.
 - Recover Unsaved Drafts: Delete All asks first, and a double-click takes only
   one draft. A draft that can't be read is kept, and MarkCraft says why. Text
   that's still open in MarkCraft isn't listed.
