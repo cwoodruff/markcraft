@@ -251,9 +251,12 @@ impl Panel {
     }
 
     /// Whether closing has line endings to put back: an agent changed a file's
-    /// text, and its line endings too. Nothing else about it holds up a quit.
+    /// text, and its line endings too. Nothing else about it holds up a quit,
+    /// nor does a change that still waits as a card: that's not put back.
     pub(crate) fn endings_to_put_back(&self) -> bool {
-        self.due.iter().any(|d| d.last != d.with_endings(&d.last) && (d.text || plain(&d.last) != plain(&d.start)))
+        let shown = (&self.items, &self.aim);
+        let waits = |path: &Path| self.sessions.iter().map(|s| (&s.items, &s.aim)).chain([shown]).any(|(items, aim)| change_waits(items, aim, path));
+        self.due.iter().any(|d| d.last != d.with_endings(&d.last) && (d.text || plain(&d.last) != plain(&d.start)) && !waits(&d.path))
     }
 
     /// The window closes: no agent is at work any more.
@@ -495,6 +498,13 @@ impl Due {
             raw.into()
         }
     }
+}
+
+/// Whether a session's change to this file waits as a card.
+fn change_waits(items: &[Item], aim: &Aim, path: &Path) -> bool {
+    items.iter().enumerate().any(|(k, i)| {
+        matches!(i, Item::Edit(Edit { state: EditState::Waiting, disk_before: Some((p, _)), .. }) if agent::same_file(p, path)) && !aim.edits.get(&k).is_some_and(|m| m.saved_since)
+    })
 }
 
 /// Whether a session's agent can still be working. After Stop, or when the
@@ -1265,10 +1275,7 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
         for (conn, connected, status, watch, items, aim) in a.sessions.iter().map(|s| (&s.conn, s.connected, &s.status, &s.watch, &s.items, &s.aim)).chain([shown]) {
             let here = watch.as_ref().is_some_and(|w| agent::same_file(&w.path, &d.path));
             watched |= here;
-            let waits = |(k, i): (usize, &Item)| {
-                matches!(i, Item::Edit(Edit { state: EditState::Waiting, disk_before: Some((p, _)), .. }) if agent::same_file(p, &d.path)) && !aim.edits.get(&k).is_some_and(|m| m.saved_since)
-            };
-            if (here && open && at_work(conn, connected, status)) || items.iter().enumerate().any(waits) {
+            if (here && open && at_work(conn, connected, status)) || change_waits(items, aim, &d.path) {
                 return true;
             }
         }
@@ -4834,5 +4841,31 @@ read -r l; printf '%s\n' '{{"id":101,"method":"fs/write_text_file","params":{{"p
         app.agent_closing();
         assert_eq!(has(&a), "a\nb\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Its document is closed without saving, or saved under another name,
+    /// while a change waits as a card: those line endings aren't put back, so
+    /// they don't hold up a quit either.
+    #[test]
+    fn a_change_that_still_waits_as_a_card_doesnt_hold_up_a_quit() {
+        for save_as in [false, true] {
+            let (dir, ctx, mut app) = asked_about("card-quit", "a\r\nb\r\n", false);
+            let a = dir.join("a.md");
+            write_file(&ctx, &mut app, &a, "a\nbetter\n");
+            done(&ctx, &mut app);
+            app.text.push_str("mine\n");
+            if save_as {
+                app.write_to(&dir.join("c.md")).unwrap();
+            } else {
+                // Don't Save.
+                app.saved_text = app.text.clone();
+                app.close_tab(&ctx, 0);
+            }
+            assert_eq!(app.unsaved_count(), 0);
+            assert!(!app.asks_before_closing(), "save as: {save_as}");
+            app.agent_closing();
+            assert_eq!(has(&a), "a\nbetter\n", "nothing was to be put back");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
