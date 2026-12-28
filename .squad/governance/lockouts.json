@@ -1,0 +1,89 @@
+{
+  "version": 1,
+  "subjects": [
+    {
+      "subject": "ci-test-gate",
+      "paths": [
+        "src/instance.rs",
+        ".github/workflows/test.yml",
+        ".github/workflows/installers.yml"
+      ],
+      "state": "cleared",
+      "lockedAuthors": [
+        "zoe"
+      ],
+      "reviewer": "mal",
+      "reason": "instance test must fail, naming the port, when CI is set and port 47917 can't be bound; may skip visibly locally; assertions unchanged",
+      "overrides": [],
+      "updatedAt": "2026-12-28T12:28:20.939Z",
+      "successor": "kaylee"
+    },
+    {
+      "subject": "safe-write",
+      "paths": [
+        "src/safe_write.rs"
+      ],
+      "state": "cleared",
+      "lockedAuthors": [
+        "kaylee",
+        "wash"
+      ],
+      "reviewer": "mal",
+      "reason": "Windows: read SCOPE_SECURITY_INFORMATION (0x40) with the other rules; name it in the header and label comment",
+      "overrides": [],
+      "updatedAt": "2026-12-28T12:37:56.991Z",
+      "successor": "inara"
+    },
+    {
+      "subject": "math-speedup",
+      "paths": [
+        "vendor/mathjax/build/faster.mjs",
+        "vendor/mathjax/build/build.mjs",
+        "src/math.rs"
+      ],
+      "state": "cleared",
+      "lockedAuthors": [
+        "inara"
+      ],
+      "reviewer": "mal",
+      "reason": "Build stops when plainLoops, plainArguments or hoistRegexes match counts differ from expected; bundle byte-identical",
+      "overrides": [],
+      "updatedAt": "2026-12-28T12:37:57.096Z",
+      "successor": "kaylee"
+    },
+    {
+      "subject": "save-bug-fixes",
+      "paths": [
+        "src/agent_panel.rs",
+        "src/main.rs",
+        "src/extras.rs"
+      ],
+      "state": "cleared",
+      "lockedAuthors": [
+        "kaylee",
+        "wash"
+      ],
+      "reviewer": "mal",
+      "reason": "Automatic/approved edits sent through MarkCraft apply without a card only if the document matches disk, a text given in full to this agent, or the agent's own last text; otherwise wait; event-level tests",
+      "overrides": [],
+      "updatedAt": "2026-12-28T14:16:55.457Z",
+      "successor": "inara"
+    },
+    {
+      "subject": "release-notes-124",
+      "paths": [
+        "README.md",
+        "MECHANICS.md"
+      ],
+      "state": "cleared",
+      "lockedAuthors": [
+        "wash"
+      ],
+      "reviewer": "mal",
+      "reason": "Three exact wording corrections in README.md and MECHANICS.md",
+      "overrides": [],
+      "updatedAt": "2026-12-28T14:17:31.053Z",
+      "successor": "kaylee"
+    }
+  ]
+}
