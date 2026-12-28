@@ -4,10 +4,10 @@ MarkCraft comes as a normal installer for each kind of computer:
 
 | Computer | Installer file | What it does |
 | --- | --- | --- |
-| Mac (Apple Silicon or Intel) | `MarkCraft-1.2.3-macOS.dmg` | A disk image: drag MarkCraft into Applications |
-| Windows 10 / 11 | `MarkCraft-1.2.3-Windows-Setup.exe` | A setup wizard with Start Menu and Desktop shortcuts and an uninstaller |
-| Linux (Ubuntu, Debian, Mint, Pop!_OS…) | `markcraft_1.2.3-1_amd64.deb` | A package you open with the Software app |
-| Linux (any other) | `MarkCraft-1.2.3-Linux-x86_64.tar.gz` | A folder with an `install.sh` that installs it for you |
+| Mac (Apple Silicon or Intel) | `MarkCraft-1.2.4-macOS.dmg` | A disk image: drag MarkCraft into Applications |
+| Windows 10 / 11 | `MarkCraft-1.2.4-Windows-Setup.exe` | A setup wizard with Start Menu and Desktop shortcuts and an uninstaller |
+| Linux (Ubuntu, Debian, Mint, Pop!_OS…) | `markcraft_1.2.4-1_amd64.deb` | A package you open with the Software app |
+| Linux (any other) | `MarkCraft-1.2.4-Linux-x86_64.tar.gz` | A folder with an `install.sh` that installs it for you |
 
 The Mac installer is already built: it's in the `dist` folder next to this file.
 A Mac can't build the Windows and Linux installers, so GitHub builds those for
@@ -19,7 +19,7 @@ you for free (part 2 below).
 
 ### Install
 
-1. Copy `dist/MarkCraft-1.2.3-macOS.dmg` to the Mac (AirDrop, a USB stick or a
+1. Copy `dist/MarkCraft-1.2.4-macOS.dmg` to the Mac (AirDrop, a USB stick or a
    shared folder all work).
 2. Double-click the `.dmg`. A window opens showing MarkCraft and your
    Applications folder.
@@ -68,7 +68,8 @@ You do this once; after that, new installers are one click away.
    **I understand my workflows, go ahead and enable them**.
 3. Click **Build installers** on the left, then **Run workflow** →
    **Run workflow**.
-4. Wait about 15 minutes until all three jobs have a green tick. Click the run
+4. Wait until every job has a green tick. GitHub runs MarkCraft's tests first,
+   then builds the installers, which takes about 15 minutes more. Click the run
    and scroll to **Artifacts** at the bottom:
    - **MarkCraft-Windows**: the Windows setup program
    - **MarkCraft-Linux**: the `.deb` and the `.tar.gz`
@@ -77,11 +78,12 @@ You do this once; after that, new installers are one click away.
    Each one downloads as a `.zip`; double-click it to get the installer out.
 
 > Private repositories get 2,000 free build minutes a month. One full build
-> uses about 150 of them, because Mac minutes count ten times.
+> uses about 150 of them, because Mac minutes count ten times. The tests use
+> more on top, and they also run each time you send changes to GitHub.
 
 ### Install on Windows
 
-1. Copy `MarkCraft-1.2.3-Windows-Setup.exe` to the laptop and double-click it.
+1. Copy `MarkCraft-1.2.4-Windows-Setup.exe` to the laptop and double-click it.
 2. If you see **"Windows protected your PC"**, click **More info**, then
    **Run anyway** (the installer isn't signed with a paid certificate).
 3. Click **Next**, **Install**, **Finish**. MarkCraft is in the Start Menu and
@@ -95,13 +97,13 @@ No administrator password is needed: it installs just for you.
 ### Install on Linux
 
 **Ubuntu, Debian, Mint, Pop!_OS and similar:** double-click
-`markcraft_1.2.3-1_amd64.deb` and click **Install**, or in a terminal:
+`markcraft_1.2.4-1_amd64.deb` and click **Install**, or in a terminal:
 
 ```
-sudo apt install ./markcraft_1.2.3-1_amd64.deb
+sudo apt install ./markcraft_1.2.4-1_amd64.deb
 ```
 
-**Other Linux:** unpack `MarkCraft-1.2.3-Linux-x86_64.tar.gz`, open the folder
+**Other Linux:** unpack `MarkCraft-1.2.4-Linux-x86_64.tar.gz`, open the folder
 in a terminal and run:
 
 ```
@@ -156,9 +158,14 @@ What that does, and the manual way, on each system:
    bash "/Users/cwoodruff/Documents/Craft Anything/typora/app/tools/update-github.sh" --release
    ```
 
-   GitHub builds the Mac, Windows and Linux installers and attaches them to a
-   Release named after the version (e.g. `v1.1.0`) about 15 minutes later.
+   GitHub first runs MarkCraft's tests on Mac, Windows and Linux. If they all
+   pass, it builds the installers and attaches them to a Release named after
+   the version (e.g. `v1.1.0`), about 15 minutes after the tests finish.
    (Or run **Build installers** by hand, as in part 2.)
+
+   **If a test fails, nothing is built or published.** Open the **Actions** tab
+   and click the run with the red cross to see which test failed. Fix it, then
+   release again with a new version number.
 
 ---
 

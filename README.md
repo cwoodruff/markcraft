@@ -74,7 +74,8 @@ the one-time "Open Anyway" step macOS asks for.
 - **Pictures** by drag-and-drop or paste (screenshots too): they're copied into a
   "<name>.assets" folder beside the document and linked for you.
 - **Auto Save and drafts.** File ▸ Auto Save saves as you go; unsaved work is
-  kept as drafts you can recover after a crash.
+  kept as drafts you can recover after a crash. A save that's interrupted leaves
+  the old file whole (with a few exceptions, see 1.2.4 below).
 - **Math.** `$E=mc^2$` and `$$` blocks are typeset by MathJax, the engine
   Typora uses, right in the page and in every export.
 - **Tables of contents** (`[toc]`), YAML front matter, and optional line
@@ -97,6 +98,51 @@ the one-time "Open Anyway" step macOS asks for.
 
 The newest release is always on the
 [Releases page](https://github.com/cwoodruff/markcraft/releases/latest).
+
+### 1.2.4
+**If you use the assistant, please update.** Earlier versions could put its
+change into the wrong document.
+
+- Assistant: a change only goes into the document it was made for, even after
+  you switch tabs. Before, it went into whichever document was in front and
+  could overwrite it, also with automatic edits on. If the document has been
+  closed, no other document is changed and the assistant panel says so; an
+  assistant that writes files itself may already have changed the file on disk.
+- Assistant: when its version may be missing words you typed, the change waits
+  for you, even with automatic edits on. The button then says **Accept and
+  Replace** (see the known issues for the exceptions).
+- File History: Restore only changes the document whose history you opened.
+  Before, it changed whichever document was in front.
+- Safer saving: a crash, a power cut or a full disk while saving leaves either
+  the old file or the new one, never half of it. This covers documents, drafts
+  and settings, and keeps who may open the file. The exception: when a file can't
+  be replaced that way, MarkCraft writes it directly, as before. That happens in
+  some folders, with files someone else owns, and on Windows also with files
+  another program has open or that a program run as administrator made.
+- New File no longer empties an existing `.md` file when you type its name
+  without the ending.
+- A commit stops, and says why, when an open document can't be saved first.
+- Rejecting an assistant's change tells you when the file couldn't be put back,
+  and you can try again.
+- Auto Save reports a file it can't save once instead of over and over, also for
+  documents in other tabs.
+- Equations are typeset faster: about 40% less time in our test build, and 37%
+  fewer processor instructions per equation in the release build.
+- Installers are only published once the tests pass on macOS, Windows and Linux.
+
+Known issues:
+- The assistant can still replace something you typed without asking, in two
+  cases. One: you typed a short word it hasn't seen (while it works, or before
+  you asked without saving), and the same word is elsewhere in the document.
+  Two: it works from an older version of the text, from the file on disk or
+  remembered from earlier in the conversation, even though MarkCraft gave it the
+  newer one; then whole sentences can go. This mostly matters with **Auto-accept
+  document edits** on, but also after you allow a single edit. Until it's fixed:
+  turn that setting off, save before you ask, and wait until the assistant
+  finishes before you type. Undo brings your text back until you leave the
+  document's tab.
+- On a Mac, saving a file marked Hidden makes it visible again. This will be
+  fixed in the next release.
 
 ### 1.2.3
 - Editor themes: choose the formatted view's and the source view's colours and
@@ -226,6 +272,7 @@ signs itself in; MarkCraft never sees a key.
 | `src/edit.rs` | Text changes behind the Paragraph and Format menus |
 | `src/menu.rs` | The commands and the native macOS menu bar |
 | `src/find.rs`, `src/extras.rs` | Find and Replace, folder search, Open Quickly, Open Recent, Auto Save and drafts, pictures by drop or paste |
+| `src/safe_write.rs` | Saving without leaving a half-written file, keeping the file's permissions |
 | `src/themes.rs` | Editor themes: built-in ones, custom .json themes and finding their fonts |
 | `src/spell.rs` | Spell checking with the Mac's spell checker |
 | `src/math.rs`, `vendor/mathjax` | Math, typeset by MathJax 4 running in the Boa JavaScript engine |
