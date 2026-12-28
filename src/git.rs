@@ -13,6 +13,8 @@ use std::sync::OnceLock;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
+use crate::line_endings::plain;
+
 /// How a file differs from the last commit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mark {
@@ -246,7 +248,7 @@ pub fn parse_log(out: &str, current: &str) -> Vec<Commit> {
 /// A file's text in a commit.
 pub fn text_at(root: &Path, commit: &Commit) -> Result<String, String> {
     git(root, &["show", &format!("{}:{}", commit.hash, commit.path)])
-        .map(|b| String::from_utf8_lossy(&b).replace("\r\n", "\n"))
+        .map(|b| plain(&String::from_utf8_lossy(&b)).into_owned())
         .ok_or_else(|| format!("Git couldn't read the version from {}.", commit.date))
 }
 
@@ -466,10 +468,10 @@ pub fn diff_text(root: &Path, changes: &[Change], max: usize) -> String {
     let mut out = String::new();
     let tracked: Vec<String> = changes.iter().filter(|c| c.kind != Kind::New).flat_map(|c| paths_of(std::slice::from_ref(c))).collect();
     if !tracked.is_empty() {
-        let mut args = vec!["diff", "HEAD", "--no-color", "-M", "--"];
+        let mut args = vec!["diff", "HEAD", "--no-color", "--ignore-cr-at-eol", "-M", "--"];
         args.extend(tracked.iter().map(String::as_str));
         if let Ok(d) = run(root, &args) {
-            out.push_str(&d);
+            out.push_str(&plain(if d.is_empty() { "(only line endings changed)" } else { &d }));
             out.push('\n');
         }
     }
@@ -526,7 +528,7 @@ pub fn head_text(path: &Path) -> Result<Option<String>, String> {
     match git(&root, &["cat-file", "-e", &spec]) {
         None => Ok(None),
         Some(_) => git(&root, &["show", &spec])
-            .map(|b| Some(String::from_utf8_lossy(&b).replace("\r\n", "\n")))
+            .map(|b| Some(plain(&String::from_utf8_lossy(&b)).into_owned()))
             .ok_or_else(|| "Git couldn't read the last commit.".into()),
     }
 }

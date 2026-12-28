@@ -16,6 +16,7 @@ mod files;
 mod git;
 mod highlight;
 mod instance;
+mod line_endings;
 mod live;
 mod math;
 #[cfg(target_os = "macos")]
@@ -295,6 +296,8 @@ struct App {
     drafts: extras::Drafts,
     /// The active document's draft id (see Doc::draft_id).
     draft_id: u64,
+    /// Line endings by draft id (see App::set_endings).
+    endings: std::collections::HashMap<u64, line_endings::Endings>,
     /// View ▸ Line Numbers in Code Blocks.
     code_lines: bool,
     /// Edit ▸ Spelling and Grammar ▸ Check Spelling While Typing.
@@ -472,6 +475,7 @@ impl App {
             auto_save: false,
             drafts: Default::default(),
             draft_id: 0,
+            endings: Default::default(),
             code_lines: false,
             spell_on: true,
             themes: themes::all().0,
@@ -847,12 +851,13 @@ impl App {
 
     fn load(&mut self, p: &Path) {
         match std::fs::read_to_string(p) {
-            Ok(t) => {
-                let t = t.replace("\r\n", "\n");
+            Ok(raw) => {
+                let t = line_endings::plain(&raw).into_owned();
                 self.text = t.clone();
                 self.saved_text = t;
                 self.path = Some(p.to_path_buf());
                 self.draft_id = 0;
+                self.endings_of_file(self.active, p, &raw);
                 self.recent.note_file(p);
                 self.save_state();
                 self.show_folder_of(p);
@@ -872,9 +877,8 @@ impl App {
 
     /// Writes the document in front to this file, which becomes its own.
     fn write_to(&mut self, p: &Path) -> std::io::Result<()> {
-        safe_write::write(p, &self.text)?;
+        self.write_doc(self.active, p)?;
         self.saved_text = self.text.clone();
-        self.agent.saved(p, &self.text);
         self.save_worked(self.active);
         self.recent.note_file(p);
         self.path = Some(p.to_path_buf());
@@ -888,9 +892,8 @@ impl App {
     /// Writes the document in tab `i` (not the one in front) to its file.
     fn write_tab(&mut self, i: usize) -> std::io::Result<()> {
         if let Some(p) = self.docs[i].path.clone() {
-            safe_write::write(&p, &self.docs[i].text)?;
+            self.write_doc(i, &p)?;
             self.docs[i].saved_text = self.docs[i].text.clone();
-            self.agent.saved(&p, &self.docs[i].text);
             self.save_worked(i);
         }
         Ok(())
@@ -3595,6 +3598,9 @@ impl eframe::App for App {
         // Leaving normally: the next start won't offer to recover drafts.
         if ctx.input(|i| i.viewport().close_requested()) && (self.allow_close || self.unsaved_count() == 0) {
             self.drafts_end();
+            if self.agent.endings_due() {
+                self.agent_closing();
+            }
         }
     }
 }
@@ -3728,8 +3734,9 @@ impl App {
         };
         if let Some(p) = self.path.clone() {
             if wanted(&p, self.dirty()) {
-                if let Ok(t) = std::fs::read_to_string(&p) {
-                    let t = t.replace("\r\n", "\n");
+                if let Ok(raw) = std::fs::read_to_string(&p) {
+                    let t = line_endings::plain(&raw).into_owned();
+                    self.endings_of_file(self.active, &p, &raw);
                     if t != self.text || self.dirty() {
                         self.text = t.clone();
                         self.saved_text = t;
@@ -3744,8 +3751,9 @@ impl App {
             }
             let Some(p) = self.docs[i].path.clone() else { continue };
             if wanted(&p, self.docs[i].dirty()) {
-                if let Ok(t) = std::fs::read_to_string(&p) {
-                    let t = t.replace("\r\n", "\n");
+                if let Ok(raw) = std::fs::read_to_string(&p) {
+                    let t = line_endings::plain(&raw).into_owned();
+                    self.endings_of_file(i, &p, &raw);
                     self.docs[i].text = t.clone();
                     self.docs[i].saved_text = t;
                 }
@@ -5226,6 +5234,51 @@ mod tests {
                 let now = (st.cursor.char_range().unwrap(), app.text.clone());
                 assert_eq!(st.undoer().undo(&now).map(|s| s.1.as_str()), Some("a now\n"));
             }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_restored_version_is_saved_with_the_documents_line_endings() {
+        let Some(git) = git::program() else {
+            assert!(std::env::var_os("CI").is_none(), "NOT TESTED: File History needs git");
+            let _ = std::io::Write::write_all(&mut std::io::stderr(), b"\nNOT TESTED: File History needs git\n");
+            return;
+        };
+        // What the commit has, and the file: git may keep other line endings.
+        for (commit, file, want) in [("old\r\ntext\r\n", "new\r\ntext\r\n", "old\r\ntext\r\n"), ("old\ntext\n", "new\r\ntext\r\n", "old\r\ntext\r\n"), ("old\r\ntext\r\n", "new\ntext\n", "old\ntext\n")] {
+            let dir = std::env::temp_dir().join(format!("markcraft-history-endings-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let run = |args: &[&str]| assert!(std::process::Command::new(&git).arg("-C").arg(&dir).args(args).output().unwrap().status.success(), "git {args:?}");
+            run(&["init", "-q", "-b", "main"]);
+            for (k, v) in [("user.name", "Test"), ("user.email", "test@example.com"), ("core.autocrlf", "false"), ("commit.gpgsign", "false")] {
+                run(&["config", k, v]);
+            }
+            let a = dir.join("a.md");
+            std::fs::write(&a, commit).unwrap();
+            run(&["add", "-A"]);
+            run(&["commit", "-q", "-m", "first"]);
+            std::fs::write(&a, file).unwrap();
+            // What the assistant is told changed: one line, without \r.
+            let repo = git::read(&git::root_of(&a).unwrap()).unwrap();
+            let diff = git::diff_text(&repo.root, &repo.changes, 10_000);
+            assert!(diff.contains("-old\n+new\n text"), "{diff:?}");
+            assert!(!diff.contains('\r'), "{diff:?}");
+            // Nothing but the line endings.
+            std::fs::write(&a, if commit.contains('\r') { "old\ntext\n" } else { "old\r\ntext\r\n" }).unwrap();
+            assert!(git::diff_text(&repo.root, &repo.changes, 10_000).contains("line endings"));
+            std::fs::write(&a, file).unwrap();
+            let ctx = egui::Context::default();
+            let mut app = App::for_test();
+            app.load(&a);
+            app.open_history();
+            app.reset_editor_state(&ctx);
+            history_click(&ctx, &mut app, "Restore This Version…");
+            assert!(history_click(&ctx, &mut app, "Restore"));
+            assert_eq!((app.text.as_str(), app.dirty()), ("old\ntext\n", true));
+            assert!(app.save());
+            assert_eq!(std::fs::read_to_string(&a).unwrap(), want);
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
