@@ -1268,6 +1268,17 @@ mod tests {
         out.lines().map(|l| l.trim().to_string()).filter(|l| l.contains(":(")).collect()
     }
 
+    /// Leaves a file or folder with this one access rule. `/inheritance:r` only
+    /// removes the rules marked as the folder's, and in some folders (such as
+    /// the build server's temporary one) new files get them without that mark.
+    /// `/reset` marks them.
+    #[cfg(windows)]
+    fn only(p: &Path, rule: &str) {
+        icacls(p, &["/reset"]);
+        icacls(p, &["/inheritance:r", "/grant:r", rule]);
+        assert_eq!(rules(p).len(), 1, "{:?}", rules(p));
+    }
+
     #[cfg(windows)]
     #[test]
     fn rules_attributes_and_streams_are_kept() {
@@ -1275,15 +1286,15 @@ mod tests {
         let d = Dir::new("rules");
         let stream = |p: &Path| PathBuf::from(format!("{}:note", p.display()));
         // The folder's rules alone, one more (Guests may read), and only its own.
-        let cases: [&[&str]; 3] = [&[], &["/grant", "*S-1-5-32-546:(R)"], &["/inheritance:r", "/grant:r", "*S-1-1-0:(M)"]];
-        for (k, args) in cases.iter().enumerate() {
+        let cases: [&dyn Fn(&Path); 3] = [&|_| {}, &|p| drop(icacls(p, &["/grant", "*S-1-5-32-546:(R)"])), &|p| only(p, "*S-1-1-0:(M)")];
+        for (k, change) in cases.iter().enumerate() {
             let p = d.file(&format!("{k}.md"), "old text");
             if let Err(e) = std::fs::write(stream(&p), "blue") {
                 return not_tested(&format!("alternate streams on Windows: {e}"));
             }
             let plain = rules(&p);
-            if !args.is_empty() {
-                icacls(&p, args);
+            change(&p);
+            if k > 0 {
                 assert_ne!(rules(&p), plain);
             }
             // Hidden, which mustn't stop a save either.
@@ -1442,7 +1453,8 @@ mod tests {
         let d = Dir::new("no-delete");
         let p = d.file("a.md", "old");
         // Everyone may read and write here, but not delete.
-        icacls(&d.0, &["/inheritance:r", "/grant:r", "*S-1-1-0:(OI)(CI)(RX,W)"]);
+        only(&d.0, "*S-1-1-0:(OI)(CI)(RX,W)");
+        assert_eq!(rules(&p).len(), 1, "{:?}", rules(&p));
         let r = write_with(&p, b"new", |_, _| panic!("can't be replaced"));
         let names = d.names();
         icacls(&d.0, &["/reset", "/T"]);
@@ -1580,7 +1592,7 @@ mod tests {
             #[cfg(unix)]
             set_mode(&p, 0o600);
             #[cfg(windows)]
-            icacls(&p, &["/inheritance:r", "/grant:r", "*S-1-1-0:(M)"]);
+            only(&p, "*S-1-1-0:(M)");
             #[cfg(windows)]
             let before = rules(&p);
             let r = std::thread::scope(|s| {
