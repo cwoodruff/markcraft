@@ -163,6 +163,12 @@ What that does, and the manual way, on each system:
    the version (e.g. `v1.1.0`), about 15 minutes after the tests finish.
    (Or run **Build installers** by hand, as in part 2.)
 
+   On each system the test that times 20 equations runs by itself, after all the
+   others: beside them it would measure how busy the machine is, not the math.
+   Both parts must pass, with one exception for now: on Windows the timing test is
+   still too slow, so there it only leaves a warning on the run. (`cargo test` on
+   your own computer runs everything together.)
+
    **If a test fails, nothing is built or published.** Open the **Actions** tab
    and click the run with the red cross to see which test failed. Fix it, then
    release again with a new version number.
