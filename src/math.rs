@@ -379,6 +379,7 @@ impl Engine {
             .map_err(|e| e.to_string())?;
         let code = gunzip(include_bytes!("../vendor/mathjax/mathjax.js.gz")).map_err(|e| e.to_string())?;
         js.eval(Source::from_bytes(&code)).map_err(|e| format!("MathJax couldn't start: {e}"))?;
+        roomier_heap();
         let render = js
             .global_object()
             .get(js_string!("__mc_render"), &mut js)
@@ -402,6 +403,17 @@ impl Engine {
         }
         Err("The equation couldn't be drawn.".into())
     }
+}
+
+/// Lets a few megabytes more garbage build up between Boa's collections.
+/// Each one walks all of MathJax, and Boa runs them so often that they took
+/// about a tenth of the time to typeset an equation. Boa has no setting for this, but
+/// it raises its limit, for good, when it finds a lot in use: so hold some
+/// memory for a moment, then let it go.
+fn roomier_heap() {
+    const MB: usize = 4;
+    let hold: Vec<_> = (0..MB * 4).map(|_| boa_engine::gc::Gc::new([0u128; (256 << 10) / 16])).collect();
+    drop(hold);
 }
 
 /// `__mc_font_file(name)` for the JavaScript side: one of the font's glyph files.
@@ -706,6 +718,36 @@ mod tests {
         let (start, first, twenty) = timing.unwrap().join().unwrap();
         eprintln!("MathJax start {start:?}, first equation {first:?}, 20 more inline equations {twenty:?}");
         assert!(twenty.as_secs_f32() < 0.5, "{twenty:?}");
+    }
+
+    /// vendor/mathjax/build/faster.mjs rewrites parts of MathJax to run quicker.
+    /// These are hashes of the SVG that MathJax drew before it did; a new
+    /// MathJax version may change them, faster.mjs may not.
+    #[test]
+    fn faster_mathjax_draws_the_same() {
+        let cases: &[(&str, bool, u64)] = &[
+            (r#"x_{1}^2 + \alpha_1 = \frac{1}{y+1} \le \sqrt{n_1}"#, false, 0x6665edc8fa17f97d),
+            (r#"\sum_{i=1}^{n} i = \frac{n(n+1)}{2}"#, true, 0x580acb33490a0845),
+            (r#"\begin{pmatrix} a & b \\ c & d \end{pmatrix}"#, true, 0x22c0f2258edb7780),
+            (r#"\begin{align} a &= b + c \\ d &= e \tag{2} \end{align}"#, true, 0x46ba49811d0de518),
+            (r#"\text{if } x > 0 \text{ and "y" < 1 \& so } \mathbb{R}, \mathcal{L}"#, false, 0x4bdb9d200bb7ea7d),
+            (r#"\left( \frac{a}{b} \right) \left[ \int_0^\infty e^{-x^2}\,dx \right]"#, true, 0x489f4e19f376859f),
+            (r#"\boldsymbol{v} + \color{red}{x} + \cancel{y} + \ce{H2O}"#, false, 0x39cd7c09bf8cd81f),
+            (r#"\newcommand{\twice}[1]{#1 + #1} \twice{q} \bbox[yellow,5px]{y}"#, false, 0x28d7ad97d4c0256),
+            (r#"\twice{z} \xrightarrow{f} \overbrace{a+b}^{n} \hat{x} \operatorname{argmax}_\theta"#, false, 0x93bb3e29e8ba4520),
+            (r#"|x| = \begin{cases} x & x \ge 0 \\ -x & x < 0 \end{cases}"#, true, 0xb517311d76a056b8),
+            (r#"\begin{array}{c|c} a & b \\ \hline c & d \end{array} \href{https://example.com/?a=1&b=2}{x} \verb|a<b|"#, false, 0x5b60eae20b3a694d),
+        ];
+        let drawn = std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let mut engine = Engine::new().unwrap();
+            cases.iter().map(|(tex, display, _)| engine.render(tex, *display)).collect::<Vec<_>>()
+        });
+        for ((tex, display, want), got) in cases.iter().zip(drawn.unwrap().join().unwrap()) {
+            let svg = got.unwrap_or_else(|e| panic!("{tex}: {e}"));
+            // FNV-1a
+            let hash = svg.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+            assert_eq!(hash, *want, "{tex} (display: {display}) hashes to {hash:#x}:\n{svg}");
+        }
     }
 
     #[test]
