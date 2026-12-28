@@ -1683,7 +1683,7 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
                 ui.horizontal(|ui| {
                     ui.add_space(18.0);
                     if ui.add(secondary("Start Ollama", &p)).clicked() {
-                        let _ = std::process::Command::new(prog)
+                        let _ = agent::quiet(&prog)
                             .arg("serve")
                             .env("PATH", agent::shell_path())
                             .stdin(std::process::Stdio::null())

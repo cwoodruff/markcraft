@@ -131,8 +131,10 @@ pub fn program() -> Option<&'static PathBuf> {
     .as_ref()
 }
 
+/// Reads something from git. This also runs by itself every few seconds while
+/// a document is open.
 fn git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let out = Command::new(program()?)
+    let out = crate::agent::quiet(program()?)
         .arg("-C")
         .arg(dir)
         .args(["-c", "core.quotepath=off", "--no-optional-locks"])
@@ -326,7 +328,11 @@ pub fn parse_changes(root: &Path, out: &[u8]) -> Vec<Change> {
 /// Runs git for an action; the error is git's own message.
 fn run(root: &Path, args: &[&str]) -> Result<String, String> {
     let prog = program().ok_or("Git isn't installed on this computer.")?;
-    let out = Command::new(prog)
+    // These may reach a remote or sign a commit, and then ask for a password in
+    // their console window (ssh does): without one they would wait unseen.
+    let may_ask = matches!(args.first(), Some(&("clone" | "commit" | "pull" | "push" | "restore" | "switch")));
+    let mut cmd = if may_ask { Command::new(prog) } else { crate::agent::quiet(prog) };
+    let out = cmd
         .arg("-C")
         .arg(root)
         .args(["-c", "core.quotepath=off"])
@@ -694,6 +700,64 @@ mod tests {
         assert_eq!(repo.branch, "main");
         assert_eq!(repo.changes.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A console window would take the letters being typed. MarkCraft has no
+    /// console of its own, and neither has this test's second process; the
+    /// third one, which git starts, says whether git was given a window.
+    /// Fetching from a remote keeps its window: ssh asks for a password there.
+    #[cfg(windows)]
+    #[test]
+    fn only_git_that_may_ask_has_a_window() {
+        use std::os::windows::process::CommandExt;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetConsoleWindow() -> *mut std::ffi::c_void;
+        }
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn IsWindowVisible(window: *mut std::ffi::c_void) -> i32;
+        }
+        const DETACHED_PROCESS: u32 = 0x8;
+        const STEP: &str = "MARKCRAFT_TEST_GIT_WINDOW";
+        let me = std::env::current_exe().unwrap();
+        let args = ["--exact", "git::tests::only_git_that_may_ask_has_a_window", "--nocapture"];
+        match std::env::var(STEP).as_deref() {
+            Err(_) => {
+                if program().is_none() {
+                    assert!(std::env::var_os("CI").is_none(), "git is needed for this test");
+                    eprintln!("NOT TESTED: git isn't installed");
+                    return;
+                }
+                let out = Command::new(&me).args(args).env(STEP, "app").env("GIT_SSH_VARIANT", "simple").creation_flags(DETACHED_PROCESS).output().unwrap();
+                let said = String::from_utf8_lossy(&out.stdout);
+                assert!(said.contains("console window: "), "git didn't run the check: {said}{}", String::from_utf8_lossy(&out.stderr));
+                assert!(said.contains("reading: console window: hidden"), "git opened a window: {said}");
+                assert!(said.contains("cloning: console window: shown"), "ssh couldn't ask for a password: {said}");
+            }
+            Ok("app") => {
+                let probe = format!("{STEP}=git '{}' {}", me.display().to_string().replace('\\', "/"), args.join(" "));
+                let alias = format!("alias.probe=!{probe}");
+                let out = git(&std::env::temp_dir(), &["-c", &alias, "probe"]).expect("git runs the check");
+                let line = |s: &str| s.lines().find_map(|l| l.find("console window: ").map(|i| l[i..].to_string())).unwrap_or_else(|| s.to_string());
+                println!("reading: {}", line(&String::from_utf8_lossy(&out)));
+                // Its "ssh" is the check, so this clone always fails.
+                let to = std::env::temp_dir().join(format!("markcraft-window-{}", std::process::id()));
+                std::fs::create_dir_all(&to).unwrap();
+                // SAFETY: this process runs only this test.
+                unsafe { std::env::set_var("GIT_SSH_COMMAND", &probe) };
+                let e = clone("ssh://example.invalid/a.git", &to).unwrap_err();
+                let _ = std::fs::remove_dir_all(&to);
+                println!("cloning: {}", line(&e));
+            }
+            Ok(_) => {
+                // SAFETY: both take no pointers but the window just returned, which may be null.
+                let shown = unsafe { IsWindowVisible(GetConsoleWindow()) } != 0;
+                let said = format!("console window: {}", if shown { "shown" } else { "hidden" });
+                println!("{said}");
+                eprintln!("{said}");
+            }
+        }
     }
 
     #[test]

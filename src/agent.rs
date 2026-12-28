@@ -334,6 +334,22 @@ pub fn shell_path() -> &'static str {
     })
 }
 
+/// A program that works out of sight. Windows would otherwise give a
+/// command-line program a console window of its own, and that window takes the
+/// letters being typed until the program ends. A question the program asks in
+/// its console can't be seen.
+pub fn quiet(program: &std::path::Path) -> Command {
+    #[allow(unused_mut)]
+    let mut c = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        c.creation_flags(CREATE_NO_WINDOW);
+    }
+    c
+}
+
 /// The full path of a program, looked up on [`shell_path`].
 pub fn find_program(name: &str) -> Option<PathBuf> {
     let p = PathBuf::from(name);
@@ -360,7 +376,7 @@ fn acp_run(def: AgentDef, cwd: PathBuf, doc: DocInfo, rx: Receiver<Cmd>, w: Wake
         return;
     };
     w.status(false, format!("Starting {}…", def.name));
-    let mut child = match Command::new(&prog)
+    let mut child = match quiet(&prog)
         .args(&def.args)
         .current_dir(&cwd)
         .env("PATH", shell_path())
