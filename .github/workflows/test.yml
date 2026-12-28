@@ -1,0 +1,95 @@
+# Runs MarkCraft's tests on macOS, Windows and Linux.
+#
+# It runs by itself for every push to a branch and every pull request. The
+# "Build installers" workflow also calls it, so installers are only built, and a
+# release only published, when the tests pass for that same commit (one exception,
+# on Windows: see the timing test below).
+name: Tests
+
+on:
+  push:
+    # Branches only: for a tag, "Build installers" runs these tests itself.
+    branches: ["**"]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+# A newer push to a branch or pull request replaces the run in progress. Runs on
+# main, for a tag or started by hand each get their own group: never cancelled.
+concurrency:
+  group: >-
+    tests-${{ github.ref != 'refs/heads/main'
+    && !startsWith(github.ref, 'refs/tags/')
+    && github.event_name != 'workflow_dispatch'
+    && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      # Let every system finish, so one run shows all the failures.
+      fail-fast: false
+      matrix:
+        # The same systems the installers are built on.
+        os: [macos-15, windows-latest, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      # Smaller builds and caches; failures still show line numbers.
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      # Measures time, so it runs by itself: with the other tests beside it, it
+      # takes about 60% longer on Windows and measures the busy machine instead.
+      TIMING_TEST: math::tests::twenty_inline_equations_are_quick
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: System libraries (Linux)
+        if: runner.os == 'Linux'
+        # The installer build's libraries, plus the fonts PDF export needs.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libgtk-3-dev libxkbcommon-dev libwayland-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libssl-dev \
+            fonts-liberation
+      # Without a git identity, the test that commits to a real repository stops early.
+      - name: Git identity for the tests
+        run: |
+          git config --global user.name "MarkCraft tests"
+          git config --global user.email "tests@example.invalid"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # Other branches and tags reuse main's cache, to stay within GitHub's limit.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # `--exact` leaves out only the test with exactly that name.
+      - name: Run the tests, except the timing test
+        id: others
+        run: cargo test --locked -- --exact --skip ${{ env.TIMING_TEST }}
+      # Also when a test above failed, to see both results. Either one fails the job,
+      # except this one on Windows, where it's still too slow: the user accepted that
+      # for 1.2.4 on 2026-12-28. Remove `continue-on-error` and the warning below when
+      # the next speedup is in.
+      - name: Run the timing test alone
+        id: timing
+        if: ${{ !cancelled() && steps.others.outcome != 'skipped' }}
+        continue-on-error: ${{ runner.os == 'Windows' }}
+        # bash stops at the first failure here, also inside a pipe.
+        shell: bash
+        run: |
+          cargo test --locked -- --exact "$TIMING_TEST" --show-output | tee "$RUNNER_TEMP/timing.txt"
+          # Cargo is content with no tests at all, so a renamed, removed or ignored one has to fail here.
+          if ! grep -q '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/timing.txt"; then
+            echo "::error::$TIMING_TEST didn't run. If it was renamed, change TIMING_TEST in .github/workflows/test.yml too."
+            exit 1
+          fi
+      - name: Warn that the timing test failed (Windows)
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.timing.outcome == 'failure' }}
+        shell: bash
+        run: |
+          time=$(grep -o '20 more inline equations .*' "$RUNNER_TEMP/timing.txt" || echo "no time measured")
+          echo "::warning title=Timing test failed on Windows::$TIMING_TEST failed ($time). Accepted for 1.2.4, so it doesn't fail this job."

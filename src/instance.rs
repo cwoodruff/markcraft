@@ -107,12 +107,23 @@ pub fn start(files: &[PathBuf], ctx_slot: std::sync::Arc<std::sync::OnceLock<egu
 mod tests {
     use super::*;
 
+    /// For a test that can't run here. That's a failure on the build server
+    /// (which sets CI), and elsewhere a note that the test runner doesn't hide.
+    fn not_tested(why: &str) {
+        assert!(std::env::var_os("CI").is_none(), "NOT TESTED: {why}");
+        let _ = writeln!(std::io::stderr(), "\nNOT TESTED: {why}");
+    }
+
     #[test]
     fn a_second_copy_hands_its_files_to_the_first() {
         // Another test run (or MarkCraft itself) may hold the port: then there's nothing to check.
         let slot = std::sync::Arc::new(std::sync::OnceLock::new());
-        let Some(rx) = listen(slot) else { return };
-        let files = vec![PathBuf::from("/tmp/one.md"), PathBuf::from("/tmp/two words.md")];
+        let Some(rx) = listen(slot) else {
+            return not_tested(&format!("handing files to a running MarkCraft: couldn't listen on port {PORT}"));
+        };
+        // Full paths on every system ("/tmp/one.md" has no drive letter, so Windows would add one).
+        let dir = std::env::temp_dir();
+        let files = vec![dir.join("one.md"), dir.join("two words.md")];
         assert!(forward(&files));
         let got: Vec<PathBuf> = (0..2).map(|_| rx.recv_timeout(Duration::from_secs(2)).unwrap()).collect();
         assert_eq!(got, files);

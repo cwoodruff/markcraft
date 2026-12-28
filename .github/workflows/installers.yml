@@ -5,6 +5,9 @@
 #
 # Run it from the repository's Actions tab ("Build installers" > "Run workflow"),
 # or push a tag such as v1.0.0 to also publish them as a GitHub Release.
+#
+# The tests (test.yml) run first, on the same commit. If any fail, nothing is
+# built or published.
 name: Build installers
 
 on:
@@ -16,7 +19,13 @@ permissions:
   contents: write
 
 jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+    permissions:
+      contents: read
+
   macos:
+    needs: test
     runs-on: macos-15
     env:
       # Keeps target/ smaller: no incremental cache, no debug info in release.
@@ -108,6 +117,7 @@ jobs:
           path: dist/*.dmg
 
   windows:
+    needs: test
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -128,6 +138,7 @@ jobs:
           path: dist/*.exe
 
   linux:
+    needs: test
     # An older Ubuntu so the build also runs on older Linux laptops.
     runs-on: ubuntu-22.04
     steps:
@@ -156,7 +167,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [macos, windows, linux]
+    needs: [test, macos, windows, linux]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

@@ -2,7 +2,8 @@
 //
 //   cd vendor/mathjax/build && npm ci && node build.mjs && rm -rf node_modules
 //
-// mathjax.js.gz: entry.js and MathJax bundled into one plain script, gzipped.
+// mathjax.js.gz: entry.js and MathJax bundled into one plain script (with
+// faster.mjs's edits, which make it quicker in Boa), gzipped.
 // fonts.bin: the MathJax New Computer Modern font's on-demand glyph files
 // (\mathbb, \mathcal, arrows, ...), turned into plain scripts that call
 // globalThis.__mc_font.dynamicSetup, each one gzipped. Layout, repeated:
@@ -10,13 +11,15 @@
 import * as esbuild from 'esbuild';
 import fs from 'node:fs';
 import zlib from 'node:zlib';
+import {faster, hoistRegexes} from './faster.mjs';
 
 const out = '..';
 const built = await esbuild.build({
   entryPoints: ['entry.js'], bundle: true, format: 'iife', target: 'es2020',
   minify: true, legalComments: 'none', write: false,
+  plugins: [faster],
 });
-const main = built.outputFiles[0].contents;
+const main = Buffer.from(hoistRegexes(built.outputFiles[0].text));
 fs.writeFileSync(`${out}/mathjax.js.gz`, zlib.gzipSync(main, {level: 9}));
 
 const dir = 'node_modules/@mathjax/mathjax-newcm-font/mjs/svg/dynamic';

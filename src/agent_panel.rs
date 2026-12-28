@@ -6,7 +6,8 @@
 use crate::agent::{self, Choice, DiffLine, Ev, Kind, Scope};
 use crate::App;
 use eframe::egui::{self, Align, Color32, CornerRadius, FontId, Key, Layout, RichText, Stroke, Vec2};
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -49,6 +50,136 @@ pub struct Panel {
     pub(crate) drafting_commit: bool,
     /// The name box just opened (focus it and select the name).
     rename_fresh: bool,
+    /// The documents the shown session works on.
+    aim: Aim,
+    /// Texts the assistant replaced in background tabs (by draft id), so that
+    /// the change can be undone once the tab is in front.
+    pub(crate) undo: Vec<(u64, String)>,
+}
+
+/// Which documents a session's changes are for. A document is known by its
+/// draft id, which stays with it when its tab moves, when it's saved under
+/// another name, and before it has a file. Ids aren't used again, so one that
+/// no tab has any more was closed.
+#[derive(Default)]
+struct Aim {
+    /// The document the last message was about.
+    turn: u64,
+    /// The one an ACP connection reads and writes through the app: the path
+    /// it was given, and the document.
+    conn: (PathBuf, u64),
+    /// Each document's text as the agent last saw or changed it.
+    seen: HashMap<u64, String>,
+    /// Each document's text as this connection's agent has it for certain
+    /// (see [`drops_words`]): what the file had when it was asked, a text it
+    /// was given in full, or the text it last put in itself.
+    knows: HashMap<u64, String>,
+    /// What `knows` had before the last message, until the agent reads or
+    /// writes the whole text (see [`from_earlier`]).
+    knew: HashMap<u64, String>,
+    /// The proposed changes, by their place in `items`.
+    edits: HashMap<usize, Made>,
+}
+
+/// What a proposed change was made for.
+#[derive(Clone, Default)]
+struct Made {
+    /// The document.
+    doc: u64,
+    /// Its text the change was compared with.
+    base: String,
+    /// The change drops words of the person's (see [`drops_words`]).
+    drops: bool,
+    /// It changes one passage of the live text (see [`Ev::EditDoc`]).
+    passage: bool,
+    /// The document was saved since: the file no longer has this change.
+    saved_since: bool,
+}
+
+/// Whether putting in `new` could drop words the person wrote that the agent
+/// hasn't seen. `known` is the text the agent has for certain, `now` the
+/// document's. When the person only added something in one place since, and
+/// it's still in `new` next to the same word, nothing is lost. When unsure, yes.
+///
+/// Known limits:
+/// - MarkCraft can't see an agent read the file on disk. One that was given
+///   the whole text here and then works from an older file anyway isn't noticed.
+/// - A short word can be mistaken for the same word elsewhere, when the word
+///   next to it is the same too.
+/// - Words added in several places always ask, even when all are kept.
+fn drops_words(known: Option<&str>, now: &str, new: &str) -> bool {
+    let plain = |t: &str| t.replace("\r\n", "\n");
+    let (now, new) = (plain(now), plain(new));
+    if now == new {
+        return false;
+    }
+    let Some(known) = known.map(plain) else { return true };
+    if known == now {
+        return false;
+    }
+    // What was added: all that's between the parts both texts have.
+    let from: usize = now.chars().zip(known.chars()).take_while(|(a, b)| a == b).map(|(a, _)| a.len_utf8()).sum();
+    let after: usize = now[from..].chars().rev().zip(known[from..].chars().rev()).take_while(|(a, b)| a == b).map(|(a, _)| a.len_utf8()).sum();
+    let added = &now[from..now.len() - after];
+    if from + after < known.len() {
+        return true;
+    }
+    if added.trim().is_empty() {
+        // Blank lines, or a space at the end of a line, are no words. Other
+        // spaces can matter: indentation, or two that break a line.
+        let lines = |t: &str| -> Vec<String> {
+            let line = |l: &str| l.strip_suffix(' ').filter(|l| !l.ends_with(' ')).unwrap_or(l).to_string();
+            t.lines().filter(|l| !l.trim().is_empty()).map(line).collect()
+        };
+        return lines(&known) != lines(&now);
+    }
+    // In whole words, and with the word before or after.
+    let word_start = |t: &str| t.rfind(char::is_whitespace).map_or(0, |i| i + t[i..].chars().next().map_or(0, char::len_utf8));
+    let word_end = |t: &str| t.find(char::is_whitespace).unwrap_or(t.len());
+    let start = word_start(&now[..from + added.len() - added.trim_start().len()]);
+    let end = from + added.trim_end().len();
+    let end = end + word_end(&now[end..]);
+    let (before, rest) = (now[..start].trim_end(), now[end..].trim_start());
+    // Where a text has these words (not as part of longer ones).
+    let places = |t: &str, words: &str| -> Vec<usize> {
+        let alone = |a: Option<char>, b: Option<char>| !(a.is_some_and(char::is_alphanumeric) && b.is_some_and(char::is_alphanumeric));
+        t.match_indices(words)
+            .map(|(i, _)| i)
+            .filter(|&i| alone(t[..i].chars().next_back(), words.chars().next()) && alone(words.chars().next_back(), t[i + words.len()..].chars().next()))
+            .collect()
+    };
+    let kept = |words: &str| places(&new, words).len() >= places(&now, words).len();
+    let words = &now[start..end];
+    let with_before = if before.is_empty() { places(new.trim_start(), words).first() == Some(&0) } else { kept(&now[word_start(before)..end]) };
+    let with_after = if rest.is_empty() {
+        let t = new.trim_end();
+        places(t, words).last().is_some_and(|i| i + words.len() == t.len())
+    } else {
+        kept(&now[start..now.len() - rest.len() + word_end(rest)])
+    };
+    !(with_before || with_after)
+}
+
+/// Whether `new` looks made from what the agent remembers of an earlier
+/// message (`knew`) rather than from `now`: it has none of the words added
+/// since, and every line taken out since is back. (It looks the same when the
+/// person asked for just that, so then the change waits too.)
+fn from_earlier(knew: &str, now: &str, new: &str) -> bool {
+    fn count<'a>(parts: impl Iterator<Item = &'a str>) -> HashMap<&'a str, usize> {
+        let mut n = HashMap::new();
+        for p in parts.filter(|p| !p.is_empty()) {
+            *n.entry(p).or_default() += 1;
+        }
+        n
+    }
+    let words = |t| count(str::split(t, |c: char| !c.is_alphanumeric()));
+    let lines = |t| count(str::lines(t).map(str::trim));
+    let of = |n: &HashMap<&str, usize>, p: &str| n.get(p).copied().unwrap_or(0);
+    let (w0, w1, w2) = (words(knew), words(now), words(new));
+    let (l0, l1, l2) = (lines(knew), lines(now), lines(new));
+    let mut added = w1.iter().filter(|(w, n)| **n > of(&w0, w)).peekable();
+    let mut gone = l0.iter().filter(|(l, n)| **n > of(&l1, l)).peekable();
+    now != new && (added.peek().is_some() || gone.peek().is_some()) && added.all(|(w, _)| of(&w2, w) <= of(&w0, w)) && gone.all(|(l, n)| of(&l2, l) >= *n)
 }
 
 /// One conversation with an agent, kept while another is shown. Sessions in
@@ -67,6 +198,7 @@ struct Session {
     busy: bool,
     watch: Option<Watch>,
     retry_at: Option<Instant>,
+    aim: Aim,
 }
 
 const NEW_SESSION: &str = "New session";
@@ -86,6 +218,7 @@ impl Panel {
             busy: std::mem::take(&mut self.busy),
             watch: self.watch.take(),
             retry_at: self.retry_at.take(),
+            aim: std::mem::take(&mut self.aim),
         }
     }
 
@@ -102,6 +235,24 @@ impl Panel {
         self.busy = s.busy;
         self.watch = s.watch;
         self.retry_at = s.retry_at;
+        self.aim = s.aim;
+    }
+
+    /// MarkCraft saved a document: `path` has `text` now. That's what a later
+    /// Reject puts back, and what an agent's own change is told apart from.
+    pub(crate) fn saved(&mut self, path: &Path, text: &str) {
+        let shown = (&mut self.watch, &self.items, &mut self.aim);
+        for (watch, items, aim) in self.sessions.iter_mut().map(|s| (&mut s.watch, &s.items, &mut s.aim)).chain([shown]) {
+            if let Some(w) = watch.as_mut().filter(|w| agent::same_file(&w.path, path)) {
+                w.text = text.to_string();
+                w.modified = None; // look again: the agent may write right after
+            }
+            for (k, m) in &mut aim.edits {
+                if matches!(items.get(*k), Some(Item::Edit(Edit { disk_before: Some((p, _)), .. })) if agent::same_file(p, path)) {
+                    m.saved_since = true;
+                }
+            }
+        }
     }
 
     /// Shows session `k` (keeping the current one in its slot).
@@ -207,7 +358,7 @@ impl Panel {
         if let Some(d) = path.parent() {
             let _ = std::fs::create_dir_all(d);
         }
-        let _ = std::fs::write(path, serde_json::to_string_pretty(&v).unwrap_or_default());
+        let _ = crate::safe_write::write_if_changed(&path, serde_json::to_string_pretty(&v).unwrap_or_default());
     }
 
     /// The sessions saved last time (their agents start fresh).
@@ -271,6 +422,8 @@ fn sessions_path() -> Option<PathBuf> {
 
 struct Watch {
     path: PathBuf,
+    /// The document it belongs to (see [`Aim`]).
+    doc: u64,
     modified: Option<SystemTime>,
     text: String,
     checked: Instant,
@@ -348,6 +501,8 @@ impl Default for Panel {
             prompt_once: None,
             drafting_commit: false,
             rename_fresh: false,
+            aim: Aim::default(),
+            undo: Vec::new(),
         };
         p.load_sessions();
         p
@@ -355,6 +510,8 @@ impl Default for Panel {
 }
 
 const REJECTED: &str = "The person rejected this change.";
+const STOPPED: &str = "The person stopped this before the change was accepted, so nothing was changed.";
+const ACCEPT_REPLACES: &str = "Accept replaces your text with the assistant's version. Reject keeps your text.";
 
 impl App {
     /// Shows or hides the panel.
@@ -364,9 +521,121 @@ impl App {
     }
 
     /// Where the agent sees the document: its file, or (not saved yet) a
-    /// working copy in the temporary folder.
-    fn agent_doc_path(&self) -> PathBuf {
-        self.path.clone().unwrap_or_else(|| std::env::temp_dir().join("MarkCraft").join(format!("{}.md", self.doc_name().trim_end_matches(".md"))))
+    /// working copy of its own in the temporary folder.
+    fn agent_doc_path(&mut self) -> PathBuf {
+        let id = self.agent_front_id();
+        let copy = || std::env::temp_dir().join("MarkCraft").join(format!("{id:016x}")).join(format!("{}.md", self.doc_name().trim_end_matches(".md")));
+        self.path.clone().unwrap_or_else(copy)
+    }
+
+    /// The draft id of the document in front (see [`Aim`]).
+    pub(crate) fn agent_front_id(&mut self) -> u64 {
+        if self.draft_id == 0 {
+            self.draft_id = crate::extras::new_draft_id();
+        }
+        self.draft_id
+    }
+
+    /// The tab of document `id`, if it's still open.
+    pub(crate) fn agent_tab(&self, id: u64) -> Option<usize> {
+        (0..self.docs.len()).find(|&i| id != 0 && id == if i == self.active { self.draft_id } else { self.docs[i].draft_id })
+    }
+
+    /// Document `id`'s text and file, if it's still open.
+    fn agent_doc(&self, id: u64) -> Option<(&str, Option<&Path>)> {
+        self.agent_tab(id).map(|i| if i == self.active { (self.text.as_str(), self.path.as_deref()) } else { (self.docs[i].text.as_str(), self.docs[i].path.as_deref()) })
+    }
+
+    /// The document the agent's requests to read or write are about.
+    fn agent_aim(&self) -> u64 {
+        match &self.agent.conn {
+            Some(c) if c.def.kind == Kind::Acp => self.agent.aim.conn.1,
+            _ => self.agent.aim.turn,
+        }
+    }
+
+    /// Changes document `id`, wherever its tab is, if it still has one of the
+    /// texts the change was made from. Otherwise nothing changes, and the
+    /// answer says why. `passage`: see [`Ev::EditDoc`].
+    fn agent_change(&mut self, ctx: &egui::Context, id: u64, from: &[&str], text: &str, passage: bool) -> Result<(), String> {
+        let Some(i) = self.agent_tab(id) else {
+            return Err("The document this change was made for has been closed, so nothing was changed.".into());
+        };
+        let now = if i == self.active { &self.text } else { &self.docs[i].text };
+        if now != text && !from.contains(&now.as_str()) {
+            let name = if i == self.active { self.doc_name() } else { self.docs[i].title() };
+            return Err(format!("“{name}” has been edited since the assistant read it, so this change no longer fits and nothing was changed."));
+        }
+        // The agent has the new text only if it had the rest of the old one.
+        let now = now.clone();
+        let aim = &mut self.agent.aim;
+        for had in [&mut aim.seen, &mut aim.knows] {
+            if !passage || had.get(&id) == Some(&now) {
+                had.insert(id, text.to_string());
+            }
+        }
+        if !passage {
+            aim.knew.remove(&id);
+        }
+        self.change_tab(ctx, i, text.to_string());
+        Ok(())
+    }
+
+    /// Whether `text` could drop words the person wrote in document `id`.
+    fn agent_drops(&self, id: u64, text: &str) -> bool {
+        let aim = &self.agent.aim;
+        self.agent_doc(id).is_some_and(|(now, _)| {
+            drops_words(aim.knows.get(&id).map(String::as_str), now, text) || aim.knew.get(&id).is_some_and(|knew| from_earlier(knew, now, text))
+        })
+    }
+
+    /// A message about document `id` goes out, and the agent can be counted on
+    /// to have `text` of it.
+    fn agent_told(&mut self, id: u64, text: String) {
+        let aim = &mut self.agent.aim;
+        if let Some(old) = aim.knows.insert(id, text).filter(|old| *old != aim.knows[&id]) {
+            aim.knew.insert(id, old);
+        }
+    }
+
+    /// What's said when an automatic change waits as a card after all.
+    fn agent_held_back(&self, id: u64) -> String {
+        let Some(i) = self.agent_tab(id) else { return String::new() };
+        let unsaved = if i == self.active { self.dirty() } else { self.docs[i].dirty() };
+        format!(
+            "“{}” has {} the assistant may not have seen, so its change wasn't put in automatically.",
+            self.tab_info(i).0,
+            if unsaved { "unsaved changes" } else { "changes" }
+        )
+    }
+
+    /// Replaces the text of tab `i`, in front or not; it can be undone there.
+    pub(crate) fn change_tab(&mut self, ctx: &egui::Context, i: usize, text: String) {
+        let front = i == self.active;
+        let (before, id) = if front { (self.text.clone(), self.draft_id) } else { (self.docs[i].text.clone(), self.docs[i].draft_id) };
+        if text == before {
+            return;
+        }
+        if !front {
+            self.docs[i].text = text;
+            self.agent.undo.push((id, before));
+            return;
+        }
+        if self.reset_editors {
+            // Just brought to the front: its text boxes are made afresh.
+            self.agent.undo.push((id, before.clone()));
+        }
+        // The text box notes its text for undo only now and then: make sure
+        // the last words typed are there.
+        for id in self.editor_ids() {
+            if let Some(mut st) = egui::text_edit::TextEditState::load(ctx, id) {
+                let mut undo = st.undoer();
+                undo.add_undo(&(st.cursor.char_range().unwrap_or_default(), before.clone()));
+                st.set_undoer(undo);
+                st.store(ctx, id);
+            }
+        }
+        self.agent_apply(ctx, text);
     }
 
     fn agent_cwd(&self) -> PathBuf {
@@ -391,10 +660,14 @@ impl App {
             return;
         }
         self.agent.conn = None;
+        self.agent_close_waiting();
+        self.agent.aim.knows.clear();
+        self.agent.aim.knew.clear();
         self.agent.models.clear();
         self.agent.connected = false;
         self.agent.status = format!("Starting {}…", def.name);
         let doc = agent::DocInfo { path: self.agent_doc_path() };
+        self.agent.aim.conn = (doc.path.clone(), self.agent_front_id());
         self.agent.conn = Some(agent::connect(&def, cwd, doc, ctx.clone()));
     }
 
@@ -505,6 +778,7 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
         let (what, part) = self.agent_context();
         self.agent.scope_once = None;
         let own_prompt = self.agent.prompt_once.take();
+        let whole = own_prompt.is_none() && what.starts_with("The whole document");
         let mut prompt = format!("{msg}\n\n---\nFrom MarkCraft: the open document is \"{}\" at {}.", self.doc_name(), path.display());
         if acp {
             prompt += " To change it, edit that file; MarkCraft shows the person your changes (it may have unsaved changes, so read it rather than relying on the copy on disk).";
@@ -520,10 +794,28 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
         self.agent.items.push(Item::User(msg));
         self.agent.input.clear();
         self.agent.save_sessions();
+        // What the agent changes from here on is for this document.
+        let doc = self.agent_front_id();
+        let aim = &mut self.agent.aim;
+        aim.turn = doc;
+        if agent::same_file(&aim.conn.0, &path) {
+            aim.conn.1 = doc;
+        }
+        aim.seen.insert(doc, self.text.clone());
+        if acp && aim.knows.get(&doc) != Some(&self.text) {
+            // It works from the file (or the working copy).
+            match std::fs::read_to_string(&path) {
+                Ok(t) => self.agent_told(doc, t.replace("\r\n", "\n")),
+                Err(_) => drop(aim.knows.remove(&doc)),
+            }
+        } else if !acp && whole {
+            // A local model can't read files: it has only what it's given.
+            self.agent_told(doc, self.text.clone());
+        }
         // Agents that write the file directly: notice what they change.
         self.agent.watch = acp.then(|| {
             let text = std::fs::read_to_string(&path).unwrap_or_default();
-            Watch { modified: std::fs::metadata(&path).and_then(|m| m.modified()).ok(), path: path.clone(), text, checked: Instant::now(), trusted: false }
+            Watch { modified: std::fs::metadata(&path).and_then(|m| m.modified()).ok(), path: path.clone(), doc, text, checked: Instant::now(), trusted: false }
         });
         if let Some(c) = &self.agent.conn {
             if c.tx.send(agent::Cmd::Prompt(prompt)).is_ok() {
@@ -558,10 +850,20 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
     fn agent_action(&mut self, ctx: &egui::Context, what: &str, arg: &str) -> Result<String, String> {
         match what {
             "save_document" => {
-                if self.path.is_none() {
+                let Some(i) = self.agent_tab(self.agent_aim()) else {
+                    return Err("The document has been closed.".into());
+                };
+                let front = i == self.active;
+                if if front { self.path.is_none() } else { self.docs[i].path.is_none() } {
                     return Err("The document hasn't been saved yet; the person has to choose where.".into());
                 }
-                if self.save() { Ok("Saved.".into()) } else { Err("Saving failed.".into()) }
+                if front {
+                    return if self.save() { Ok("Saved.".into()) } else { Err("Saving failed.".into()) };
+                }
+                self.write_tab(i).map(|_| "Saved.".into()).map_err(|e| {
+                    self.save_failed(i, &e);
+                    format!("Saving failed: {e}")
+                })
             }
             "open_file" => {
                 let p = PathBuf::from(arg);
@@ -569,6 +871,11 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
                     return Err(format!("There's no file at {arg}."));
                 }
                 self.open_file(ctx, &p);
+                // The agent goes on with the document it opened.
+                if self.path.as_ref().is_some_and(|q| agent::same_file(q, &p)) {
+                    self.agent.aim.turn = self.agent_front_id();
+                    self.agent.aim.seen.insert(self.agent.aim.turn, self.text.clone());
+                }
                 Ok(format!("Opened {arg}."))
             }
             _ => Err(format!("Unknown action {what}.")),
@@ -683,16 +990,57 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
                     items.push(Item::Ask(Ask { title, edit, diff, choices, answer: None, reply: Some(Reply::Agent(reply)) }));
                 }
             }
-            Ev::ReadDoc { reply } => {
-                let _ = reply.send(self.text.clone());
-            }
-            Ev::WriteDoc { text, approved, reply } => {
-                if approved || auto_edits {
-                    self.agent_apply(ctx, text);
-                    let _ = reply.send(Ok(()));
+            Ev::ReadDoc { .. } | Ev::ReadPart { .. } => {
+                let whole = matches!(e, Ev::ReadDoc { .. });
+                let (Ev::ReadDoc { reply } | Ev::ReadPart { reply }) = e else { return };
+                let id = self.agent_aim();
+                if let Some(text) = self.agent_doc(id).map(|d| d.0.to_string()) {
+                    if whole {
+                        self.agent.aim.seen.insert(id, text.clone());
+                        self.agent.aim.knows.insert(id, text.clone());
+                        self.agent.aim.knew.remove(&id);
+                    }
+                    let _ = reply.send(text);
+                } else if let Some(text) = std::fs::read_to_string(&self.agent.aim.conn.0).ok().filter(|_| id == self.agent.aim.conn.1) {
+                    // Closed: what its file has.
+                    let _ = reply.send(text);
                 } else {
-                    let lines = agent::diff(&self.text, &text);
+                    self.agent.items.push(Item::Error("The assistant wanted to read a document that has been closed.".into()));
+                }
+            }
+            Ev::WriteDoc { .. } | Ev::EditDoc { .. } => {
+                let (text, approved, passage, reply) = match e {
+                    Ev::WriteDoc { text, approved, reply } => (text, approved, None, reply),
+                    Ev::EditDoc { base, text, reply } => (text, false, Some(base), reply),
+                    _ => return,
+                };
+                let id = self.agent_aim();
+                let open = self.agent_doc(id).map(|d| d.0.to_string());
+                // The text it was made from. One passage of the live text
+                // keeps all the rest, whatever the agent has seen of it.
+                let drops = passage.is_none() && self.agent_drops(id, &text);
+                let passage_only = passage.is_some();
+                let seen = passage.or_else(|| self.agent.aim.seen.get(&id).cloned()).unwrap_or_default();
+                let auto = approved || auto_edits;
+                if let Some(base) = open.filter(|now| !auto || (drops && *now == seen)) {
+                    if self.agent.conn.as_ref().is_some_and(|c| c.cancel.load(std::sync::atomic::Ordering::Relaxed)) {
+                        // Stopped: nobody is asked any more.
+                        let _ = reply.send(Err(STOPPED.into()));
+                        return;
+                    }
+                    if auto {
+                        let say = format!("{} {ACCEPT_REPLACES}", self.agent_held_back(id));
+                        self.agent.items.push(Item::Error(say));
+                    }
+                    let lines = agent::diff(&base, &text);
+                    self.agent.aim.edits.insert(self.agent.items.len(), Made { doc: id, base, drops, passage: passage_only, saved_since: false });
                     self.agent.items.push(Item::Edit(Edit { lines, text, state: EditState::Waiting, reply: Some(reply), disk_before: None }));
+                } else {
+                    let r = self.agent_change(ctx, id, &[&seen], &text, passage_only);
+                    if let Err(why) = &r {
+                        self.agent.items.push(Item::Error(why.clone()));
+                    }
+                    let _ = reply.send(r);
                 }
             }
             Ev::Action { what, arg, reply } => {
@@ -734,15 +1082,33 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
                 self.agent.busy = false;
                 self.agent.drafting_commit = false;
                 items.push(Item::Error(e));
+                self.agent_watch_now(ctx);
                 self.agent.watch = None;
                 self.agent_close_waiting();
+                // The message may not have reached the agent.
+                self.agent.aim.knows.clear();
+                self.agent.aim.knew.clear();
             }
         }
+    }
+
+    /// Stops the turn. The agent may be waiting for an answer: it gets one.
+    fn agent_stop(&mut self) {
+        if let Some(c) = &self.agent.conn {
+            c.stop();
+        }
+        self.agent_close_waiting();
     }
 
     /// When a turn ends, questions it left open can't be answered any more.
     fn agent_close_waiting(&mut self) {
         for i in &mut self.agent.items {
+            if let Item::Edit(e) = i {
+                if let Some(r) = e.reply.take() {
+                    e.state = EditState::Rejected;
+                    let _ = r.send(Err(STOPPED.into()));
+                }
+            }
             if let Item::Ask(a) = i {
                 if a.reply.is_some() && a.answer.is_none() {
                     a.reply = None;
@@ -772,21 +1138,79 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
         }
         w.modified = modified;
         let Ok(now) = std::fs::read_to_string(&w.path) else { return };
-        if now == w.text || now == self.text {
-            w.text = now;
+        let before = std::mem::replace(&mut w.text, now.clone());
+        let (path, id, trusted) = (w.path.clone(), w.doc, w.trusted);
+        let open = self.agent_doc(id).map(|d| d.0.to_string());
+        if now == before || open.as_ref() == Some(&now) {
             return;
         }
-        let before = std::mem::replace(&mut w.text, now.clone());
-        let path = w.path.clone();
-        let saved_file = self.path.as_ref().is_some_and(|p| agent::same_file(p, &path));
-        if self.agent.settings.auto_edits || w.trusted {
-            self.agent_apply(ctx, now.clone());
-            if saved_file {
-                self.saved_text = now;
+        // Its version may lack what the document has besides, saved or not.
+        let drops = self.agent_drops(id, &now);
+        let mut say = self.agent_held_back(id);
+        // Until it's in the document, the document shows as unsaved.
+        self.agent_on_disk(id, &path, &now);
+        if self.agent.settings.auto_edits || trusted {
+            let Some(text) = &open else {
+                self.agent.items.push(Item::Error(format!(
+                    "The document this change was made for has been closed, so nothing was changed.\nThe assistant's version is in the file on disk:\n{}",
+                    path.display()
+                )));
+                return;
+            };
+            if !drops {
+                let _ = self.agent_change(ctx, id, &[text], &now, false);
+                return;
             }
+            if self.agent_doc(id).and_then(|d| d.1).is_some_and(|p| agent::same_file(p, &path)) {
+                // (Auto Save doesn't try a text again that it couldn't save.)
+                let auto_save = self.auto_save && self.agent_tab(id).is_some_and(|i| self.save_problem(i).is_none());
+                say += if auto_save { " The file has the assistant's version until Auto Save writes your text to it." } else { " The file has the assistant's version until you save yours." };
+            }
+            self.agent.items.push(Item::Error(format!("{say} {ACCEPT_REPLACES}")));
+        }
+        // (Its document closed: Reject can still put the file back.)
+        let base = open.unwrap_or_else(|| before.clone());
+        let lines = agent::diff(&base, &now);
+        self.agent.aim.edits.insert(self.agent.items.len(), Made { doc: id, base, drops, passage: false, saved_since: false });
+        self.agent.items.push(Item::Edit(Edit { lines, text: now, state: EditState::Waiting, reply: None, disk_before: Some((path, before)) }));
+    }
+
+    /// Whether Auto Save leaves the file of tab `i` alone for now: an agent is
+    /// at work on it, and its change waits as a card. Saving would undo that
+    /// change under the agent's hands. Only during its turn (a card nobody
+    /// decides mustn't turn Auto Save off), only while the document has the
+    /// text from before the change, and never when the person's words are at
+    /// stake.
+    pub(crate) fn agent_holds(&self, i: usize) -> bool {
+        let (id, text) = if i == self.active { (self.draft_id, &self.text) } else { (self.docs[i].draft_id, &self.docs[i].text) };
+        let Some(path) = self.agent_doc(id).and_then(|d| d.1) else { return false };
+        let a = &self.agent;
+        let shown = (&a.conn, a.connected, &a.status, &a.watch, &a.items, &a.aim);
+        let mut held = false;
+        for (conn, connected, status, watch, items, aim) in a.sessions.iter().map(|s| (&s.conn, s.connected, &s.status, &s.watch, &s.items, &s.aim)).chain([shown]) {
+            // The watch goes when the turn ends. After Stop, or when the
+            // connection was lost, that may never be heard.
+            let at_work = conn.as_ref().is_some_and(|c| !c.cancel.load(std::sync::atomic::Ordering::Relaxed))
+                && (connected || status.starts_with("Starting"))
+                && watch.as_ref().is_some_and(|w| w.doc == id && agent::same_file(&w.path, path));
+            for (k, m) in aim.edits.iter().filter(|(_, m)| m.doc == id && !m.saved_since) {
+                let Some(Item::Edit(Edit { state: EditState::Waiting, disk_before: Some((_, before)), .. })) = items.get(*k) else { continue };
+                if m.drops {
+                    return false;
+                }
+                // (`before`: an earlier change was accepted.)
+                held |= at_work && (m.base == *text || before == text);
+            }
+        }
+        held
+    }
+
+    /// The label of change `k`'s Accept button, and what to say above it.
+    fn agent_accept_label(&self, k: usize) -> (&'static str, Option<&'static str>) {
+        if self.agent.aim.edits.get(&k).is_some_and(|m| m.drops) {
+            ("Accept and Replace", Some("The document has changes (unsaved, or saved while the assistant worked) that the assistant's version may not have. Accepting replaces them; you can undo that until you leave the document's tab."))
         } else {
-            let lines = agent::diff(&self.text, &now);
-            self.agent.items.push(Item::Edit(Edit { lines, text: now, state: EditState::Waiting, reply: None, disk_before: Some((path, before)) }));
+            ("Accept", None)
         }
     }
 
@@ -795,30 +1219,98 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
         if e.state != EditState::Waiting {
             return;
         }
+        let (proposed, disk) = (e.text.clone(), e.disk_before.clone());
+        let made = self.agent.aim.edits.get(&k).cloned().unwrap_or_default();
+        let saved_since = made.saved_since;
+        // Accept: only in the document it was made for. If that can't be
+        // done, the change isn't accepted and can still be rejected.
+        if accept {
+            let Made { doc: id, base, passage, .. } = made;
+            let mut from = vec![base.as_str()];
+            from.extend(disk.as_ref().map(|d| d.1.as_str()));
+            if let Err(why) = self.agent_change(ctx, id, &from, &proposed, passage) {
+                let next = if disk.is_some() && !saved_since { "Choose Reject to put the file back as it was." } else { "Choose Reject to dismiss it." };
+                self.agent.items.push(Item::Error(format!("{why} {next}")));
+                return;
+            }
+            if let Some((path, _)) = &disk {
+                let now = std::fs::read_to_string(path).unwrap_or_else(|_| proposed.clone());
+                self.agent_on_disk(id, path, &now);
+            }
+        }
+        // Reject: put the file back as it was. Until that works, the change
+        // isn't rejected and can be decided again.
+        let mut put_back = disk.filter(|_| !accept);
+        // The file has something newer (or had, if it was saved since): that
+        // isn't overwritten.
+        if let Some((path, before)) = put_back.clone() {
+            let now = std::fs::read_to_string(&path).ok();
+            let newer = self.agent.items[k + 1..].iter().any(|i| matches!(i, Item::Edit(e) if e.state == EditState::Waiting && e.disk_before.as_ref().is_some_and(|d| d.0 == path)));
+            if newer && !saved_since && now.as_ref() != Some(&before) {
+                self.agent.items.push(Item::Error("The assistant changed the file again after this change. Reject the newer change first.".into()));
+                return;
+            }
+            if saved_since || now.as_ref().is_some_and(|now| *now != proposed && *now != before) {
+                // (Nothing to say when it has the document's own text.)
+                if now.as_deref() != self.agent_doc(made.doc).map(|d| d.0) {
+                    self.agent.items.push(Item::Error(format!("The file has been changed since, so it was left as it is:\n{}", path.display())));
+                }
+                put_back = None;
+            }
+        }
+        if let Some((path, before)) = put_back {
+            let put_back = crate::safe_write::write(&path, &before);
+            let on_disk = if put_back.is_ok() { before.clone() } else { std::fs::read_to_string(&path).unwrap_or(proposed) };
+            self.agent_file_has(&path, &on_disk);
+            if let Err(err) = put_back {
+                // Said here, so Auto Save doesn't try and say it again.
+                for i in 0..self.docs.len() {
+                    let p = if i == self.active { &self.path } else { &self.docs[i].path };
+                    if p.as_ref().is_some_and(|p| agent::same_file(p, &path)) {
+                        self.save_failed(i, &err);
+                    }
+                }
+                self.agent.items.push(Item::Error(format!(
+                    "Couldn't put the file back as it was, so the change isn't rejected yet:\n{}\n{err}\nYou can choose Reject again, or Accept to keep the change.",
+                    path.display()
+                )));
+                return;
+            }
+            if let Some(w) = self.agent.watch.as_mut().filter(|w| agent::same_file(&w.path, &path)) {
+                w.text = before;
+                w.modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+            }
+        }
+        let Some(Item::Edit(e)) = self.agent.items.get_mut(k) else { return };
         e.state = if accept { EditState::Accepted } else { EditState::Rejected };
-        let reply = e.reply.take();
-        let text = e.text.clone();
-        let disk = e.disk_before.clone();
-        if let Some(r) = reply {
+        if let Some(r) = e.reply.take() {
             let _ = r.send(if accept { Ok(()) } else { Err(REJECTED.into()) });
         }
-        match (accept, disk) {
-            (true, Some((path, _))) => {
-                self.agent_apply(ctx, text.clone());
-                if self.path.as_ref().is_some_and(|p| agent::same_file(p, &path)) {
-                    self.saved_text = text;
-                }
+    }
+
+    /// Notes that document `id`'s file has `text`, if `path` is its file.
+    fn agent_on_disk(&mut self, id: u64, path: &Path, text: &str) {
+        let Some(i) = self.agent_tab(id) else { return };
+        if self.agent_doc(id).and_then(|d| d.1).is_some_and(|p| agent::same_file(p, path)) {
+            if i == self.active {
+                self.saved_text = text.to_string();
+            } else {
+                self.docs[i].saved_text = text.to_string();
             }
-            (true, None) => self.agent_apply(ctx, text),
-            // Put the file back as it was.
-            (false, Some((path, before))) => {
-                let _ = std::fs::write(&path, &before);
-                if let Some(w) = self.agent.watch.as_mut() {
-                    w.text = before;
-                    w.modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-                }
+        }
+    }
+
+    /// Notes what a file has on disk now, so that the open document (in front
+    /// or in another tab) shows whether it has unsaved changes.
+    fn agent_file_has(&mut self, path: &Path, text: &str) {
+        let text = text.replace("\r\n", "\n");
+        if self.path.as_ref().is_some_and(|p| agent::same_file(p, path)) {
+            self.saved_text = text.clone();
+        }
+        for (i, d) in self.docs.iter_mut().enumerate() {
+            if i != self.active && d.path.as_ref().is_some_and(|p| agent::same_file(p, path)) {
+                d.saved_text = text.clone();
             }
-            (false, None) => {}
         }
     }
 
@@ -1205,8 +1697,12 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
                             ui.label(RichText::new(head).size(12.0).strong().color(p.heading));
                             diff_view(ui, &e.lines, &p);
                             if e.state == EditState::Waiting {
+                                let (accept, warning) = self.agent_accept_label(k);
+                                if let Some(w) = warning {
+                                    ui.add(egui::Label::new(RichText::new(w).size(12.0).color(p.text)).wrap());
+                                }
                                 ui.horizontal(|ui| {
-                                    if ui.add(primary("Accept", &p)).clicked() {
+                                    if ui.add(primary(accept, &p)).clicked() {
                                         decide_edit = Some((k, true));
                                     }
                                     if ui.add(secondary("Reject", &p)).clicked() {
@@ -1268,9 +1764,7 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
             self.agent_ask_decide(&ctx, k, &c);
         }
         if stop {
-            if let Some(c) = &self.agent.conn {
-                c.stop();
-            }
+            self.agent_stop();
         }
         if send {
             self.agent_send(&ctx);
@@ -1507,6 +2001,490 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_reject_that_cant_put_the_file_back_can_be_tried_again() {
+        let dir = std::env::temp_dir().join(format!("markcraft-reject-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = egui::Context::default();
+        // The document is in front, then in another tab.
+        for in_front in [true, false] {
+            let path = dir.join(format!("{in_front}.md"));
+            // The agent changed the file; the document still shows the old text.
+            std::fs::write(&path, "theirs\n").unwrap();
+            let mut app = App::for_test();
+            let doc = crate::Doc { text: "mine\n".into(), saved_text: "mine\n".into(), path: Some(path.clone()), cursor: 0, draft_id: 0 };
+            if in_front {
+                (app.text, app.saved_text, app.path) = (doc.text, doc.saved_text, doc.path);
+            } else {
+                app.docs.push(doc);
+            }
+            let unsaved = |app: &App| if in_front { app.dirty() } else { app.docs[1].dirty() };
+            app.agent.items = vec![Item::Edit(Edit {
+                lines: Vec::new(),
+                text: "theirs\n".into(),
+                state: EditState::Waiting,
+                reply: None,
+                disk_before: Some((path.clone(), "mine\n".into())),
+            })];
+            let waiting = |app: &App| matches!(&app.agent.items[0], Item::Edit(e) if e.state == EditState::Waiting);
+            crate::lock_file(&path, true);
+            app.agent_edit_decide(&ctx, 0, false);
+            crate::lock_file(&path, false);
+            assert!(waiting(&app), "not shown as rejected");
+            assert!(matches!(app.agent.items.last(), Some(Item::Error(t)) if t.contains(&*path.to_string_lossy())));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs\n");
+            assert!(unsaved(&app), "the file doesn't have the document's text");
+            // Tried again, it works.
+            app.agent_edit_decide(&ctx, 0, false);
+            assert!(matches!(&app.agent.items[0], Item::Edit(e) if e.state == EditState::Rejected));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine\n");
+            assert!(!unsaved(&app));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two documents with files, A in front and B in the other tab, and the
+    /// assistant asked about A. `acp`: an agent that writes A's file itself.
+    fn asked_about_a(name: &str, acp: bool, auto: bool) -> (PathBuf, egui::Context, App) {
+        let dir = std::env::temp_dir().join(format!("markcraft-aim-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let doc = |f: &str, text: &str| {
+            std::fs::write(dir.join(f), text).unwrap();
+            crate::Doc { text: text.into(), saved_text: text.into(), path: Some(dir.join(f)), cursor: 0, draft_id: 0 }
+        };
+        let ctx = egui::Context::default();
+        let mut app = App::for_test();
+        app.docs = vec![doc("a.md", "a\n"), doc("b.md", "bee\n")];
+        app.activate(0);
+        app.auto_save = true;
+        ask(&ctx, &mut app, acp, auto);
+        (dir, ctx, app)
+    }
+
+    /// Asks an assistant that isn't there about the document in front: the
+    /// tests answer for it.
+    fn ask(ctx: &egui::Context, app: &mut App, acp: bool, auto: bool) {
+        let s = &mut app.agent.settings;
+        s.auto_edits = auto;
+        s.selected = 0;
+        s.agents[0].kind = if acp { Kind::Acp } else { Kind::Local };
+        s.agents[0].command = "markcraft-no-such-agent".into();
+        s.agents[0].url = "http://127.0.0.1:9".into();
+        app.agent.busy = false;
+        app.agent_say(ctx, "Improve this");
+    }
+
+    /// B comes to the front with a selection and something to undo.
+    fn to_b(ctx: &egui::Context, app: &mut App) {
+        app.switch_tab(ctx, 1);
+        app.reset_editor_state(ctx);
+        for id in app.editor_ids() {
+            let mut st = egui::text_edit::TextEditState::load(ctx, id).unwrap();
+            let r = egui::text::CCursorRange::one(egui::text::CCursor::new(2));
+            st.cursor.set_char_range(Some(r));
+            let mut u = st.undoer();
+            u.add_undo(&(r, "be\n".into()));
+            st.set_undoer(u);
+            st.store(ctx, id);
+        }
+    }
+
+    /// B is in front, untouched: text, file, cursor, undo.
+    fn b_is_untouched(ctx: &egui::Context, app: &App, dir: &Path) {
+        assert_eq!((app.text.as_str(), app.saved_text.as_str()), ("bee\n", "bee\n"));
+        assert_eq!(std::fs::read_to_string(dir.join("b.md")).unwrap(), "bee\n");
+        for id in app.editor_ids() {
+            let st = egui::text_edit::TextEditState::load(ctx, id).unwrap();
+            let r = st.cursor.char_range().unwrap();
+            assert_eq!(r.primary.index.0, 2);
+            assert_eq!(st.undoer().undo(&(r, "bee\n".into())).map(|s| s.1.as_str()), Some("be\n"));
+        }
+    }
+
+    /// Auto Save over a few frames; how many errors it gave.
+    fn auto_save(app: &mut App) -> usize {
+        (0..5).map(|_| app.auto_save_now().len()).sum()
+    }
+
+    fn a_tab<'a>(app: &'a App, dir: &Path) -> &'a crate::Doc {
+        app.docs.iter().enumerate().find(|(i, d)| *i != app.active && d.path.as_deref() == Some(&dir.join("a.md"))).unwrap().1
+    }
+
+    fn propose(ctx: &egui::Context, app: &mut App, text: &str) -> std::sync::mpsc::Receiver<Result<(), String>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.agent_event(ctx, Ev::WriteDoc { text: text.into(), approved: false, reply: tx });
+        rx
+    }
+
+    /// The agent writes the file itself, and MarkCraft notices.
+    fn write_file(ctx: &egui::Context, app: &mut App, path: &Path, text: &str) {
+        std::fs::write(path, text).unwrap();
+        app.agent.watch.as_mut().unwrap().modified = None;
+        app.agent_watch_now(ctx);
+    }
+
+    fn last_change(app: &App) -> usize {
+        app.agent.items.iter().rposition(|i| matches!(i, Item::Edit(_))).unwrap()
+    }
+
+    fn state(app: &App, k: usize) -> &EditState {
+        match &app.agent.items[k] {
+            Item::Edit(e) => &e.state,
+            _ => panic!("not a change"),
+        }
+    }
+
+    fn errors(app: &App) -> usize {
+        app.agent.items.iter().filter(|i| matches!(i, Item::Error(_))).count()
+    }
+
+    #[test]
+    fn a_change_goes_to_its_own_document_after_switching_and_reordering_tabs() {
+        for reordered in [false, true] {
+            for (itself, how) in [(false, "accept"), (false, "reject"), (false, "auto"), (true, "accept"), (true, "reject"), (true, "auto")] {
+                let case = format!("reordered {reordered}, writes the file itself {itself}, {how}");
+                println!("{case}");
+                let (dir, ctx, mut app) = asked_about_a("switch", itself, how == "auto");
+                let a = dir.join("a.md");
+                to_b(&ctx, &mut app);
+                if reordered {
+                    app.stash(&ctx);
+                    app.docs.reverse();
+                    app.active = 0;
+                }
+                let reply = if itself {
+                    write_file(&ctx, &mut app, &a, "better\n");
+                    None
+                } else {
+                    Some(propose(&ctx, &mut app, "better\n"))
+                };
+                if how != "auto" {
+                    let k = last_change(&app);
+                    app.agent_edit_decide(&ctx, k, how == "accept");
+                    assert!(*state(&app, k) == if how == "accept" { EditState::Accepted } else { EditState::Rejected });
+                }
+                let want = if how == "reject" { "a\n" } else { "better\n" };
+                assert_eq!(a_tab(&app, &dir).text, want, "{case}");
+                // Unsaved until Auto Save, unless the agent wrote the file.
+                assert_eq!(a_tab(&app, &dir).dirty(), !itself && how != "reject", "{case}");
+                if let Some(r) = reply {
+                    assert_eq!(r.try_recv().unwrap().is_ok(), how != "reject");
+                }
+                b_is_untouched(&ctx, &app, &dir);
+                assert_eq!(auto_save(&mut app), 0);
+                b_is_untouched(&ctx, &app, &dir);
+                assert_eq!(std::fs::read_to_string(&a).unwrap(), want, "{case}");
+                assert!(!a_tab(&app, &dir).dirty());
+                assert_eq!(errors(&app), 0);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    #[test]
+    fn a_reject_leaves_the_document_asked_about_since_alone() {
+        for how in ["switched", "reordered", "closed"] {
+            println!("{how}");
+            let (dir, ctx, mut app) = asked_about_a("reject", true, false);
+            let (a, b) = (dir.join("a.md"), dir.join("b.md"));
+            write_file(&ctx, &mut app, &a, "better\n");
+            let first = last_change(&app);
+            if how == "closed" {
+                app.saved_text = app.text.clone(); // stands in for Don't Save
+                app.close_tab(&ctx, 0);
+                app.docs.push(crate::Doc::default());
+            } else {
+                to_b(&ctx, &mut app);
+            }
+            if how == "reordered" {
+                app.stash(&ctx);
+                app.docs.reverse();
+                app.active = 0;
+            }
+            // The next message is about B; then A's change is rejected.
+            ask(&ctx, &mut app, true, false);
+            app.agent_edit_decide(&ctx, first, false);
+            assert_eq!(std::fs::read_to_string(&a).unwrap(), "a\n");
+            // B's own change, rejected, puts B's text back (not A's).
+            write_file(&ctx, &mut app, &b, "bees\n");
+            let second = last_change(&app);
+            app.agent_edit_decide(&ctx, second, false);
+            assert!(*state(&app, second) == EditState::Rejected);
+            assert_eq!(std::fs::read_to_string(&b).unwrap(), "bee\n", "{how}");
+            assert_eq!(auto_save(&mut app), 0);
+            assert_eq!(std::fs::read_to_string(&b).unwrap(), "bee\n");
+            assert_eq!((app.text.as_str(), app.dirty()), ("bee\n", false));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_change_whose_document_was_closed_changes_nothing() {
+        for (itself, how) in [(false, "accept"), (false, "reject"), (false, "auto"), (true, "accept"), (true, "reject"), (true, "auto")] {
+            println!("writes the file itself {itself}, {how}");
+            let (dir, ctx, mut app) = asked_about_a("closed", itself, how == "auto");
+            let a = dir.join("a.md");
+            let write = |app: &mut App| {
+                if itself {
+                    write_file(&ctx, app, &a, "better\n");
+                    None
+                } else {
+                    Some(propose(&ctx, app, "better\n"))
+                }
+            };
+            // An automatic change comes after the tab was closed.
+            let mut reply = if how == "auto" { None } else { write(&mut app) };
+            app.saved_text = app.text.clone(); // stands in for Don't Save
+            app.close_tab(&ctx, 0);
+            app.docs.insert(0, crate::Doc::default());
+            app.active = 1; // B's tab, behind an empty one
+            app.switch_tab(&ctx, 0);
+            to_b(&ctx, &mut app);
+            if how == "auto" {
+                reply = write(&mut app);
+                assert_eq!(errors(&app), 1, "it's said");
+            } else {
+                let k = last_change(&app);
+                app.agent_edit_decide(&ctx, k, how == "accept");
+                if how == "accept" {
+                    assert!(*state(&app, k) == EditState::Waiting, "not shown as accepted");
+                    assert_eq!(errors(&app), 1, "it's said");
+                } else {
+                    assert!(*state(&app, k) == EditState::Rejected);
+                }
+            }
+            assert_eq!(auto_save(&mut app), 0);
+            b_is_untouched(&ctx, &app, &dir);
+            assert!(app.docs[0].text.is_empty(), "nothing else changed");
+            // The file has what the agent wrote there itself, unless rejected.
+            assert_eq!(std::fs::read_to_string(&a).unwrap(), if itself && how != "reject" { "better\n" } else { "a\n" });
+            if let Some(r) = reply {
+                match how {
+                    "accept" => assert!(r.try_recv().is_err(), "still to be decided"),
+                    _ => assert!(r.try_recv().unwrap().is_err()),
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_change_that_no_longer_fits_its_document_changes_nothing() {
+        for itself in [false, true] {
+            for auto in [false, true] {
+                println!("writes the file itself {itself}, auto {auto}");
+                let (dir, ctx, mut app) = asked_about_a("edited", itself, auto);
+                let a = dir.join("a.md");
+                let write = |app: &mut App| {
+                    if itself {
+                        write_file(&ctx, app, &a, "better\n");
+                    } else {
+                        propose(&ctx, app, "better\n");
+                    }
+                };
+                if !auto {
+                    write(&mut app);
+                }
+                app.text = "a, and more\n".into();
+                to_b(&ctx, &mut app);
+                if auto {
+                    write(&mut app);
+                } else {
+                    let k = last_change(&app);
+                    app.agent_edit_decide(&ctx, k, true);
+                    assert!(*state(&app, k) == EditState::Waiting, "not shown as accepted");
+                }
+                assert_eq!(errors(&app), 1, "it's said");
+                assert_eq!(a_tab(&app, &dir).text, "a, and more\n");
+                assert!(a_tab(&app, &dir).dirty());
+                b_is_untouched(&ctx, &app, &dir);
+                // What the person wrote is what's saved.
+                assert_eq!(auto_save(&mut app), 0);
+                assert_eq!(std::fs::read_to_string(&a).unwrap(), "a, and more\n");
+                // Rejecting then leaves the newer file alone.
+                if !auto {
+                    let k = last_change(&app);
+                    app.agent_edit_decide(&ctx, k, false);
+                    assert!(*state(&app, k) == EditState::Rejected);
+                    assert_eq!(std::fs::read_to_string(&a).unwrap(), "a, and more\n");
+                }
+                b_is_untouched(&ctx, &app, &dir);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    #[test]
+    fn a_change_made_in_another_tab_can_be_undone_there() {
+        let (dir, ctx, mut app) = asked_about_a("undo", false, false);
+        to_b(&ctx, &mut app);
+        propose(&ctx, &mut app, "better\n");
+        let k = last_change(&app);
+        app.agent_edit_decide(&ctx, k, true);
+        app.switch_tab(&ctx, 0);
+        app.reset_editor_state(&ctx);
+        assert_eq!(app.text, "better\n");
+        // Undo pressed in the tab's own text box, as shown on screen.
+        let id = app.editor_ids()[0];
+        for press in [false, true] {
+            let mut input = egui::RawInput::default();
+            if press {
+                input.events.push(egui::Event::Key { key: Key::Z, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND });
+            }
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.memory_mut(|m| m.request_focus(id));
+                    egui::TextEdit::multiline(&mut app.text).id(id).show(ui);
+                });
+            });
+            out.textures_delta.clear();
+        }
+        assert_eq!(app.text, "a\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_change_finds_untitled_and_renamed_documents() {
+        for renamed in [false, true] {
+            let (dir, ctx, mut app) = asked_about_a("untitled", false, false);
+            // Two untitled documents: asked about the first.
+            app.new_tab(&ctx, crate::Doc { text: "one\n".into(), ..Default::default() });
+            ask(&ctx, &mut app, false, false);
+            propose(&ctx, &mut app, "one, better\n");
+            if renamed {
+                app.write_to(&dir.join("c.md")).unwrap();
+            }
+            app.new_tab(&ctx, crate::Doc { text: "two\n".into(), ..Default::default() });
+            let k = last_change(&app);
+            app.agent_edit_decide(&ctx, k, true);
+            assert_eq!((app.text.as_str(), app.docs[2].text.as_str()), ("two\n", "one, better\n"));
+            assert_eq!(auto_save(&mut app), 0);
+            if renamed {
+                assert_eq!(std::fs::read_to_string(dir.join("c.md")).unwrap(), "one, better\n");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn reading_and_saving_are_about_the_document_asked_about() {
+        let (dir, ctx, mut app) = asked_about_a("read", false, true);
+        to_b(&ctx, &mut app);
+        app.text = "bee, unsaved\n".into();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.agent_event(&ctx, Ev::ReadDoc { reply: tx });
+        assert_eq!(rx.try_recv().unwrap(), "a\n");
+        propose(&ctx, &mut app, "better\n");
+        app.agent_action(&ctx, "save_document", "").unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("a.md")).unwrap(), "better\n");
+        assert_eq!(std::fs::read_to_string(dir.join("b.md")).unwrap(), "bee\n", "the one in front isn't saved");
+        // A file the agent opens is the one it goes on with.
+        std::fs::write(dir.join("c.md"), "sea\n").unwrap();
+        app.agent_action(&ctx, "open_file", &dir.join("c.md").to_string_lossy()).unwrap();
+        read(&ctx, &mut app, true);
+        propose(&ctx, &mut app, "ocean\n");
+        assert_eq!(app.text, "ocean\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_connection_writes_the_document_it_was_opened_for() {
+        // The connection was made with A; the message is about B (same folder).
+        let (dir, ctx, mut app) = asked_about_a("connection", true, true);
+        app.agent.watch = None;
+        to_b(&ctx, &mut app);
+        ask(&ctx, &mut app, true, true);
+        propose(&ctx, &mut app, "better\n"); // sent for A's path (agent::Served::is_doc)
+        assert_eq!(a_tab(&app, &dir).text, "better\n");
+        b_is_untouched(&ctx, &app, &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn of_two_changes_to_a_file_the_newer_is_rejected_first() {
+        let (dir, ctx, mut app) = asked_about_a("two", true, false);
+        let a = dir.join("a.md");
+        write_file(&ctx, &mut app, &a, "one\n");
+        let first = last_change(&app);
+        write_file(&ctx, &mut app, &a, "two\n");
+        let second = last_change(&app);
+        app.agent_edit_decide(&ctx, first, false);
+        assert!(*state(&app, first) == EditState::Waiting);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "two\n");
+        for k in [second, first] {
+            app.agent_edit_decide(&ctx, k, false);
+            assert!(*state(&app, k) == EditState::Rejected);
+        }
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "a\n");
+        assert_eq!(app.text, "a\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_reject_with_auto_save_on_is_said_once() {
+        for in_front in [true, false] {
+            let (dir, ctx, mut app) = asked_about_a("reject-auto", true, false);
+            let a = dir.join("a.md");
+            write_file(&ctx, &mut app, &a, "better\n");
+            let k = last_change(&app);
+            if !in_front {
+                to_b(&ctx, &mut app);
+            }
+            let unsaved = |app: &App| if in_front { app.dirty() } else { app.docs[0].dirty() };
+            crate::lock_file(&a, true);
+            app.agent_edit_decide(&ctx, k, false);
+            let said = errors(&app) + auto_save(&mut app);
+            crate::lock_file(&a, false);
+            assert_eq!(said, 1);
+            assert!(unsaved(&app));
+            assert!(*state(&app, k) == EditState::Waiting);
+            // Reject can still be used.
+            app.agent_edit_decide(&ctx, k, false);
+            assert!(*state(&app, k) == EditState::Rejected);
+            assert_eq!(std::fs::read_to_string(&a).unwrap(), "a\n");
+            assert!(!unsaved(&app));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn auto_save_tries_a_failed_file_again_only_when_its_text_changes() {
+        for in_front in [true, false] {
+            let (dir, ctx, mut app) = asked_about_a("auto-save", false, false);
+            let a = dir.join("a.md");
+            app.text = "typed\n".into();
+            if !in_front {
+                to_b(&ctx, &mut app);
+            }
+            let set = |app: &mut App, t: &str| if in_front { app.text = t.into() } else { app.docs[0].text = t.into() };
+            crate::lock_file(&a, true);
+            let said = app.auto_save_now();
+            let again = auto_save(&mut app);
+            set(&mut app, "typed more\n");
+            let changed = auto_save(&mut app);
+            crate::lock_file(&a, false);
+            assert_eq!(said.len(), 1);
+            assert!(said[0].contains(&*a.to_string_lossy()), "it names the file");
+            assert_eq!((again, changed), (0, 1));
+            // Closing asks, with the reason, rather than losing the text.
+            assert_eq!(app.unsaved_count(), 1);
+            assert!(app.save_problems(0..2).contains(&*a.to_string_lossy()));
+            assert_eq!(std::fs::read_to_string(&a).unwrap(), "a\n");
+            // Not tried again by itself; saved when the person says so.
+            assert_eq!(auto_save(&mut app), 0);
+            assert_eq!(app.unsaved_count(), 1);
+            app.save_all(&ctx);
+            assert_eq!(std::fs::read_to_string(&a).unwrap(), "typed more\n");
+            assert!(app.save_problems(0..2).is_empty());
+            set(&mut app, "typed again\n");
+            assert_eq!(auto_save(&mut app), 0);
+            assert_eq!(std::fs::read_to_string(&a).unwrap(), "typed again\n");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
     fn sessions_can_be_made_switched_and_deleted() {
         agent::NO_SAVE.store(true, std::sync::atomic::Ordering::Relaxed);
         let mut p = Panel::default();
@@ -1561,5 +2539,865 @@ mod tests {
         assert_eq!(s(a, b), "# A\none\n## A.1\ntwo\n");
         let (a, b) = section_around(doc, 1);
         assert_eq!(s(a, b), "Intro\n");
+    }
+
+    #[test]
+    fn a_file_opened_again_or_in_the_same_tab_is_another_document() {
+        for auto in [false, true] {
+            for (tab, file) in [("same", "c.md"), ("same", "a.md"), ("new", "a.md")] {
+                println!("auto {auto}, {tab} tab, {file}");
+                let (dir, ctx, mut app) = asked_about_a("identity", false, auto);
+                // The same text, so only the document tells them apart.
+                std::fs::write(dir.join("c.md"), "a\n").unwrap();
+                let early = (!auto).then(|| propose(&ctx, &mut app, "better\n"));
+                if tab == "same" {
+                    if file == "a.md" {
+                        app.open_file_here(&ctx, &dir.join("c.md"));
+                    }
+                    app.open_file_here(&ctx, &dir.join(file));
+                } else {
+                    app.close_tab(&ctx, 0);
+                    app.open_file(&ctx, &dir.join(file));
+                }
+                if early.is_some() {
+                    let k = last_change(&app);
+                    app.agent_edit_decide(&ctx, k, true);
+                    assert!(*state(&app, k) == EditState::Waiting, "not shown as accepted");
+                } else {
+                    assert!(propose(&ctx, &mut app, "better\n").try_recv().unwrap().is_err());
+                }
+                assert_eq!(errors(&app), 1, "it's said");
+                assert_eq!((app.text.as_str(), app.dirty(), app.path.clone()), ("a\n", false, Some(dir.join(file))));
+                assert!(app.docs.iter().enumerate().all(|(i, d)| i == app.active || d.text == "bee\n"));
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    #[test]
+    fn a_connection_goes_on_with_a_document_that_was_opened_again() {
+        let (dir, ctx, mut app) = asked_about_a("reopened", true, true);
+        app.close_tab(&ctx, 0);
+        app.open_file(&ctx, &dir.join("a.md"));
+        ask(&ctx, &mut app, true, true);
+        propose(&ctx, &mut app, "better\n");
+        assert_eq!((app.text.as_str(), errors(&app)), ("better\n", 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn changes_to_several_documents_are_decided_in_any_order() {
+        let (dir, ctx, mut app) = asked_about_a("order", false, false);
+        propose(&ctx, &mut app, "a, better\n");
+        let a = last_change(&app);
+        app.switch_tab(&ctx, 1);
+        ask(&ctx, &mut app, false, false);
+        propose(&ctx, &mut app, "bee one\n");
+        let b1 = last_change(&app);
+        propose(&ctx, &mut app, "bee two\n");
+        let b2 = last_change(&app);
+        for k in [b2, a, b1] {
+            app.agent_edit_decide(&ctx, k, true);
+        }
+        assert_eq!((app.text.as_str(), a_tab(&app, &dir).text.as_str()), ("bee two\n", "a, better\n"));
+        assert!(*state(&app, a) == EditState::Accepted && *state(&app, b2) == EditState::Accepted);
+        assert!(*state(&app, b1) == EditState::Waiting, "made from a text that's gone");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_change_made_from_the_file_as_it_was_just_saved_fits() {
+        // Typed and saved during the turn; then the agent changes that file.
+        let (dir, ctx, mut app) = asked_about_a("saved-since", true, true);
+        let a = dir.join("a.md");
+        app.text = "a, typed\n".into();
+        assert_eq!(auto_save(&mut app), 0);
+        app.agent.watch.as_mut().unwrap().modified = None;
+        app.agent_watch_now(&ctx);
+        write_file(&ctx, &mut app, &a, "a, typed, better\n");
+        assert_eq!((app.text.as_str(), app.dirty(), errors(&app)), ("a, typed, better\n", false, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Two changes to the file, accepted one after the other.
+        let (dir, ctx, mut app) = asked_about_a("saved-since", true, false);
+        write_file(&ctx, &mut app, &a, "one\n");
+        let first = last_change(&app);
+        write_file(&ctx, &mut app, &a, "two\n");
+        let second = last_change(&app);
+        for k in [first, second] {
+            app.agent_edit_decide(&ctx, k, true);
+            assert!(*state(&app, k) == EditState::Accepted);
+        }
+        assert_eq!((app.text.as_str(), app.dirty()), ("two\n", false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn untitled_documents_have_their_own_working_copies() {
+        let (dir, ctx, mut app) = asked_about_a("copies", false, true);
+        app.new_tab(&ctx, crate::Doc { text: "one\n".into(), ..Default::default() });
+        let one = app.agent_doc_path();
+        app.new_tab(&ctx, crate::Doc { text: "two\n".into(), ..Default::default() });
+        let two = app.agent_doc_path();
+        assert_ne!(one, two);
+        assert_eq!(two, app.agent_doc_path(), "the same one each time");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_offers_only_the_documents_own_text_and_once() {
+        let (dir, ctx, mut app) = asked_about_a("own-undo", false, true);
+        app.switch_tab(&ctx, 1);
+        propose(&ctx, &mut app, "better\n");
+        let offered = |app: &mut App| {
+            app.reset_editor_state(&ctx);
+            let st = egui::text_edit::TextEditState::load(&ctx, app.editor_ids()[0]).unwrap();
+            let now = (st.cursor.char_range().unwrap(), app.text.clone());
+            st.undoer().undo(&now).map(|s| s.1.clone())
+        };
+        assert_eq!(offered(&mut app), None, "B wasn't changed");
+        app.switch_tab(&ctx, 0);
+        assert_eq!(offered(&mut app).as_deref(), Some("a\n"));
+        app.text = "typed since\n".into();
+        app.switch_tab(&ctx, 1);
+        app.switch_tab(&ctx, 0);
+        assert_eq!(offered(&mut app), None, "not an old text over what was typed since");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_save_after_several_failures_undo_and_save_as() {
+        let (dir, ctx, mut app) = asked_about_a("auto-save-more", false, false);
+        let (a, b) = (dir.join("a.md"), dir.join("b.md"));
+        // Both in the background, behind an untitled one.
+        app.new_tab(&ctx, crate::Doc::default());
+        for d in &mut app.docs[..2] {
+            d.text = "typed\n".into();
+        }
+        for p in [&a, &b] {
+            crate::lock_file(p, true);
+        }
+        let said = app.auto_save_now();
+        let again = auto_save(&mut app);
+        for p in [&a, &b] {
+            crate::lock_file(p, false);
+        }
+        assert_eq!((said.len(), again), (2, 0));
+        assert!(said[0].contains("a.md") && said[1].contains("b.md"));
+        // Undone, then typed again: a new change, so it's saved.
+        app.docs[0].text = "a\n".into();
+        assert_eq!(auto_save(&mut app), 0);
+        app.docs[0].text = "typed\n".into();
+        assert_eq!(auto_save(&mut app), 0);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "typed\n");
+        // Saved under another name: Auto Save goes on there, and leaves the old file.
+        app.switch_tab(&ctx, 1);
+        app.write_to(&dir.join("c.md")).unwrap();
+        app.text = "typed more\n".into();
+        assert_eq!(auto_save(&mut app), 0);
+        assert_eq!(std::fs::read_to_string(dir.join("c.md")).unwrap(), "typed more\n");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "bee\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Shows the document in front in its text box for a frame, with Undo pressed or not.
+    fn show(ctx: &egui::Context, app: &mut App, undo: bool) {
+        app.reset_editor_state(ctx);
+        let id = app.editor_ids()[0];
+        let mut input = egui::RawInput::default();
+        if undo {
+            input.events.push(egui::Event::Key { key: Key::Z, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND });
+        }
+        let mut out = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.memory_mut(|m| m.request_focus(id));
+                egui::TextEdit::multiline(&mut app.text).id(id).show(ui);
+            });
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn unsaved_text_is_never_replaced_without_asking() {
+        // A has an unsaved line when the assistant is asked, and the agent
+        // starts from the file, which doesn't have it.
+        for auto_saved in [false, true] {
+            for (in_front, how) in [(true, "auto"), (false, "auto"), (true, "allowed"), (true, "asks")] {
+                let case = format!("auto save {auto_saved}, in front {in_front}, {how}");
+                println!("{case}");
+                let (dir, ctx, mut app) = asked_about_a("unsaved", true, how == "auto");
+                let a = dir.join("a.md");
+                app.auto_save = auto_saved;
+                show(&ctx, &mut app, false);
+                app.text = "a\nmine\n".into();
+                show(&ctx, &mut app, false);
+                ask(&ctx, &mut app, true, how == "auto");
+                app.agent.watch.as_mut().unwrap().trusted = how == "allowed";
+                if !in_front {
+                    to_b(&ctx, &mut app);
+                }
+                write_file(&ctx, &mut app, &a, "a better\n");
+                let a_now = |app: &App| if in_front { (app.text.clone(), app.dirty()) } else { (app.docs[0].text.clone(), app.docs[0].dirty()) };
+                assert_eq!(a_now(&app), ("a\nmine\n".into(), true), "{case}: kept, and shown as unsaved");
+                let k = last_change(&app);
+                assert!(*state(&app, k) == EditState::Waiting);
+                let (label, warning) = app.agent_accept_label(k);
+                assert!(label == "Accept and Replace" && warning.is_some_and(|w| w.contains("unsaved")));
+                // What's said is what happens to the file.
+                let said = app.agent.items.iter().rev().find_map(|i| if let Item::Error(t) = i { Some(t.clone()) } else { None });
+                assert_eq!(said.is_some(), how != "asks");
+                if let Some(t) = said {
+                    assert!(t.contains("“a.md” has unsaved changes"), "{t}");
+                    assert_eq!((t.contains("until Auto Save writes your text"), t.contains("until you save yours")), (auto_saved, !auto_saved), "{t}");
+                }
+                assert_eq!(std::fs::read_to_string(&a).unwrap(), "a better\n");
+                if auto_saved {
+                    assert_eq!(auto_save(&mut app), 0);
+                    assert_eq!(std::fs::read_to_string(&a).unwrap(), "a\nmine\n", "the person's text wins");
+                }
+                // The assistant's version can still be accepted, and undone.
+                app.agent_edit_decide(&ctx, k, true);
+                assert!(*state(&app, k) == EditState::Accepted);
+                assert_eq!(a_now(&app), ("a better\n".into(), auto_saved), "{case}: unsaved if the file has the other text");
+                if !in_front {
+                    b_is_untouched(&ctx, &app, &dir);
+                    app.switch_tab(&ctx, 0);
+                }
+                show(&ctx, &mut app, false);
+                show(&ctx, &mut app, true);
+                assert_eq!((app.text.as_str(), app.dirty()), ("a\nmine\n", !auto_saved), "{case}: undone");
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    #[test]
+    fn rejecting_a_change_keeps_unsaved_text() {
+        let (dir, ctx, mut app) = asked_about_a("unsaved-reject", true, true);
+        let a = dir.join("a.md");
+        app.auto_save = false;
+        app.text = "a\nmine\n".into();
+        ask(&ctx, &mut app, true, true);
+        write_file(&ctx, &mut app, &a, "a better\n");
+        let k = last_change(&app);
+        app.agent_edit_decide(&ctx, k, false);
+        assert!(*state(&app, k) == EditState::Rejected);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "a\n");
+        assert_eq!((app.text.as_str(), app.dirty()), ("a\nmine\n", true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_with_windows_line_endings_still_takes_automatic_changes() {
+        let (dir, ctx, mut app) = asked_about_a("crlf", true, true);
+        let a = dir.join("a.md");
+        std::fs::write(&a, "a\r\n").unwrap();
+        ask(&ctx, &mut app, true, true);
+        write_file(&ctx, &mut app, &a, "better\r\n");
+        assert_eq!((app.text.trim_end(), app.dirty(), errors(&app)), ("better", false, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_file_in_two_tabs_is_said_once_for_each() {
+        for front in [0, 2] {
+            let (dir, ctx, mut app) = asked_about_a("two-tabs", false, false);
+            let a = dir.join("a.md");
+            // The same file again, with other text; then a clean one of it.
+            for text in ["other\n", "a\n"] {
+                app.docs.push(crate::Doc { text: text.into(), saved_text: "a\n".into(), path: Some(a.clone()), cursor: 0, draft_id: 0 });
+            }
+            app.text = "typed\n".into();
+            app.switch_tab(&ctx, front);
+            crate::lock_file(&a, true);
+            let said = app.auto_save_now().len();
+            let again = auto_save(&mut app);
+            app.switch_tab(&ctx, 1);
+            let elsewhere = auto_save(&mut app);
+            app.docs[0].text = "typed more\n".into();
+            let changed = auto_save(&mut app);
+            crate::lock_file(&a, false);
+            assert_eq!((said, again, elsewhere, changed), (2, 0, 0, 1));
+            assert_eq!(app.unsaved_count(), 2);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Text of A and whether it has unsaved changes, in front or not.
+    fn a_has(app: &App, in_front: bool) -> (String, bool) {
+        if in_front { (app.text.clone(), app.dirty()) } else { (app.docs[0].text.clone(), app.docs[0].dirty()) }
+    }
+
+    #[test]
+    fn text_saved_during_a_turn_isnt_replaced_without_asking() {
+        // The person's words reach the file during the turn; the agent then
+        // writes a version made from the file as it was before.
+        for in_front in [true, false] {
+            for (noticed, earlier) in [(true, false), (true, true), (false, false), (false, true)] {
+                let case = format!("in front {in_front}, save noticed {noticed}, after another change {earlier}");
+                let (dir, ctx, mut app) = asked_about_a("saved-in-turn", true, true);
+                let a = dir.join("a.md");
+                app.text = "a\nmine\n".into();
+                if !in_front {
+                    to_b(&ctx, &mut app);
+                }
+                if earlier {
+                    write_file(&ctx, &mut app, &a, "a better\n");
+                    assert_eq!(a_has(&app, in_front), ("a\nmine\n".into(), true), "{case}");
+                }
+                assert_eq!(auto_save(&mut app), 0);
+                assert_eq!(std::fs::read_to_string(&a).unwrap(), "a\nmine\n");
+                if noticed {
+                    app.agent.watch.as_mut().unwrap().modified = None;
+                    app.agent_watch_now(&ctx);
+                }
+                write_file(&ctx, &mut app, &a, "a best\n");
+                assert_eq!(a_has(&app, in_front), ("a\nmine\n".into(), true), "{case}: kept, and shown as unsaved");
+                let k = last_change(&app);
+                assert_eq!(app.agent_accept_label(k).0, "Accept and Replace", "{case}");
+                app.agent_edit_decide(&ctx, k, false);
+                assert_eq!(std::fs::read_to_string(&a).unwrap(), "a\nmine\n", "{case}: what the person had saved");
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    #[test]
+    fn a_change_sent_from_the_file_doesnt_replace_unsaved_text() {
+        // The agent read the file itself (not through MarkCraft), so its
+        // version lacks the unsaved line, and sends it through MarkCraft.
+        for (in_front, approved) in [(true, false), (false, false), (true, true)] {
+            let (dir, ctx, mut app) = asked_about_a("sent-stale", true, !approved);
+            app.text = "a\nmine\n".into();
+            ask(&ctx, &mut app, true, !approved);
+            if !in_front {
+                to_b(&ctx, &mut app);
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            app.agent_event(&ctx, Ev::WriteDoc { text: "a better\n".into(), approved, reply: tx });
+            assert_eq!(a_has(&app, in_front), ("a\nmine\n".into(), true), "in front {in_front}, approved {approved}");
+            assert!(!matches!(rx.try_recv(), Ok(Ok(()))), "the agent isn't told it's done");
+            // One that read it through MarkCraft still goes straight in.
+            let (tx, read) = std::sync::mpsc::channel();
+            app.agent_event(&ctx, Ev::ReadDoc { reply: tx });
+            assert_eq!(read.try_recv().unwrap(), "a\nmine\n");
+            let (tx, rx) = std::sync::mpsc::channel();
+            app.agent_event(&ctx, Ev::WriteDoc { text: "a better\nmine\n".into(), approved, reply: tx });
+            assert!(rx.try_recv().unwrap().is_ok());
+            assert_eq!(a_has(&app, in_front).0, "a better\nmine\n");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// The answer to a change the agent sends: `None` while it waits.
+    fn send(ctx: &egui::Context, app: &mut App, ev: impl FnOnce(Sender<Result<(), String>>) -> Ev) -> (Option<bool>, std::sync::mpsc::Receiver<Result<(), String>>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.agent_event(ctx, ev(tx));
+        (rx.try_recv().ok().map(|r| r.is_ok()), rx)
+    }
+
+    fn write(text: &str, approved: bool) -> impl FnOnce(Sender<Result<(), String>>) -> Ev {
+        let text = text.to_string();
+        move |reply| Ev::WriteDoc { text, approved, reply }
+    }
+
+    fn edit(base: &str, text: &str) -> impl FnOnce(Sender<Result<(), String>>) -> Ev {
+        let (base, text) = (base.to_string(), text.to_string());
+        move |reply| Ev::EditDoc { base, text, reply }
+    }
+
+    fn read(ctx: &egui::Context, app: &mut App, whole: bool) -> String {
+        let (reply, rx) = std::sync::mpsc::channel();
+        app.agent_event(ctx, if whole { Ev::ReadDoc { reply } } else { Ev::ReadPart { reply } });
+        rx.try_recv().unwrap()
+    }
+
+    #[test]
+    fn an_agent_that_wasnt_given_the_whole_text_doesnt_replace_it() {
+        for how in ["automatic", "approved", "partial read", "local section", "local edit first", "local message lost", "new connection"] {
+            println!("{how}");
+            let (dir, ctx, mut app) = asked_about_a("not-given", true, how != "approved");
+            let local = how.starts_with("local");
+            app.auto_save = false;
+            app.text = "# One\nmine\n# Two\nlast\n".into();
+            app.last_cursor = None;
+            app.agent.settings.scope = if how == "local message lost" { Scope::Document } else { Scope::Section };
+            ask(&ctx, &mut app, !local, how != "approved");
+            let mut mine = app.text.clone();
+            match how {
+                "partial read" => assert_eq!(read(&ctx, &mut app, false), mine),
+                "local edit first" => {
+                    // The passage changed isn't the whole text either.
+                    let better = mine.replace("last", "end");
+                    assert_eq!(send(&ctx, &mut app, edit(&mine, &better)).0, Some(true));
+                    mine = better;
+                }
+                "local message lost" => {
+                    app.agent_event(&ctx, Ev::Error("It isn't running.".into()));
+                    app.agent.settings.scope = Scope::Section;
+                    ask(&ctx, &mut app, false, true);
+                }
+                "new connection" => {
+                    read(&ctx, &mut app, true);
+                    app.agent.conn = None;
+                    app.agent.busy = false;
+                    app.agent_connect(&ctx);
+                }
+                _ => {}
+            }
+            let (answer, reply) = send(&ctx, &mut app, write("# One\nbetter\n", how == "approved"));
+            assert_eq!((app.text.as_str(), answer), (mine.as_str(), None), "kept, and the agent waits");
+            let k = last_change(&app);
+            assert_eq!(app.agent_accept_label(k).0, "Accept and Replace");
+            assert!(matches!(&app.agent.items[k - 1], Item::Error(t) if t.contains("“a.md” has unsaved changes")), "it's said why");
+            app.agent_edit_decide(&ctx, k, true);
+            assert_eq!((app.text.as_str(), reply.try_recv().unwrap().is_ok()), ("# One\nbetter\n", true));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn text_typed_after_a_partial_read_is_kept() {
+        let (dir, ctx, mut app) = asked_about_a("part-typed", true, true);
+        app.text = "a\ntyped\n".into();
+        read(&ctx, &mut app, false);
+        assert_eq!(send(&ctx, &mut app, write("better\n", false)).0, Some(false));
+        assert_eq!((app.text.as_str(), errors(&app)), ("a\ntyped\n", 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_agent_that_has_the_text_changes_it_without_a_card() {
+        for how in ["saved", "read", "twice", "local whole", "local edit", "windows line endings", "untitled"] {
+            println!("{how}");
+            let (dir, ctx, mut app) = asked_about_a("given", true, true);
+            app.auto_save = false;
+            if how == "windows line endings" {
+                std::fs::write(dir.join("a.md"), "a\r\n").unwrap();
+            } else if how == "untitled" {
+                app.new_tab(&ctx, crate::Doc { text: "one\n".into(), ..Default::default() });
+                app.agent.conn = None; // a connection of its own
+            } else if how != "saved" && how != "twice" {
+                app.text = "a\nmine\n".into();
+            }
+            app.agent.settings.scope = if how == "local whole" { Scope::Document } else { Scope::Section };
+            ask(&ctx, &mut app, !how.starts_with("local"), true);
+            match how {
+                "read" => assert_eq!(read(&ctx, &mut app, true), "a\nmine\n"),
+                "twice" => {
+                    assert_eq!(send(&ctx, &mut app, write("first\n", false)).0, Some(true));
+                    // Also in the next turn.
+                    ask(&ctx, &mut app, true, true);
+                }
+                _ => {}
+            }
+            let ev = if how == "local edit" { send(&ctx, &mut app, edit("a\nmine\n", "better\nmine\n")) } else { send(&ctx, &mut app, write("better\nmine\n", false)) };
+            assert_eq!((app.text.as_str(), ev.0, errors(&app)), ("better\nmine\n", Some(true), 0));
+            assert!(!app.agent.items.iter().any(|i| matches!(i, Item::Edit(_))));
+            if how == "untitled" {
+                let _ = std::fs::remove_dir_all(app.agent_doc_path().parent().unwrap());
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_change_that_waits_is_answered_when_the_turn_is_stopped() {
+        for how in ["stopped", "closed, then stopped", "new connection"] {
+            println!("{how}");
+            let (dir, ctx, mut app) = asked_about_a("stopped", true, false);
+            let (answer, reply) = send(&ctx, &mut app, write("better\n", false));
+            assert_eq!(answer, None);
+            let k = last_change(&app);
+            if how.starts_with("closed") {
+                app.close_tab(&ctx, 0);
+            }
+            if how == "new connection" {
+                app.agent.conn = None;
+                app.agent.busy = false;
+                app.agent_connect(&ctx);
+            } else {
+                app.agent_stop();
+                // Another one before the agent has stopped isn't asked about.
+                if how == "stopped" {
+                    assert_eq!(send(&ctx, &mut app, write("best\n", false)).0, Some(false));
+                }
+            }
+            assert!(reply.try_recv().unwrap().is_err());
+            assert!(*state(&app, k) == EditState::Rejected && last_change(&app) == k);
+            if how != "closed, then stopped" {
+                assert_eq!(app.text, "a\n");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_reject_never_puts_back_a_text_older_than_the_last_save() {
+        let (dir, ctx, mut app) = asked_about_a("older", true, true);
+        let a = dir.join("a.md");
+        app.text = "a\nmine\n".into();
+        write_file(&ctx, &mut app, &a, "better\n");
+        let first = last_change(&app);
+        assert_eq!(auto_save(&mut app), 0);
+        // The same change again, over what was saved.
+        write_file(&ctx, &mut app, &a, "better\n");
+        let second = last_change(&app);
+        assert_ne!(first, second);
+        app.agent_edit_decide(&ctx, first, false);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "better\n", "not the oldest text");
+        app.agent_edit_decide(&ctx, second, false);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "a\nmine\n");
+        assert_eq!((app.text.as_str(), app.dirty()), ("a\nmine\n", false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_a_card_says_is_true() {
+        // Auto Save already failed on this text, so it won't write it.
+        let (dir, ctx, mut app) = asked_about_a("true", true, true);
+        let a = dir.join("a.md");
+        app.text = "a\nmine\n".into();
+        crate::lock_file(&a, true);
+        assert_eq!(auto_save(&mut app), 1);
+        crate::lock_file(&a, false);
+        write_file(&ctx, &mut app, &a, "better\n");
+        let k = last_change(&app);
+        assert!(matches!(&app.agent.items[k - 1], Item::Error(t) if t.contains("until you save yours")));
+        // Typed and saved since: Reject has no file to put back.
+        app.text = "a\nmine, more\n".into();
+        assert_eq!(auto_save(&mut app), 0);
+        app.agent_edit_decide(&ctx, k, true);
+        assert!(matches!(app.agent.items.last(), Some(Item::Error(t)) if t.ends_with("Choose Reject to dismiss it.")));
+        app.agent_edit_decide(&ctx, k, false);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "a\nmine, more\n");
+        let _ = std::fs::remove_dir_all(&dir);
+        // Automatic edits off: the card warns too.
+        let (dir, ctx, mut app) = asked_about_a("true", true, false);
+        app.text = "a\nmine\n".into();
+        ask(&ctx, &mut app, true, false);
+        send(&ctx, &mut app, write("better\n", false));
+        assert_eq!(app.agent_accept_label(last_change(&app)).0, "Accept and Replace");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dropped_words_are_noticed() {
+        for (known, now, new, drops) in [
+            ("a\n", "a\n", "b\n", false),
+            ("a\n", "b\n", "b\n", false),
+            ("a\n", "a\nmine\n", "a best\n", true),
+            ("a\n", "a\nmine\n", "a best\nmine\n", false),
+            ("a\n", "a\nmine\n", "a best\nmines\n", true),
+            ("a b\n", "a new b\n", "a new c\n", false),
+            // The same word elsewhere isn't the person's.
+            ("one two\n", "one the two\n", "one two the end\n", true),
+            ("the cats. x the cat\n", "the cats. x the cats\n", "the cats. y\n", true),
+            // A letter added counts as the whole word.
+            ("a cat\n", "a cats\n", "a cat, its\n", true),
+            // Words taken out or replaced: can't tell, so ask.
+            ("a b c\n", "a c\n", "a b c d\n", true),
+            ("a b c\n", "a x c\n", "a x c d\n", true),
+            ("", "mine\n", "other\n", true),
+            ("héé\n", "héé ünd\n", "héé ünd é\n", false),
+            ("a\r\n", "a\n", "b\r\n", false),
+        ] {
+            assert_eq!(drops_words(Some(known), now, new), drops, "{known:?} {now:?} {new:?}");
+        }
+        assert!(drops_words(None, "a\n", "b\n"));
+    }
+
+    /// A small program that speaks to MarkCraft as a real agent does.
+    #[cfg(unix)]
+    #[test]
+    fn a_real_connection_doesnt_hang_while_a_change_waits() {
+        for (how, then) in [("answers", "while read -r l; do case \"$l\" in *'\"id\":101'*) printf '%s\n' \"$l\" > \"$2\"; printf '%s\n' '{\"id\":3,\"result\":{\"stopReason\":\"cancelled\"}}';; esac; done"), ("dies", "exit 0")] {
+            println!("{how}");
+            let (dir, ctx, mut app) = asked_about_a("real", true, true);
+            let (script, log) = (dir.join("agent.sh"), dir.join("log"));
+            std::fs::write(
+                &script,
+                format!(
+                    r#"read -r l; printf '%s\n' '{{"id":1,"result":{{}}}}'
+read -r l; printf '%s\n' '{{"id":2,"result":{{"sessionId":"s"}}}}'
+read -r l; printf '%s\n' '{{"id":100,"method":"fs/read_text_file","params":{{"path":"'"$1"'","line":1,"limit":1}}}}'
+read -r l; printf '%s\n' '{{"id":101,"method":"fs/write_text_file","params":{{"path":"'"$1"'","content":"better\n"}}}}'
+{then}
+"#
+                ),
+            )
+            .unwrap();
+            app.auto_save = false;
+            app.text = "a\nmine\n".into();
+            let def = &mut app.agent.settings.agents[0];
+            def.command = "/bin/sh".into();
+            def.args = [&script, &dir.join("a.md"), &log].map(|p| p.to_string_lossy().into_owned()).to_vec();
+            app.agent.conn = None;
+            app.agent.busy = false;
+            app.agent_say(&ctx, "Improve this");
+            let until = |app: &mut App, done: &dyn Fn(&App) -> bool| {
+                let start = Instant::now();
+                while !done(app) {
+                    assert!(start.elapsed() < Duration::from_secs(30), "{how}: it hangs");
+                    app.agent_poll(&ctx);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            until(&mut app, &|app| app.agent.items.iter().any(|i| matches!(i, Item::Edit(_))));
+            assert_eq!(app.text, "a\nmine\n");
+            app.agent_stop();
+            until(&mut app, &|app| !app.agent.busy);
+            assert_eq!(app.text, "a\nmine\n");
+            if how == "answers" {
+                assert!(std::fs::read_to_string(&log).unwrap().contains("nothing was changed"), "the agent is told");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_local_model_given_only_a_part_doesnt_replace_a_saved_document() {
+        // It can't read the file by itself: a saved text isn't one it has.
+        for scope in [Scope::Selection, Scope::Section] {
+            let (dir, ctx, mut app) = asked_about_a("part-saved", false, true);
+            let all = "# One\nfirst words\n# Two\nlast words\n";
+            app.text = all.into();
+            assert_eq!(auto_save(&mut app), 0);
+            app.agent.aim.knows.clear(); // a new session
+            app.last_selection = Some((app.editor_ids()[0], 0, 17));
+            app.last_cursor = None;
+            app.agent.settings.scope = scope;
+            ask(&ctx, &mut app, false, true);
+            let (answer, _reply) = send(&ctx, &mut app, write("# One\nbetter words\n", false));
+            assert_eq!((app.text.as_str(), answer), (all, None));
+            // Once it has read all of it, it goes straight in.
+            read(&ctx, &mut app, true);
+            let better = "# One\nbetter words\n# Two\nlast words\n";
+            assert_eq!(send(&ctx, &mut app, write(better, false)).0, Some(true));
+            assert_eq!(app.text, better);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_saved_document_is_unsaved_while_a_change_to_its_file_waits() {
+        // Automatic edits off: the file has the agent's version already.
+        for accept in [true, false] {
+            let (dir, ctx, mut app) = asked_about_a("asks-mark", true, false);
+            let a = dir.join("a.md");
+            write_file(&ctx, &mut app, &a, "better\n");
+            assert_eq!((app.text.as_str(), app.dirty()), ("a\n", true));
+            let k = last_change(&app);
+            app.agent_edit_decide(&ctx, k, accept);
+            let text = if accept { "better\n" } else { "a\n" };
+            assert_eq!((app.text.as_str(), app.dirty()), (text, false));
+            assert_eq!(std::fs::read_to_string(&a).unwrap(), text);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_change_to_the_file_just_before_the_agent_fails_is_noticed() {
+        let (dir, ctx, mut app) = asked_about_a("fails", true, true);
+        let a = dir.join("a.md");
+        app.text = "a\nmine\n".into();
+        assert_eq!(auto_save(&mut app), 0);
+        std::fs::write(&a, "better\n").unwrap();
+        app.agent_event(&ctx, Ev::Error("The agent stopped.".into()));
+        assert_eq!((app.text.as_str(), app.dirty()), ("a\nmine\n", true));
+        let k = last_change(&app);
+        app.agent_edit_decide(&ctx, k, false);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "a\nmine\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_answer_made_from_an_earlier_message_is_noticed() {
+        // (name, the file now, the agent's version, whether it asks)
+        for (case, now, new, asks) in [
+            ("older copy", "a\nmine words\n", "a better\n", true),
+            ("polished", "a\nmine words\n", "a\nmy own words\n", false),
+            ("kept", "a\nmine words\n", "a better\nmine words\n", false),
+            ("line changed, older copy", "b\n", "a\nmore\n", true),
+            ("line changed, polished", "b\n", "c\n", false),
+        ] {
+            for direct in [true, false] {
+                let (dir, ctx, mut app) = asked_about_a("earlier", true, true);
+                app.agent_event(&ctx, Ev::Done("end_turn".into()));
+                app.text = now.into();
+                assert_eq!(auto_save(&mut app), 0);
+                ask(&ctx, &mut app, true, true);
+                if direct {
+                    write_file(&ctx, &mut app, &dir.join("a.md"), new);
+                } else {
+                    send(&ctx, &mut app, write(new, false));
+                }
+                assert_eq!(app.text, if asks { now } else { new }, "{case}, directly {direct}");
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    #[test]
+    fn whitespace_alone_asks_only_where_it_can_matter() {
+        for (known, now, asks) in [
+            ("a\nb\n", "a\nb\n\n", false),
+            ("a\nb\n", "a\n\nb\n", false),
+            ("a\nb\n", "\n\na\nb\n", false),
+            ("a\nb", "a\nb\n", false),
+            ("a\nb\n", "a \nb\n", false),
+            // A line break, indentation (code, or a list's level), a split line.
+            ("a\nb\n", "a  \nb\n", true),
+            ("a \nb\n", "a  \nb\n", true),
+            ("a\nb\n", "a\n    b\n", true),
+            ("a\nb\n", "a\n\tb\n", true),
+            ("ab\n", "a\nb\n", true),
+            ("ab\n", "a b\n", true),
+        ] {
+            assert_eq!(drops_words(Some(known), now, "better\n"), asks, "{known:?} {now:?}");
+        }
+        // Enter pressed at the end while the agent works.
+        let (dir, ctx, mut app) = asked_about_a("blank", true, true);
+        app.text = "a\n\n".into();
+        assert_eq!(auto_save(&mut app), 0);
+        write_file(&ctx, &mut app, &dir.join("a.md"), "better\n");
+        assert_eq!((app.text.as_str(), app.dirty(), errors(&app)), ("better\n", false, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_save_leaves_a_file_alone_while_the_agent_works_on_it() {
+        // The agent writes the file itself, three times, each from the last;
+        // Auto Save runs in between (typing stopped long ago).
+        for (accept, in_front) in [(true, true), (true, false), (false, true), (false, false)] {
+            println!("accept {accept}, in front {in_front}");
+            let (dir, ctx, mut app) = asked_about_a("held", true, false);
+            let a = dir.join("a.md");
+            if !in_front {
+                to_b(&ctx, &mut app);
+            }
+            let mut cards = Vec::new();
+            for add in ["one\n", "two\n", "three\n"] {
+                let text = std::fs::read_to_string(&a).unwrap() + add;
+                write_file(&ctx, &mut app, &a, &text);
+                cards.push(last_change(&app));
+                assert_eq!(auto_save(&mut app), 0);
+                assert_eq!(std::fs::read_to_string(&a).unwrap(), text, "the agent's next change builds on it");
+            }
+            assert_eq!(a_has(&app, in_front), ("a\n".into(), true));
+            // The turn is over: the document is saved again as usual.
+            app.agent_event(&ctx, Ev::Done("end_turn".into()));
+            assert_eq!(auto_save(&mut app), 0);
+            assert_eq!(std::fs::read_to_string(&a).unwrap(), "a\n");
+            for k in cards {
+                app.agent_edit_decide(&ctx, k, accept);
+                assert_eq!(auto_save(&mut app), 0);
+                assert!(*state(&app, k) != EditState::Waiting);
+            }
+            let text = if accept { "a\none\ntwo\nthree\n" } else { "a\n" };
+            assert_eq!(a_has(&app, in_front), (text.into(), false));
+            assert_eq!(std::fs::read_to_string(&a).unwrap(), text);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn words_typed_while_a_change_waits_are_still_auto_saved() {
+        let (dir, ctx, mut app) = asked_about_a("held-typed", true, false);
+        let a = dir.join("a.md");
+        write_file(&ctx, &mut app, &a, "a\none\n");
+        app.text = "a\nmine\n".into();
+        assert_eq!(auto_save(&mut app), 0);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "a\nmine\n");
+        assert!(!app.dirty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_the_agent_opened_is_changed_only_once_it_has_read_it() {
+        let (dir, ctx, mut app) = asked_about_a("opened", false, true);
+        std::fs::write(dir.join("c.md"), "sea\n").unwrap();
+        app.agent_action(&ctx, "open_file", &dir.join("c.md").to_string_lossy()).unwrap();
+        // Not read yet: it waits for an answer, about the file just opened.
+        let (answer, _reply) = send(&ctx, &mut app, write("lake\n", false));
+        assert_eq!((app.text.as_str(), answer), ("sea\n", None));
+        assert_eq!(app.agent_accept_label(last_change(&app)).0, "Accept and Replace");
+        assert_eq!(read(&ctx, &mut app, true), "sea\n");
+        assert_eq!(send(&ctx, &mut app, write("ocean\n", false)).0, Some(true));
+        assert_eq!(app.text, "ocean\n");
+        assert_eq!(std::fs::read_to_string(dir.join("a.md")).unwrap(), "a\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_save_goes_on_when_the_agent_is_no_longer_at_work() {
+        for shown in [true, false] {
+            for how in ["stopped", "failed", "connection lost", "another connection", "session deleted"] {
+                println!("session shown {shown}, {how}");
+                let (dir, ctx, mut app) = asked_about_a("held-until", true, false);
+                let a = dir.join("a.md");
+                write_file(&ctx, &mut app, &a, "a\none\n");
+                let k = last_change(&app);
+                if !shown {
+                    app.agent.new_session();
+                }
+                assert_eq!(auto_save(&mut app), 0);
+                assert_eq!(std::fs::read_to_string(&a).unwrap(), "a\none\n", "left alone during the turn");
+                app.agent.switch_to(0);
+                match how {
+                    "stopped" => app.agent_stop(), // and the agent never answers
+                    "failed" => app.agent_event(&ctx, Ev::Error("The agent stopped.".into())),
+                    "connection lost" => app.agent_event(&ctx, Ev::Status { connected: false, note: "Claude Code stopped.".into() }),
+                    "another connection" => app.agent.conn = None,
+                    _ => app.agent.delete_session(),
+                }
+                if !shown && how != "session deleted" {
+                    app.agent.switch_to(1);
+                }
+                assert_eq!(auto_save(&mut app), 0);
+                assert_eq!(std::fs::read_to_string(&a).unwrap(), "a\n");
+                assert!(!app.dirty());
+                // The card can still be decided.
+                if how != "session deleted" {
+                    app.agent.switch_to(0);
+                    app.agent_edit_decide(&ctx, k, true);
+                    assert_eq!(auto_save(&mut app), 0);
+                    assert_eq!(std::fs::read_to_string(&a).unwrap(), "a\none\n");
+                }
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    #[test]
+    fn accepting_during_the_turn_leaves_the_agents_next_change_in_the_file() {
+        let (dir, ctx, mut app) = asked_about_a("held-accept", true, false);
+        let a = dir.join("a.md");
+        write_file(&ctx, &mut app, &a, "a\none\n");
+        let first = last_change(&app);
+        write_file(&ctx, &mut app, &a, "a\none\ntwo\n");
+        let second = last_change(&app);
+        app.agent_edit_decide(&ctx, first, true);
+        assert_eq!(auto_save(&mut app), 0);
+        assert_eq!((app.text.as_str(), std::fs::read_to_string(&a).unwrap().as_str()), ("a\none\n", "a\none\ntwo\n"));
+        app.agent_edit_decide(&ctx, second, true);
+        assert_eq!((app.text.as_str(), app.dirty()), ("a\none\ntwo\n", false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_card_that_says_auto_save_writes_your_text_is_true_during_the_turn() {
+        // A change that keeps the person's words waits; then auto-accept is
+        // turned on, and the next change drops them.
+        let (dir, ctx, mut app) = asked_about_a("held-true", true, false);
+        let a = dir.join("a.md");
+        app.text = "a\nmine\n".into();
+        write_file(&ctx, &mut app, &a, "a best\nmine\n");
+        app.agent.settings.auto_edits = true;
+        write_file(&ctx, &mut app, &a, "a better\n");
+        let k = last_change(&app);
+        assert!(matches!(&app.agent.items[k - 1], Item::Error(t) if t.contains("until Auto Save writes your text to it")));
+        assert_eq!(auto_save(&mut app), 0);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "a\nmine\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

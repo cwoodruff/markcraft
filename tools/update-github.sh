@@ -87,8 +87,10 @@ if [ "$RELEASE" = 1 ]; then
     echo "==> Publishing release $TAG"
     git tag -a "$TAG" -m "MarkCraft $VERSION"
     git push -q origin "$TAG"
-    echo "    GitHub is now building the installers; they appear on the repository's"
-    echo "    Releases page in about 15 minutes."
+    echo "    GitHub now runs the tests on Mac, Windows and Linux. If they all pass, it"
+    echo "    builds the installers; they appear on the repository's Releases page about"
+    echo "    15 minutes after the tests finish. If a test fails, nothing is published:"
+    echo "    the repository's Actions tab shows which one."
 fi
 
 URL=$(git remote get-url origin | sed -E 's#^git@github.com:#https://github.com/#; s#\.git$##')
