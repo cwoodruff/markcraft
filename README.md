@@ -120,7 +120,8 @@ change into the wrong document.
   them when Auto Save was on. Now it asks, or saves first. Where MarkCraft isn't
   allowed to bring its window back, as on some Linux desktops, open the window
   yourself to answer. If you close it again after 10 seconds instead, it closes,
-  and your unsaved text is offered at the next start.
+  and your unsaved text is offered at the next start. On Windows, saving first
+  works, but the question stays hidden (see the known issues).
 - Mac: quitting while an Open, Open Folder or Save As window was showing, with
   nothing unsaved, could crash MarkCraft. Now it quits normally. No text was
   lost.
@@ -147,9 +148,22 @@ change into the wrong document.
   documents in other tabs.
 - Equations are typeset faster: about 40% less time in our test build, and 37%
   fewer processor instructions per equation in the release build.
-- Installers are only published once the tests pass on macOS, Windows and Linux.
+- Installers are only published once the tests pass on macOS, Windows and Linux
+  (for this release, except one speed test on Windows).
 
 Known issues:
+- On Windows, if you close MarkCraft while it's minimized and it has unsaved text
+  to ask about, its window comes back but the question stays hidden, and
+  MarkCraft keeps the processor busy. This happens with Auto Save off, or when
+  Auto Save can't save the text, as in a document without a file. **If the window
+  comes back without a question, don't type:** a key can answer it, and "n" closes
+  MarkCraft without saving. To get out, end MarkCraft in Task Manager: it offers
+  the text from its recovery drafts at the next start. If it closed because of a
+  key, look in **File ▸ Recover Unsaved Drafts…**. Save before you minimize or
+  close. A fix is planned for the next release.
+- On Windows, letters can go missing while you type, in short gaps every few
+  seconds. We don't know the cause yet, and earlier versions probably do it too.
+  Check what you typed. A fix is planned for the next release.
 - The assistant can still replace something you typed without asking, in two
   cases. One: you typed a short word it hasn't seen (while it works, or before
   you asked without saving), and the same word is elsewhere in the document.
