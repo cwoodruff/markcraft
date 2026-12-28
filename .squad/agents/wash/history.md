@@ -28,3 +28,9 @@
 - An agent's direct write to a file goes into the document automatically only if the document equalled the file's previous contents (modulo CRLF); otherwise it waits as a card. "The agent was sent the unsaved text" is not proof that its version contains it.
 - `Drafts.failed` is keyed by draft id (not path: one file can be in two tabs). `change_tab` replaces any tab's text with undo; File History keeps its document's draft id and uses it.
 - The scratchpad is shared between agents: work in an own named folder and delete only that.
+
+
+### 2026-12-28: Windows access-rule tests on the build server
+- The GitHub Windows runner's TEMP gives new files and folders their rules (SYSTEM, Administrators, user: F) without the inherited mark (I), so `icacls /inheritance:r /grant:r` leaves full access in place. Run `/reset` first, and assert the rules left. `safe_write.rs` tests use the `only` helper for this.
+- A Windows file can be deleted with DELETE on the file or DELETE_CHILD on its folder. Opening the file with DELETE accounts for both, and matched what a rename over it really did.
+- In a folder with only (RX,W), a new temporary file can't be deleted again, so the no-delete check must come before making one.
