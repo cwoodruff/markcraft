@@ -69,9 +69,10 @@ jobs:
 
           echo "After cleanup:"
           df -h /
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
+          toolchain: stable
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       # Optional: sign and notarize with your Apple Developer ID. Add these
       # repository secrets (Settings > Secrets and variables > Actions):
@@ -111,7 +112,7 @@ jobs:
           df -i "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
           du -sh "$RUNNER_TEMP" 2>/dev/null || true
           du -sh target target/* dist 2>/dev/null || true
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: MarkCraft-macOS
           path: dist/*.dmg
@@ -120,8 +121,10 @@ jobs:
     needs: test
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: stable
       - name: Build
         run: cargo build --release
       - name: Install NSIS
@@ -132,7 +135,7 @@ jobs:
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches.Groups[1].Value
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           & "${env:ProgramFiles(x86)}\NSIS\makensis.exe" /DVERSION=$version packaging\windows\markcraft.nsi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: MarkCraft-Windows
           path: dist/*.exe
@@ -142,8 +145,10 @@ jobs:
     # An older Ubuntu so the build also runs on older Linux laptops.
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: stable
       - name: System libraries
         run: |
           sudo apt-get update
@@ -158,7 +163,7 @@ jobs:
           cargo deb --no-build --output dist/
       - name: Make .tar.gz
         run: sh packaging/linux/make-tarball.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: MarkCraft-Linux
           path: |
@@ -170,10 +175,10 @@ jobs:
     needs: [test, macos, windows, linux]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: installers
           merge-multiple: true
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           files: installers/*
