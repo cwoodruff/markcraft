@@ -39,6 +39,10 @@ use std::sync::{Arc, Mutex};
 
 const LIVE_ID: &str = "live-editor";
 const SOURCE_ID: &str = "source-editor";
+/// Closing or quitting that was put off but that the window never took up (it
+/// can't be shown, say) doesn't hold up the next try after this long. The
+/// recovery drafts are then offered at the next start.
+const GIVE_UP: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Mode {
@@ -254,6 +258,11 @@ struct App {
     shot_waits: u32,
     last_cursor: Option<(Id, usize)>,
     allow_close: bool,
+    /// Since when closing waits for input, or for the window to be shown (see `closing`).
+    close_waits: Option<std::time::Instant>,
+    /// The time of the input eframe has just handed over, and whether any of it
+    /// still has to go into the document (see `close_unseen`).
+    last_input: (Option<f64>, bool),
     reset_editors: bool,
     restore_cursor: usize,
     /// Selection (editor, start, end) from the last frame the editor had focus.
@@ -444,6 +453,8 @@ impl App {
         shot_waits: 0,
             last_cursor: None,
             allow_close: false,
+            close_waits: None,
+            last_input: (None, false),
             reset_editors: false,
             restore_cursor: 0,
             last_selection: None,
@@ -735,6 +746,140 @@ impl App {
         (0..self.docs.len())
             .filter(|&i| if i == self.active { self.dirty() } else { self.docs[i].dirty() })
             .count()
+    }
+
+    /// Whether closing has to ask first. Any other reason to ask belongs here
+    /// too, with its question in `closing`.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn asks_before_closing(&self) -> bool {
+        !self.allow_close && self.unsaved_count() > 0
+    }
+
+    /// Closing the window, and quitting on the Mac. This comes after the editor
+    /// in `ui`, and waits for input that needs another frame: all that was typed,
+    /// pasted or chosen before goes into the document before anything is asked,
+    /// saved or closed.
+    fn closing(&mut self, ctx: &egui::Context) {
+        while let Ok(cmd) = self.cmd_rx.try_recv() {
+            self.cmds.push(cmd);
+        }
+        self.tell_quit(&[]);
+        let asked = ctx.input(|i| i.viewport().close_requested()) && !self.allow_close;
+        if self.input_waiting(&[]) {
+            if asked {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.close_waits.get_or_insert_with(std::time::Instant::now);
+            }
+            ctx.request_repaint();
+            return;
+        }
+        let waited = self.close_waits.take().is_some();
+        // On the Mac, a quit that was put off closes the window too.
+        #[cfg(target_os = "macos")]
+        let quit = macos_open::take_quit();
+        #[cfg(not(target_os = "macos"))]
+        let quit = false;
+        let closing = (asked || waited || quit) && !self.allow_close;
+        // Auto Save: documents that have a file are saved, not asked about.
+        // One that can't be is asked about below, with the reason.
+        if closing && self.auto_save {
+            self.auto_save_now();
+        }
+        // Closing with unsaved changes asks first.
+        if closing {
+            let unsaved = self.unsaved_count();
+            if unsaved == 1 && self.dirty() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                if self.confirm_discard() {
+                    self.allow_close = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            } else if unsaved > 0 {
+                // Several tabs have changes: offer to save them all.
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                let r = rfd::MessageDialog::new()
+                    .set_title("Save changes?")
+                    .set_description(format!(
+                        "{} unsaved changes. Do you want to save before closing?{}",
+                        if unsaved == 1 { "1 document has".to_string() } else { format!("{unsaved} documents have") },
+                        self.save_problems(0..self.docs.len())
+                    ))
+                    .set_buttons(rfd::MessageButtons::YesNoCancelCustom(
+                        "Save All".into(),
+                        "Don't Save".into(),
+                        "Cancel".into(),
+                    ))
+                    .show();
+                let close = match r {
+                    rfd::MessageDialogResult::Yes => self.save_all(ctx).1,
+                    rfd::MessageDialogResult::Custom(s) if s == "Save All" => self.save_all(ctx).1,
+                    rfd::MessageDialogResult::No => true,
+                    rfd::MessageDialogResult::Custom(s) if s == "Don't Save" => true,
+                    _ => false,
+                };
+                if close {
+                    self.allow_close = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            } else if quit || waited {
+                // Nothing to ask (any more: Auto Save may just have saved everything).
+                self.allow_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            #[cfg(target_os = "macos")]
+            if !self.allow_close && unsaved > 0 {
+                macos_open::stayed();
+            }
+            // The title and the tabs may have changed since they were drawn.
+            ctx.request_repaint();
+        }
+        // Leaving normally: the next start won't offer to recover drafts.
+        if self.allow_close || asked && self.unsaved_count() == 0 {
+            self.drafts_end();
+        }
+    }
+
+    /// Closing the window while it isn't drawn (minimized, say): eframe then runs
+    /// only `logic`, and closes unless told not to. True when the window has to
+    /// be shown first, so that `closing` can ask or save.
+    fn close_unseen(&mut self, ctx: &egui::Context) -> bool {
+        let (time, waiting) = self.last_input;
+        // Without a frame, egui still has the time of the last one.
+        let drawn = ctx.input(|i| i.raw.time) == time;
+        if drawn || !ctx.input(|i| i.viewport().close_requested()) {
+            return false;
+        }
+        if self.allow_close || !waiting && self.unsaved_count() == 0 {
+            self.drafts_end();
+            return false;
+        }
+        self.write_drafts();
+        if self.close_waits.get_or_insert_with(std::time::Instant::now).elapsed() >= GIVE_UP {
+            return false;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        true
+    }
+
+    /// Whether some input isn't in the document yet: of `events`, which the
+    /// editor hasn't had, or queued for the next frame.
+    fn input_waiting(&self, events: &[egui::Event]) -> bool {
+        use egui::Event as E;
+        !self.cmds.is_empty()
+            || !self.raw_events.is_empty()
+            || events.iter().any(|e| {
+                matches!(e, E::Text(_) | E::Paste(_) | E::PasteImage(_) | E::Cut | E::Key { pressed: true, .. } | E::Ime(egui::ImeEvent::Commit(_)))
+            })
+    }
+
+    /// Tells a quit on the Mac whether it can go ahead.
+    fn tell_quit(&self, events: &[egui::Event]) {
+        #[cfg(target_os = "macos")]
+        if self.native.is_some() {
+            macos_open::set_ask_first(self.asks_before_closing(), !self.allow_close && self.input_waiting(events));
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = events;
     }
 
     /// Saves every open document with changes. Documents that have a file are
@@ -3351,6 +3496,13 @@ impl eframe::App for App {
     /// Runs even while the window is minimized, hidden or covered (when its
     /// drawing code doesn't), so files sent by Finder open straight away.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(target_os = "macos")]
+        let _running = macos_open::running();
+        // Quitting: the unsaved text is kept, also when the window can't be shown to ask.
+        #[cfg(target_os = "macos")]
+        if macos_open::take_keep_drafts() {
+            self.write_drafts();
+        }
         // Files opened while MarkCraft runs (File Explorer, a file manager):
         // each in its own tab, and the window comes to the front.
         let handed: Vec<PathBuf> = self.handed_over.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
@@ -3382,6 +3534,19 @@ impl eframe::App for App {
                 ctx.request_repaint();
             }
         }
+        // Closing or quitting with unsaved changes: the window has to be seen to ask.
+        let show = self.close_unseen(ctx);
+        #[cfg(target_os = "macos")]
+        let show = macos_open::take_show() || show;
+        if show {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            // Where a program may not do that (Wayland), it can only call for attention.
+            #[cfg(not(target_os = "macos"))]
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+            ctx.request_repaint();
+        }
         let _ = ctx;
     }
 
@@ -3396,16 +3561,24 @@ impl eframe::App for App {
             }
         }
         raw.events.append(&mut self.raw_events);
+        self.last_input = (raw.time, self.input_waiting(&raw.events));
+        self.tell_quit(&raw.events);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        #[cfg(target_os = "macos")]
+        let _running = macos_open::running();
         let ctx = ui.ctx().clone();
         self.apply_theme(&ctx);
 
         // Run queued commands (menu clicks arrive here).
-        for cmd in std::mem::take(&mut self.cmds) {
+        for _ in 0..self.cmds.len() {
+            let cmd = self.cmds.remove(0);
+            // It may show a dialog, and a quit may arrive meanwhile.
+            self.tell_quit(&ctx.input(|i| i.events.clone()));
             self.run(&ctx, cmd);
         }
+        self.tell_quit(&ctx.input(|i| i.events.clone()));
         #[cfg(not(target_os = "macos"))]
         self.shortcuts(&ctx);
         self.reset_editor_state(&ctx);
@@ -3425,50 +3598,6 @@ impl eframe::App for App {
             n.set_themes(false, &names, at);
             let (names, at) = self.theme_menu(true);
             n.set_themes(true, &names, at);
-        }
-
-        // Auto Save: documents that have a file are saved, not asked about.
-        // One that can't be is asked about below, with the reason.
-        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.auto_save {
-            self.auto_save_now();
-        }
-        // Closing with unsaved changes asks first.
-        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
-            let unsaved = self.unsaved_count();
-            if unsaved == 1 && self.dirty() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                if self.confirm_discard() {
-                    self.allow_close = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-            } else if unsaved > 0 {
-                // Several tabs have changes: offer to save them all.
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                let r = rfd::MessageDialog::new()
-                    .set_title("Save changes?")
-                    .set_description(format!(
-                        "{} unsaved changes. Do you want to save before closing?{}",
-                        if unsaved == 1 { "1 document has".to_string() } else { format!("{unsaved} documents have") },
-                        self.save_problems(0..self.docs.len())
-                    ))
-                    .set_buttons(rfd::MessageButtons::YesNoCancelCustom(
-                        "Save All".into(),
-                        "Don't Save".into(),
-                        "Cancel".into(),
-                    ))
-                    .show();
-                let close = match r {
-                    rfd::MessageDialogResult::Yes => self.save_all(&ctx).1,
-                    rfd::MessageDialogResult::Custom(s) if s == "Save All" => self.save_all(&ctx).1,
-                    rfd::MessageDialogResult::No => true,
-                    rfd::MessageDialogResult::Custom(s) if s == "Don't Save" => true,
-                    _ => false,
-                };
-                if close {
-                    self.allow_close = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-            }
         }
 
         // Only tell the window about a new title when it changes: sending it
@@ -3530,6 +3659,7 @@ impl eframe::App for App {
         }
 
         self.agent_poll(&ctx);
+        self.tell_quit(&ctx.input(|i| i.events.clone()));
         // Git: the open folder's repository (or the document's, without one).
         let git_target = self.folder.clone().or_else(|| self.path.clone());
         self.git.update(&ctx, git_target.as_deref());
@@ -3591,11 +3721,9 @@ impl eframe::App for App {
             self.format_bar(&ctx, page);
         }
 
+        self.closing(&ctx);
         self.screenshot_tick(&ctx);
-        // Leaving normally: the next start won't offer to recover drafts.
-        if ctx.input(|i| i.viewport().close_requested()) && (self.allow_close || self.unsaved_count() == 0) {
-            self.drafts_end();
-        }
+        self.tell_quit(&[]);
     }
 }
 
@@ -5064,6 +5192,295 @@ mod tests {
         // "Notes.md" itself was chosen, and the save window asked.
         make_document(notes.clone()).1.unwrap();
         assert_eq!(std::fs::read_to_string(&notes).unwrap(), "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn closing_asks_about_unsaved_changes_in_any_tab() {
+        let mut app = App::for_test();
+        assert!(!app.asks_before_closing());
+        app.text = "new".into();
+        assert!(app.asks_before_closing(), "in front");
+        app.saved_text = "new".into();
+        app.docs.push(Doc { text: "new".into(), ..Default::default() });
+        assert!(app.asks_before_closing(), "in the background");
+        // Once answered, it's closing: a second quit isn't held up.
+        app.allow_close = true;
+        assert!(!app.asks_before_closing());
+    }
+
+    /// Runs frames of the whole window as eframe does, with `events` and the
+    /// close button (or on the Mac also a quit) in the first, until it closes.
+    fn close_with(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>, quit: bool) {
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut close = !quit;
+        #[cfg(target_os = "macos")]
+        if quit {
+            macos_open::put_off_for_test();
+        }
+        let mut events = Some(events);
+        for _ in 0..10 {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 900.0))),
+                events: events.take().unwrap_or_default(),
+                focused: true,
+                ..Default::default()
+            };
+            if close {
+                raw.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+            }
+            eframe::App::raw_input_hook(app, ctx, &mut raw);
+            let mut out = ctx.run_ui(raw, |ui| eframe::App::ui(app, ui, &mut frame));
+            out.textures_delta.clear();
+            let sent = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+            if close && !sent.contains(&egui::ViewportCommand::CancelClose) {
+                return;
+            }
+            close = sent.contains(&egui::ViewportCommand::Close);
+        }
+        panic!("the window never closed");
+    }
+
+    #[test]
+    fn input_that_came_before_closing_is_saved() {
+        let dir = std::env::temp_dir().join(format!("markcraft-close-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.md");
+        let mut wrong = Vec::new();
+        for quit in if cfg!(target_os = "macos") { &[false, true][..] } else { &[false][..] } {
+            for unsaved in [false, true] {
+                // The menu's Paste and Cut take a frame more than ⌘V's or a key's own event.
+                for how in ["nothing", "key", "paste", "menu paste", "menu cut"] {
+                    std::fs::write(&file, "one\n").unwrap();
+                    let ctx = egui::Context::default();
+                    setup_fonts(&ctx, None, None, None);
+                    let mut app = App::for_test();
+                    app.auto_save = true;
+                    app.spell_on = false;
+                    app.path = Some(file.clone());
+                    app.saved_text = "one\n".into();
+                    app.text = if unsaved { "one\nA" } else { "one\n" }.into();
+                    let end = app.text.chars().count();
+                    let mut frame = eframe::Frame::_new_kittest();
+                    for _ in 0..3 {
+                        app.select_range(&ctx, if how == "menu cut" { end - 1 } else { end }, end, true);
+                        ctx.run_ui(Default::default(), |ui| eframe::App::ui(&mut app, ui, &mut frame)).textures_delta.clear();
+                    }
+                    let start = app.text.clone();
+                    let mut events = Vec::new();
+                    match how {
+                        "key" => events.push(egui::Event::Text("B".into())),
+                        "paste" => events.push(egui::Event::Paste("B".into())),
+                        "menu paste" => app.raw_events.push(egui::Event::Paste("B".into())),
+                        "menu cut" => app.cmd_tx.send(Cmd::Cut).unwrap(),
+                        _ => {}
+                    }
+                    let want = match how {
+                        "nothing" => start,
+                        "menu cut" => start[..start.len() - 1].to_string(),
+                        _ => start + "B",
+                    };
+                    close_with(&mut app, &ctx, events, *quit);
+                    let got = std::fs::read_to_string(&file).unwrap();
+                    if got != want || app.text != want {
+                        wrong.push(format!("quit {quit}, unsaved {unsaved}, {how}: file {got:?}, editor {:?}, wanted {want:?}", app.text));
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    /// What eframe does with the close button while the window isn't drawn:
+    /// `logic` only, and it closes unless the commands say `CancelClose`.
+    fn close_undrawn(app: &mut App, ctx: &egui::Context, time: f64, events: &[egui::Event]) -> Vec<egui::ViewportCommand> {
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut raw = egui::RawInput { time: Some(time), events: events.to_vec(), ..Default::default() };
+        raw.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+        eframe::App::raw_input_hook(app, ctx, &mut raw);
+        let mut out = ctx.run_logic(&raw, |ctx| eframe::App::logic(app, ctx, &mut frame));
+        out.viewport_commands.remove(&egui::ViewportId::ROOT).unwrap_or_default()
+    }
+
+    /// Runs a frame of the visible window as eframe does. Returns whether it
+    /// closes, and whether it asks to be closed next.
+    fn draw_frame(app: &mut App, ctx: &egui::Context, time: f64, events: Vec<egui::Event>, close: bool) -> (bool, bool) {
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 900.0))),
+            time: Some(time),
+            events,
+            focused: true,
+            ..Default::default()
+        };
+        if close {
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+        }
+        eframe::App::raw_input_hook(app, ctx, &mut raw);
+        let mut out = ctx.run_ui(raw, |ui| {
+            eframe::App::logic(app, &ui.ctx().clone(), &mut frame);
+            eframe::App::ui(app, ui, &mut frame);
+        });
+        out.textures_delta.clear();
+        let sent = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+        (close && !sent.contains(&egui::ViewportCommand::CancelClose), sent.contains(&egui::ViewportCommand::Close))
+    }
+
+    #[test]
+    fn closing_a_window_that_isnt_drawn_never_loses_text() {
+        let dir = std::env::temp_dir().join(format!("markcraft-close-undrawn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let drafts = dir.join("Drafts");
+        std::fs::create_dir_all(&drafts).unwrap();
+        let file = dir.join("a.md");
+        let mut wrong = Vec::new();
+        for auto_save in [false, true] {
+            for (unsaved, typed, menu) in [(false, false, false), (true, false, false), (false, true, false), (true, true, false), (false, false, true)] {
+                let what = format!("auto save {auto_save}, unsaved {unsaved}, typed {typed}, menu {menu}");
+                std::fs::write(&file, "one\n").unwrap();
+                let ctx = egui::Context::default();
+                setup_fonts(&ctx, None, None, None);
+                let mut app = App::for_test();
+                app.auto_save = auto_save;
+                app.spell_on = false;
+                app.drafts.dir = Some(drafts.clone());
+                app.path = Some(file.clone());
+                app.saved_text = "one\n".into();
+                app.text = if unsaved { "one\nA" } else { "one\n" }.into();
+                let end = app.text.chars().count();
+                for i in 0..3 {
+                    app.select_range(&ctx, end, end, true);
+                    draw_frame(&mut app, &ctx, i as f64 / 60.0, vec![], false);
+                }
+                let mut want = app.text.clone();
+                let mut events = Vec::new();
+                if typed {
+                    events.push(egui::Event::Text("B".into()));
+                    want.push('B');
+                }
+                if menu {
+                    app.cmd_tx.send(Cmd::Cut).unwrap();
+                }
+
+                use egui::ViewportCommand as V;
+                let sent = close_undrawn(&mut app, &ctx, 1.0, &events);
+                let stays = sent.contains(&V::CancelClose);
+                if stays != (unsaved || typed || menu) {
+                    wrong.push(format!("{what}: stays open: {stays}"));
+                    continue;
+                }
+                if !stays {
+                    continue;
+                }
+                if !sent.contains(&V::Minimized(false)) || !sent.contains(&V::Focus) {
+                    wrong.push(format!("{what}: not brought back: {sent:?}"));
+                }
+                let kept = std::fs::read_dir(&drafts).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "md"));
+                let kept: Vec<String> = kept.map(|e| std::fs::read_to_string(e.path()).unwrap()).collect();
+                if kept != if unsaved { vec!["one\nA".to_string()] } else { vec![] } {
+                    wrong.push(format!("{what}: drafts {kept:?}"));
+                }
+                // Back on screen it takes in the input, saves and closes. (With
+                // Auto Save off it asks, which a test can't answer.)
+                if auto_save {
+                    let (mut close, mut closed) = (false, false);
+                    for i in 0..6 {
+                        let (gone, again) = draw_frame(&mut app, &ctx, 1.1 + i as f64 / 60.0, std::mem::take(&mut events), close);
+                        closed |= gone;
+                        close = again;
+                    }
+                    let got = std::fs::read_to_string(&file).unwrap();
+                    if !closed || got != want {
+                        wrong.push(format!("{what}: closed {closed}, file {got:?}, wanted {want:?}"));
+                    }
+                }
+                let _ = std::fs::remove_dir_all(&drafts);
+                std::fs::create_dir_all(&drafts).unwrap();
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn a_window_that_cant_be_shown_closes_in_the_end() {
+        use egui::ViewportCommand::CancelClose;
+        let dir = std::env::temp_dir().join(format!("markcraft-close-unshown-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ctx = egui::Context::default();
+        let mut app = App::for_test();
+        app.drafts.dir = Some(dir.clone());
+        app.text = "new".into();
+        assert!(close_undrawn(&mut app, &ctx, 1.0, &[]).contains(&CancelClose));
+        assert!(close_undrawn(&mut app, &ctx, 2.0, &[]).contains(&CancelClose), "too soon");
+        let since = app.close_waits.unwrap();
+        app.close_waits = since.checked_sub(GIVE_UP);
+        app.text = "newer".into();
+        assert!(!close_undrawn(&mut app, &ctx, 12.0, &[]).contains(&CancelClose));
+        let kept = std::fs::read_dir(&dir).unwrap().flatten().find(|e| e.path().extension().is_some_and(|x| x == "md")).unwrap();
+        assert_eq!(std::fs::read_to_string(kept.path()).unwrap(), "newer");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn input_the_editor_hasnt_had_holds_up_a_quit() {
+        let ctx = egui::Context::default();
+        let key = |pressed| egui::Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+        for (event, waits) in [
+            (egui::Event::Text("B".into()), true),
+            (egui::Event::Paste("B".into()), true),
+            (egui::Event::Cut, true),
+            (key(true), true),
+            (key(false), false),
+            (egui::Event::PointerMoved(Pos2::ZERO), false),
+        ] {
+            assert_eq!(App::for_test().input_waiting(std::slice::from_ref(&event)), waits, "{event:?}");
+        }
+        // A menu command, once eframe asks for input, and what it leads to.
+        let mut app = App::for_test();
+        assert!(!app.input_waiting(&[]));
+        app.cmd_tx.send(Cmd::Cut).unwrap();
+        eframe::App::raw_input_hook(&mut app, &ctx, &mut Default::default());
+        assert!(app.input_waiting(&[]));
+        app.cmds.clear();
+        app.raw_events.push(egui::Event::Cut);
+        assert!(app.input_waiting(&[]));
+    }
+
+    /// On the Mac, quitting only: `logic` runs while the window is minimized
+    /// or covered, `ui` doesn't.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn quitting_keeps_every_draft_without_drawing_the_window() {
+        let dir = std::env::temp_dir().join(format!("markcraft-quit-drafts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ctx = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut app = App::for_test();
+        app.drafts.dir = Some(dir.clone());
+        app.text = "in front, newer".into();
+        app.docs.push(Doc { text: "behind, newer".into(), saved_text: "behind".into(), path: Some(dir.join("b.md")), ..Default::default() });
+        app.docs.push(Doc { text: "saved".into(), saved_text: "saved".into(), ..Default::default() });
+        let drafts = || {
+            let mut all: Vec<String> = std::fs::read_dir(&dir)
+                .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "md")).map(|p| std::fs::read_to_string(p).unwrap()).collect())
+                .unwrap_or_default();
+            all.sort();
+            all
+        };
+        eframe::App::logic(&mut app, &ctx, &mut frame);
+        assert!(drafts().is_empty(), "only for a quit");
+        macos_open::keep_drafts_for_test();
+        eframe::App::logic(&mut app, &ctx, &mut frame);
+        assert_eq!(drafts(), ["behind, newer", "in front, newer"]);
+        // The next quit has what was typed since; a saved document needs none.
+        app.text += " still";
+        app.docs[1].saved_text = app.docs[1].text.clone();
+        macos_open::keep_drafts_for_test();
+        eframe::App::logic(&mut app, &ctx, &mut frame);
+        assert_eq!(drafts(), ["in front, newer still"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
