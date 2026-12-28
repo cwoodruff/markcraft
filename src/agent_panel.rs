@@ -5,6 +5,7 @@
 
 use crate::agent::{self, Choice, DiffLine, Ev, Kind, Scope};
 use crate::App;
+use crate::line_endings::{Endings, plain};
 use eframe::egui::{self, Align, Color32, CornerRadius, FontId, Key, Layout, RichText, Stroke, Vec2};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -27,6 +28,8 @@ pub struct Panel {
     /// Agents that write the file themselves (not through the app): the file
     /// as it was when the turn began, to notice their changes.
     watch: Option<Watch>,
+    /// Line endings to decide, in any session.
+    due: Vec<Due>,
     /// The command / server address being edited in the settings.
     edit_line: Option<(usize, String)>,
     /// Try connecting again then (after starting Ollama).
@@ -108,12 +111,12 @@ struct Made {
 ///   next to it is the same too.
 /// - Words added in several places always ask, even when all are kept.
 fn drops_words(known: Option<&str>, now: &str, new: &str) -> bool {
-    let plain = |t: &str| t.replace("\r\n", "\n");
-    let (now, new) = (plain(now), plain(new));
+    let (now, new) = (&*plain(now), &*plain(new));
     if now == new {
         return false;
     }
     let Some(known) = known.map(plain) else { return true };
+    let known = &*known;
     if known == now {
         return false;
     }
@@ -131,7 +134,7 @@ fn drops_words(known: Option<&str>, now: &str, new: &str) -> bool {
             let line = |l: &str| l.strip_suffix(' ').filter(|l| !l.ends_with(' ')).unwrap_or(l).to_string();
             t.lines().filter(|l| !l.trim().is_empty()).map(line).collect()
         };
-        return lines(&known) != lines(&now);
+        return lines(known) != lines(now);
     }
     // In whole words, and with the word before or after.
     let word_start = |t: &str| t.rfind(char::is_whitespace).map_or(0, |i| i + t[i..].chars().next().map_or(0, char::len_utf8));
@@ -148,7 +151,7 @@ fn drops_words(known: Option<&str>, now: &str, new: &str) -> bool {
             .filter(|&i| alone(t[..i].chars().next_back(), words.chars().next()) && alone(words.chars().next_back(), t[i + words.len()..].chars().next()))
             .collect()
     };
-    let kept = |words: &str| places(&new, words).len() >= places(&now, words).len();
+    let kept = |words: &str| places(new, words).len() >= places(now, words).len();
     let words = &now[start..end];
     let with_before = if before.is_empty() { places(new.trim_start(), words).first() == Some(&0) } else { kept(&now[word_start(before)..end]) };
     let with_after = if rest.is_empty() {
@@ -238,13 +241,39 @@ impl Panel {
         self.aim = s.aim;
     }
 
-    /// MarkCraft saved a document: `path` has `text` now. That's what a later
+    fn due_at(&mut self, path: &Path) -> Option<&mut Due> {
+        self.due.iter_mut().find(|d| agent::same_file(&d.path, path))
+    }
+
+    /// Whether an agent changed a file whose line endings aren't settled.
+    pub(crate) fn endings_due(&self) -> bool {
+        self.due.iter().any(|d| d.last != d.start)
+    }
+
+    /// Whether closing has line endings to put back: an agent changed a file's
+    /// text, and its line endings too. Nothing else about it holds up a quit,
+    /// nor does a change that still waits as a card: that's not put back.
+    pub(crate) fn endings_to_put_back(&self) -> bool {
+        let shown = (&self.items, &self.aim);
+        let waits = |path: &Path| self.sessions.iter().map(|s| (&s.items, &s.aim)).chain([shown]).any(|(items, aim)| change_waits(items, aim, path));
+        self.due.iter().any(|d| d.last != d.with_endings(&d.last) && (d.text || plain(&d.last) != plain(&d.start)) && !waits(&d.path))
+    }
+
+    /// The window closes: no agent is at work any more.
+    fn stop_all(&self) {
+        self.sessions.iter().map(|s| &s.conn).chain([&self.conn]).flatten().for_each(agent::Conn::stop);
+    }
+
+    /// MarkCraft saved a document: `path` has `raw` now. That's what a later
     /// Reject puts back, and what an agent's own change is told apart from.
-    pub(crate) fn saved(&mut self, path: &Path, text: &str) {
+    pub(crate) fn saved(&mut self, path: &Path, raw: &str) {
+        if let Some(d) = self.due_at(path) {
+            (d.start, d.last) = (raw.into(), raw.into());
+        }
         let shown = (&mut self.watch, &self.items, &mut self.aim);
         for (watch, items, aim) in self.sessions.iter_mut().map(|s| (&mut s.watch, &s.items, &mut s.aim)).chain([shown]) {
             if let Some(w) = watch.as_mut().filter(|w| agent::same_file(&w.path, path)) {
-                w.text = text.to_string();
+                w.text = raw.to_string();
                 w.modified = None; // look again: the agent may write right after
             }
             for (k, m) in &mut aim.edits {
@@ -432,6 +461,58 @@ struct Watch {
     trusted: bool,
 }
 
+/// A file an agent may write itself, from the start of its turn until its line
+/// endings are settled: no agent is at work on it (its turn ended, it was
+/// stopped or lost, its session deleted, or the document closed) and none of
+/// its changes to the file waits. Then, if a text change was kept, the file
+/// gets the line endings of `start` back; if only the line endings changed,
+/// the document takes them over. This is about what the agent changed, so the
+/// document's own (which may differ) count only when it's saved. What can't be
+/// done then stays due (see [`App::agent_settle`]).
+struct Due {
+    path: PathBuf,
+    doc: u64,
+    /// The file when the turn began, or as last saved.
+    start: String,
+    /// The file as an agent (or MarkCraft) was last seen to write it.
+    last: String,
+    /// A text change was put in the document.
+    text: bool,
+    /// Looked at since the last news.
+    tried: bool,
+    /// The person was told it failed.
+    said: bool,
+}
+
+impl Due {
+    fn new(path: PathBuf, doc: u64, raw: String) -> Due {
+        Due { path, doc, last: raw.clone(), start: raw, text: false, tried: false, said: false }
+    }
+
+    /// The file's text `raw` with the line endings it had at the start (as it
+    /// is, if it had no lines then).
+    fn with_endings(&self, raw: &str) -> String {
+        if self.start.contains('\n') {
+            Endings::of(&self.start).apply(&plain(raw)).into_owned()
+        } else {
+            raw.into()
+        }
+    }
+}
+
+/// Whether a session's change to this file waits as a card.
+fn change_waits(items: &[Item], aim: &Aim, path: &Path) -> bool {
+    items.iter().enumerate().any(|(k, i)| {
+        matches!(i, Item::Edit(Edit { state: EditState::Waiting, disk_before: Some((p, _)), .. }) if agent::same_file(p, path)) && !aim.edits.get(&k).is_some_and(|m| m.saved_since)
+    })
+}
+
+/// Whether a session's agent can still be working. After Stop, or when the
+/// connection was lost, the end of the turn may never be heard.
+fn at_work(conn: &Option<agent::Conn>, connected: bool, status: &str) -> bool {
+    conn.as_ref().is_some_and(|c| !c.cancel.load(std::sync::atomic::Ordering::Relaxed)) && (connected || status.starts_with("Starting"))
+}
+
 enum Item {
     User(String),
     Agent(String),
@@ -490,6 +571,7 @@ impl Default for Panel {
             show_settings: false,
             confirm_commands: false,
             watch: None,
+            due: Vec::new(),
             edit_line: None,
             retry_at: None,
             name: NEW_SESSION.into(),
@@ -568,6 +650,7 @@ impl App {
         }
         // The agent has the new text only if it had the rest of the old one.
         let now = now.clone();
+        self.agent.due.iter_mut().filter(|d| d.doc == id).for_each(|d| d.text = true);
         let aim = &mut self.agent.aim;
         for had in [&mut aim.seen, &mut aim.knows] {
             if !passage || had.get(&id) == Some(&now) {
@@ -766,6 +849,8 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
             return;
         }
         self.agent_connect(ctx);
+        self.agent.watch = None; // that of a turn that never ended
+        self.agent_settle(true);
         let path = self.agent_doc_path();
         let acp = self.agent.conn.as_ref().is_some_and(|c| c.def.kind == Kind::Acp);
         if acp && self.path.is_none() {
@@ -805,7 +890,7 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
         if acp && aim.knows.get(&doc) != Some(&self.text) {
             // It works from the file (or the working copy).
             match std::fs::read_to_string(&path) {
-                Ok(t) => self.agent_told(doc, t.replace("\r\n", "\n")),
+                Ok(t) => self.agent_told(doc, plain(&t).into_owned()),
                 Err(_) => drop(aim.knows.remove(&doc)),
             }
         } else if !acp && whole {
@@ -815,6 +900,18 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
         // Agents that write the file directly: notice what they change.
         self.agent.watch = acp.then(|| {
             let text = std::fs::read_to_string(&path).unwrap_or_default();
+            let others = self.agent.sessions.iter().filter_map(|s| s.watch.as_ref()).any(|w| agent::same_file(&w.path, &path));
+            if let Some(d) = self.agent.due_at(&path).filter(|d| others || d.last == text) {
+                // Still due, or another session is at work on it.
+                d.doc = doc;
+            } else if self.path.as_ref() == Some(&path) {
+                // Another program may have changed the line endings since.
+                if !self.dirty() && plain(&text) == self.text {
+                    self.set_endings(self.active, Endings::of(&text));
+                }
+                self.agent.due.retain(|d| !agent::same_file(&d.path, &path));
+                self.agent.due.push(Due::new(path.clone(), doc, text.clone()));
+            }
             Watch { modified: std::fs::metadata(&path).and_then(|m| m.modified()).ok(), path: path.clone(), doc, text, checked: Instant::now(), trusted: false }
         });
         if let Some(c) = &self.agent.conn {
@@ -894,6 +991,7 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
             }
         }
         self.agent_poll_shown(ctx);
+        self.agent_settle(false);
     }
 
     fn agent_poll_shown(&mut self, ctx: &egui::Context) {
@@ -1003,14 +1101,14 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
                     let _ = reply.send(text);
                 } else if let Some(text) = std::fs::read_to_string(&self.agent.aim.conn.0).ok().filter(|_| id == self.agent.aim.conn.1) {
                     // Closed: what its file has.
-                    let _ = reply.send(text);
+                    let _ = reply.send(plain(&text).into_owned());
                 } else {
                     self.agent.items.push(Item::Error("The assistant wanted to read a document that has been closed.".into()));
                 }
             }
             Ev::WriteDoc { .. } | Ev::EditDoc { .. } => {
                 let (text, approved, passage, reply) = match e {
-                    Ev::WriteDoc { text, approved, reply } => (text, approved, None, reply),
+                    Ev::WriteDoc { text, approved, reply } => (plain(&text).into_owned(), approved, None, reply),
                     Ev::EditDoc { base, text, reply } => (text, false, Some(base), reply),
                     _ => return,
                 };
@@ -1066,8 +1164,7 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
                 } else if reason == "refusal" {
                     items.push(Item::Note("The agent declined.".into()));
                 }
-                self.agent_watch_now(ctx);
-                self.agent.watch = None;
+                self.agent_watch_end(ctx);
                 self.agent_close_waiting();
                 self.agent.save_sessions();
                 if std::mem::take(&mut self.agent.drafting_commit) && reason != "cancelled" {
@@ -1082,8 +1179,7 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
                 self.agent.busy = false;
                 self.agent.drafting_commit = false;
                 items.push(Item::Error(e));
-                self.agent_watch_now(ctx);
-                self.agent.watch = None;
+                self.agent_watch_end(ctx);
                 self.agent_close_waiting();
                 // The message may not have reached the agent.
                 self.agent.aim.knows.clear();
@@ -1098,6 +1194,7 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
             c.stop();
         }
         self.agent_close_waiting();
+        self.agent_settle(true);
     }
 
     /// When a turn ends, questions it left open can't be answered any more.
@@ -1129,6 +1226,113 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
         }
     }
 
+    /// The turn is over: the last look at the file.
+    fn agent_watch_end(&mut self, ctx: &egui::Context) {
+        self.agent_watch_now(ctx);
+        self.agent.watch = None;
+        self.agent_settle(true);
+    }
+
+    /// The window closes: puts back what line endings still can be. What
+    /// can't be written stays as it is.
+    pub(crate) fn agent_closing(&mut self) {
+        self.agent_look();
+        if self.agent.endings_due() {
+            self.agent.stop_all();
+            self.agent_settle(true);
+        }
+    }
+
+    /// Notes what agents did to their files since the last check, for the line
+    /// endings only. (While the window isn't drawn, nothing is checked.)
+    pub(crate) fn agent_look(&mut self) {
+        let a = &mut self.agent;
+        let watches: Vec<_> = a.sessions.iter().map(|s| &s.watch).chain([&a.watch]).flatten().collect();
+        for d in a.due.iter_mut().filter(|d| watches.iter().any(|w| agent::same_file(&w.path, &d.path))) {
+            if let Ok(raw) = std::fs::read_to_string(&d.path) {
+                if raw != d.last {
+                    d.last = raw;
+                    d.tried = false;
+                }
+            }
+        }
+    }
+
+    /// Decides the line endings of files agents wrote themselves, once that's
+    /// settled (see [`Due`]). `again`: also those that couldn't be before.
+    pub(crate) fn agent_settle(&mut self, again: bool) {
+        let mut due = std::mem::take(&mut self.agent.due);
+        due.retain_mut(|d| (d.tried && !again) || self.agent_settle_file(d));
+        self.agent.due = due;
+    }
+
+    /// Whether `d` is still needed afterwards.
+    fn agent_settle_file(&mut self, d: &mut Due) -> bool {
+        let open = self.agent_doc(d.doc).and_then(|o| o.1).is_some_and(|p| agent::same_file(p, &d.path));
+        let a = &self.agent;
+        let shown = (&a.conn, a.connected, &a.status, &a.watch, &a.items, &a.aim);
+        let mut watched = false;
+        for (conn, connected, status, watch, items, aim) in a.sessions.iter().map(|s| (&s.conn, s.connected, &s.status, &s.watch, &s.items, &s.aim)).chain([shown]) {
+            let here = watch.as_ref().is_some_and(|w| agent::same_file(&w.path, &d.path));
+            watched |= here;
+            if (here && open && at_work(conn, connected, status)) || change_waits(items, aim, &d.path) {
+                return true;
+            }
+        }
+        d.tried = true;
+        let raw = match std::fs::read_to_string(&d.path) {
+            Ok(raw) => raw,
+            Err(e) => return watched || e.kind() != std::io::ErrorKind::NotFound,
+        };
+        // As it should be, or changed by someone else since: nothing to put back.
+        let kept = Endings::of(&d.start);
+        if raw == d.start || !d.start.contains('\n') || raw == kept.apply(&plain(&raw)) || raw != d.last {
+            return watched;
+        }
+        if !d.text && plain(&raw) == plain(&d.start) {
+            // Nothing but the line endings changed: that's what was wanted.
+            for i in 0..self.docs.len() {
+                let p = if i == self.active { &self.path } else { &self.docs[i].path };
+                if p.as_ref().is_some_and(|p| agent::same_file(p, &d.path)) {
+                    self.set_endings(i, Endings::of(&raw));
+                }
+            }
+            if open {
+                d.start = raw;
+            }
+            return watched;
+        }
+        let bytes = kept.apply(&plain(&raw)).into_owned();
+        if let Err(e) = crate::safe_write::write(&d.path, &bytes) {
+            if !std::mem::replace(&mut d.said, true) {
+                self.agent.items.push(Item::Error(format!("The assistant changed the file's line endings, and they couldn't be put back yet:\n{}\n{e}", d.path.display())));
+            }
+            return true;
+        }
+        self.agent.saved(&d.path, &bytes);
+        if self.endings.get(&d.doc) == Some(&kept) {
+            self.endings_saved(d.doc, &bytes);
+        }
+        (d.start, d.last) = (bytes.clone(), bytes);
+        self.agent.items.push(Item::Note("The assistant's version had other line endings. The file keeps the ones it had.".into()));
+        watched
+    }
+
+    /// Tab `i` has its document from `path`, which has `raw`: notes its line
+    /// endings. What an agent did to them isn't taken over here; what someone
+    /// else (git, say) made of the file is.
+    pub(crate) fn endings_of_file(&mut self, i: usize, path: &Path, raw: &str) {
+        let mut endings = Endings::of(raw);
+        if let Some(d) = self.agent.due_at(path) {
+            if d.last != raw {
+                *d = Due::new(d.path.clone(), d.doc, raw.into());
+            } else if d.start.contains('\n') {
+                endings = Endings::of(&d.start);
+            }
+        }
+        self.set_endings(i, endings);
+    }
+
     fn agent_watch_now(&mut self, ctx: &egui::Context) {
         let Some(w) = self.agent.watch.as_mut() else { return };
         w.checked = Instant::now();
@@ -1137,11 +1341,17 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
             return;
         }
         w.modified = modified;
-        let Ok(now) = std::fs::read_to_string(&w.path) else { return };
-        let before = std::mem::replace(&mut w.text, now.clone());
+        let Ok(raw) = std::fs::read_to_string(&w.path) else { return };
+        let now = plain(&raw).into_owned();
+        let before = std::mem::replace(&mut w.text, raw.clone());
         let (path, id, trusted) = (w.path.clone(), w.doc, w.trusted);
         let open = self.agent_doc(id).map(|d| d.0.to_string());
-        if now == before || open.as_ref() == Some(&now) {
+        if let Some(d) = self.agent.due_at(&path).filter(|d| d.last != raw) {
+            d.last = raw;
+            d.tried = false;
+        }
+        // (A change of nothing but line endings is decided later: see `Due`.)
+        if now == plain(&before) || open.as_ref() == Some(&now) {
             return;
         }
         // Its version may lack what the document has besides, saved or not.
@@ -1169,8 +1379,10 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
             self.agent.items.push(Item::Error(format!("{say} {ACCEPT_REPLACES}")));
         }
         // (Its document closed: Reject can still put the file back.)
-        let base = open.unwrap_or_else(|| before.clone());
+        let base = open.unwrap_or_else(|| plain(&before).into_owned());
         let lines = agent::diff(&base, &now);
+        // What Reject puts back doesn't have line endings from a step before.
+        let before = self.agent.due_at(&path).map_or_else(|| before.clone(), |d| d.with_endings(&before));
         self.agent.aim.edits.insert(self.agent.items.len(), Made { doc: id, base, drops, passage: false, saved_since: false });
         self.agent.items.push(Item::Edit(Edit { lines, text: now, state: EditState::Waiting, reply: None, disk_before: Some((path, before)) }));
     }
@@ -1188,18 +1400,15 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
         let shown = (&a.conn, a.connected, &a.status, &a.watch, &a.items, &a.aim);
         let mut held = false;
         for (conn, connected, status, watch, items, aim) in a.sessions.iter().map(|s| (&s.conn, s.connected, &s.status, &s.watch, &s.items, &s.aim)).chain([shown]) {
-            // The watch goes when the turn ends. After Stop, or when the
-            // connection was lost, that may never be heard.
-            let at_work = conn.as_ref().is_some_and(|c| !c.cancel.load(std::sync::atomic::Ordering::Relaxed))
-                && (connected || status.starts_with("Starting"))
-                && watch.as_ref().is_some_and(|w| w.doc == id && agent::same_file(&w.path, path));
+            // The watch goes when the turn ends.
+            let at_work = at_work(conn, connected, status) && watch.as_ref().is_some_and(|w| w.doc == id && agent::same_file(&w.path, path));
             for (k, m) in aim.edits.iter().filter(|(_, m)| m.doc == id && !m.saved_since) {
                 let Some(Item::Edit(Edit { state: EditState::Waiting, disk_before: Some((_, before)), .. })) = items.get(*k) else { continue };
                 if m.drops {
                     return false;
                 }
                 // (`before`: an earlier change was accepted.)
-                held |= at_work && (m.base == *text || before == text);
+                held |= at_work && (m.base == *text || plain(before) == *text);
             }
         }
         held
@@ -1226,8 +1435,9 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
         // done, the change isn't accepted and can still be rejected.
         if accept {
             let Made { doc: id, base, passage, .. } = made;
+            let before = disk.as_ref().map(|d| plain(&d.1));
             let mut from = vec![base.as_str()];
-            from.extend(disk.as_ref().map(|d| d.1.as_str()));
+            from.extend(before.as_deref());
             if let Err(why) = self.agent_change(ctx, id, &from, &proposed, passage) {
                 let next = if disk.is_some() && !saved_since { "Choose Reject to put the file back as it was." } else { "Choose Reject to dismiss it." };
                 self.agent.items.push(Item::Error(format!("{why} {next}")));
@@ -1244,13 +1454,13 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
         // The file has something newer (or had, if it was saved since): that
         // isn't overwritten.
         if let Some((path, before)) = put_back.clone() {
-            let now = std::fs::read_to_string(&path).ok();
+            let (now, before) = (std::fs::read_to_string(&path).ok().map(|t| plain(&t).into_owned()), plain(&before));
             let newer = self.agent.items[k + 1..].iter().any(|i| matches!(i, Item::Edit(e) if e.state == EditState::Waiting && e.disk_before.as_ref().is_some_and(|d| d.0 == path)));
-            if newer && !saved_since && now.as_ref() != Some(&before) {
+            if newer && !saved_since && now.as_deref() != Some(&*before) {
                 self.agent.items.push(Item::Error("The assistant changed the file again after this change. Reject the newer change first.".into()));
                 return;
             }
-            if saved_since || now.as_ref().is_some_and(|now| *now != proposed && *now != before) {
+            if saved_since || now.as_ref().is_some_and(|now| *now != proposed && *now != *before) {
                 // (Nothing to say when it has the document's own text.)
                 if now.as_deref() != self.agent_doc(made.doc).map(|d| d.0) {
                     self.agent.items.push(Item::Error(format!("The file has been changed since, so it was left as it is:\n{}", path.display())));
@@ -1276,6 +1486,9 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
                 )));
                 return;
             }
+            if let Some(d) = self.agent.due_at(&path) {
+                (d.start, d.last) = (before.clone(), before.clone());
+            }
             if let Some(w) = self.agent.watch.as_mut().filter(|w| agent::same_file(&w.path, &path)) {
                 w.text = before;
                 w.modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
@@ -1286,11 +1499,13 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
         if let Some(r) = e.reply.take() {
             let _ = r.send(if accept { Ok(()) } else { Err(REJECTED.into()) });
         }
+        self.agent_settle(true);
     }
 
     /// Notes that document `id`'s file has `text`, if `path` is its file.
     fn agent_on_disk(&mut self, id: u64, path: &Path, text: &str) {
         let Some(i) = self.agent_tab(id) else { return };
+        let text = plain(text);
         if self.agent_doc(id).and_then(|d| d.1).is_some_and(|p| agent::same_file(p, path)) {
             if i == self.active {
                 self.saved_text = text.to_string();
@@ -1303,7 +1518,7 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
     /// Notes what a file has on disk now, so that the open document (in front
     /// or in another tab) shows whether it has unsaved changes.
     fn agent_file_has(&mut self, path: &Path, text: &str) {
-        let text = text.replace("\r\n", "\n");
+        let text = plain(text).into_owned();
         if self.path.as_ref().is_some_and(|p| agent::same_file(p, path)) {
             self.saved_text = text.clone();
         }
@@ -3399,5 +3614,1258 @@ read -r l; printf '%s\n' '{{"id":101,"method":"fs/write_text_file","params":{{"p
         assert_eq!(auto_save(&mut app), 0);
         assert_eq!(std::fs::read_to_string(&a).unwrap(), "a\nmine\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// As [`asked_about_a`], with a file (and so a document) that has `raw`.
+    fn asked_about(name: &str, raw: &str, auto: bool) -> (PathBuf, egui::Context, App) {
+        let (dir, ctx, mut app) = asked_about_a(name, true, auto);
+        let a = dir.join("a.md");
+        std::fs::write(&a, raw).unwrap();
+        app.load(&a);
+        ask(&ctx, &mut app, true, auto);
+        (dir, ctx, app)
+    }
+
+    fn done(ctx: &egui::Context, app: &mut App) {
+        app.agent_event(ctx, Ev::Done("end_turn".into()));
+    }
+
+    fn notes(app: &App) -> usize {
+        app.agent.items.iter().filter(|i| matches!(i, Item::Note(_))).count()
+    }
+
+    #[test]
+    fn what_an_assistant_sends_is_saved_with_the_documents_line_endings() {
+        for (raw, sent, want) in [
+            ("a\r\nb\r\n", "a\r\nbetter\r\n", "a\r\nbetter\r\n"),
+            ("a\r\nb\r\n", "a\nbetter\n", "a\r\nbetter\r\n"),
+            ("a\nb\n", "a\r\nbetter\r\n", "a\nbetter\n"),
+            ("a\r\nb\nc\r\n", "a\nb\nbetter\n", "a\r\nb\nbetter\r\n"),
+        ] {
+            for auto in [true, false] {
+                println!("{raw:?} {sent:?} {auto}");
+                let (dir, ctx, mut app) = asked_about("sent-endings", raw, auto);
+                let a = dir.join("a.md");
+                assert_eq!((read(&ctx, &mut app, true), read(&ctx, &mut app, false)), (raw.replace("\r\n", "\n"), raw.replace("\r\n", "\n")));
+                let (answer, _reply) = send(&ctx, &mut app, write(sent, false));
+                assert_eq!(answer, auto.then_some(true));
+                if !auto {
+                    let k = last_change(&app);
+                    app.agent_edit_decide(&ctx, k, true);
+                }
+                assert_eq!((app.text.as_str(), app.dirty()), (&*want.replace("\r\n", "\n"), true));
+                assert_eq!(app.agent_action(&ctx, "save_document", "").unwrap(), "Saved.");
+                assert_eq!(std::fs::read_to_string(&a).unwrap(), want);
+                assert!(!app.dirty());
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+        // The document was closed: read from its file, the same way.
+        let (dir, ctx, mut app) = asked_about("sent-closed", "a\r\nb\r\n", true);
+        app.agent.aim.conn = (dir.join("a.md"), app.draft_id);
+        app.close_tab(&ctx, 0);
+        assert_eq!(read(&ctx, &mut app, true), "a\nb\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_assistant_that_writes_the_file_never_puts_a_carriage_return_in_the_document() {
+        for (raw, theirs, want) in [
+            // It keeps the line endings, changes all of them, or only some.
+            ("a\r\nb\r\nc\r\n", "a\r\nbetter\r\nc\r\n", "a\r\nbetter\r\nc\r\n"),
+            ("a\r\nb\r\nc\r\n", "a\nbetter\nc\n", "a\r\nbetter\r\nc\r\n"),
+            ("a\r\nb\r\nc\r\n", "a\r\nbetter\nc\r\n", "a\r\nbetter\r\nc\r\n"),
+            ("a\nb\nc\n", "a\r\nbetter\r\nc\r\n", "a\nbetter\nc\n"),
+        ] {
+            for how in ["automatic", "accepted during the turn", "accepted later", "rejected", "rejected later", "in another tab"] {
+                println!("{raw:?} {theirs:?} {how}");
+                let auto = how == "automatic" || how == "in another tab";
+                let (dir, ctx, mut app) = asked_about("wrote-endings", raw, auto);
+                let a = dir.join("a.md");
+                if how == "in another tab" {
+                    app.switch_tab(&ctx, 1);
+                }
+                write_file(&ctx, &mut app, &a, theirs);
+                assert_eq!(errors(&app), 0);
+                assert_eq!(std::fs::read_to_string(&a).unwrap(), theirs, "left alone while the agent works");
+                if how.ends_with("later") {
+                    done(&ctx, &mut app);
+                }
+                if !auto {
+                    let k = last_change(&app);
+                    let Item::Edit(e) = &app.agent.items[k] else { unreachable!() };
+                    let changed = |l: &&agent::DiffLine| !matches!(l, agent::DiffLine::Same(_) | agent::DiffLine::Gap(_));
+                    assert_eq!(e.lines.iter().filter(changed).count(), 2, "one line changed: {:?}", e.lines);
+                    app.agent_edit_decide(&ctx, k, how.starts_with("accepted"));
+                }
+                if !how.ends_with("later") {
+                    done(&ctx, &mut app);
+                }
+                app.switch_tab(&ctx, 0);
+                let want = if how.starts_with("rejected") { raw } else { want };
+                assert_eq!((app.text.as_str(), app.dirty(), errors(&app)), (&*want.replace("\r\n", "\n"), false, 0));
+                assert_eq!(std::fs::read_to_string(&a).unwrap(), want);
+                // It's said when MarkCraft put them back.
+                assert_eq!(notes(&app), usize::from(!how.starts_with("rejected") && theirs != want));
+                app.text.push_str("mine\n");
+                assert!(app.save());
+                let end = if raw.contains('\r') { "mine\r\n" } else { "mine\n" };
+                assert_eq!(std::fs::read_to_string(&a).unwrap(), format!("{want}{end}"));
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    #[test]
+    fn a_reject_puts_back_every_byte() {
+        for raw in ["a\r\nb\r\n", "a\r\nb\nc\r\nd", "\u{feff}a\rb\r\nc"] {
+            println!("{raw:?}");
+            let (dir, ctx, mut app) = asked_about("reject-endings", raw, false);
+            let a = dir.join("a.md");
+            write_file(&ctx, &mut app, &a, "better\n");
+            app.agent_edit_decide(&ctx, last_change(&app), false);
+            assert_eq!(std::fs::read_to_string(&a).unwrap(), raw);
+            // Saved during the turn: that's what is put back.
+            app.text.insert_str(0, "mine\n");
+            assert_eq!(auto_save(&mut app), 0);
+            let saved = std::fs::read_to_string(&a).unwrap();
+            assert_eq!(saved, format!("mine\r\n{raw}"));
+            write_file(&ctx, &mut app, &a, "mine\nbetter\n");
+            app.agent_edit_decide(&ctx, last_change(&app), false);
+            assert_eq!(std::fs::read_to_string(&a).unwrap(), saved);
+            assert_eq!((app.dirty(), errors(&app)), (false, 0));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn unsaved_words_are_kept_when_the_line_endings_change_too() {
+        let (dir, ctx, mut app) = asked_about("unsaved-endings", "a\r\nb\r\n", true);
+        let a = dir.join("a.md");
+        app.auto_save = false;
+        app.text = "a\nb\nmine\n".into();
+        // It has these words, so it goes straight in.
+        write_file(&ctx, &mut app, &a, "a\r\nbetter\r\nmine\r\n");
+        assert_eq!((app.text.as_str(), app.dirty(), errors(&app)), ("a\nbetter\nmine\n", false, 0));
+        app.text.push_str("more\n");
+        write_file(&ctx, &mut app, &a, "a\nbest\nmine\n");
+        assert_eq!((app.text.as_str(), app.dirty(), errors(&app)), ("a\nbetter\nmine\nmore\n", true, 1));
+        done(&ctx, &mut app);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "a\nbest\nmine\n", "undecided: the file is left alone");
+        app.agent_edit_decide(&ctx, last_change(&app), true);
+        assert_eq!((app.text.as_str(), app.dirty()), ("a\nbest\nmine\n", false));
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "a\r\nbest\r\nmine\r\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn line_endings_changed_before_the_assistant_was_asked_arent_changed_back() {
+        let (dir, ctx, mut app) = asked_about("before-endings", "a\nb\n", true);
+        let a = dir.join("a.md");
+        done(&ctx, &mut app);
+        std::fs::write(&a, "a\r\nb\r\n").unwrap();
+        ask(&ctx, &mut app, true, true);
+        write_file(&ctx, &mut app, &a, "a\r\nbetter\r\n");
+        done(&ctx, &mut app);
+        assert_eq!((app.text.as_str(), app.dirty(), notes(&app)), ("a\nbetter\n", false, 0));
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "a\r\nbetter\r\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_assistant_that_changes_only_the_line_endings_keeps_its_change() {
+        for (raw, theirs) in [("a\r\nb\r\n", "a\nb\n"), ("a\nb\n", "a\r\nb\r\n"), ("a\r\nb\n", "a\r\nb\r\n")] {
+            let (dir, ctx, mut app) = asked_about("only-endings", raw, false);
+            let a = dir.join("a.md");
+            write_file(&ctx, &mut app, &a, theirs);
+            assert!(!app.agent.items.iter().any(|i| matches!(i, Item::Edit(_))), "nothing to decide");
+            done(&ctx, &mut app);
+            assert_eq!((app.text.as_str(), app.dirty(), errors(&app)), ("a\nb\n", false, 0));
+            assert_eq!(std::fs::read_to_string(&a).unwrap(), theirs);
+            app.text.push_str("c\n");
+            assert!(app.save());
+            assert_eq!(std::fs::read_to_string(&a).unwrap(), if theirs.contains('\r') { "a\r\nb\r\nc\r\n" } else { "a\nb\nc\n" });
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn putting_line_endings_back_never_replaces_newer_text() {
+        for how in ["typed", "file changed since", "saved under another name"] {
+            println!("{how}");
+            let (dir, ctx, mut app) = asked_about("newer-endings", "a\r\nb\r\n", true);
+            let a = dir.join("a.md");
+            app.auto_save = false;
+            write_file(&ctx, &mut app, &a, "a\nbetter\n");
+            match how {
+                "typed" => app.text.push_str("mine\n"),
+                // (Not noticed yet: it's the same moment for the clock.)
+                "file changed since" => {
+                    std::fs::write(&a, "a\nbest\n").unwrap();
+                    app.agent.watch.as_mut().unwrap().modified = std::fs::metadata(&a).and_then(|m| m.modified()).ok();
+                }
+                _ => app.write_to(&dir.join("c.md")).unwrap(),
+            }
+            done(&ctx, &mut app);
+            // (Its line endings may be put back, but not its text.)
+            assert_eq!(plain(&std::fs::read_to_string(&a).unwrap()), if how == "file changed since" { "a\nbest\n" } else { "a\nbetter\n" });
+            assert_eq!(errors(&app), 0);
+            if how == "typed" {
+                assert!(app.dirty());
+                assert!(app.save());
+                assert_eq!(std::fs::read_to_string(&a).unwrap(), "a\r\nbetter\r\nmine\r\n");
+            } else if how == "saved under another name" {
+                assert_eq!(std::fs::read_to_string(dir.join("c.md")).unwrap(), "a\r\nbetter\r\n");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn line_endings_wait_for_the_last_agent_at_work_on_the_file() {
+        let (dir, ctx, mut app) = asked_about("two-agents", "a\r\nb\r\n", true);
+        let a = dir.join("a.md");
+        app.agent.new_session();
+        ask(&ctx, &mut app, true, true);
+        app.agent.switch_to(0);
+        write_file(&ctx, &mut app, &a, "a\nbetter\n");
+        done(&ctx, &mut app);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "a\nbetter\n", "the other one is at work");
+        app.agent.switch_to(1);
+        done(&ctx, &mut app);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "a\r\nbetter\r\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_document_saved_under_another_name_keeps_its_line_endings_when_the_old_file_changes() {
+        let (dir, ctx, mut app) = asked_about("renamed-endings", "a\r\nb\r\n", true);
+        app.write_to(&dir.join("c.md")).unwrap();
+        write_file(&ctx, &mut app, &dir.join("a.md"), "a\nb\n");
+        done(&ctx, &mut app);
+        assert!(app.save());
+        assert_eq!(std::fs::read_to_string(dir.join("c.md")).unwrap(), "a\r\nb\r\n");
+        assert_eq!(std::fs::read_to_string(dir.join("a.md")).unwrap(), "a\nb\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_changes_to_a_windows_file_can_be_accepted_one_after_the_other() {
+        let (dir, ctx, mut app) = asked_about("two-changes", "a\r\nb\r\n", false);
+        let a = dir.join("a.md");
+        write_file(&ctx, &mut app, &a, "a\r\nbetter\r\n");
+        let first = last_change(&app);
+        write_file(&ctx, &mut app, &a, "a\r\nbest\r\n");
+        let second = last_change(&app);
+        app.agent_edit_decide(&ctx, first, true);
+        assert_eq!(app.text, "a\nbetter\n");
+        // Auto Save leaves the agent's second change alone.
+        assert_eq!(auto_save(&mut app), 0);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "a\r\nbest\r\n");
+        app.agent_edit_decide(&ctx, second, true);
+        done(&ctx, &mut app);
+        assert_eq!((app.text.as_str(), app.dirty(), errors(&app)), ("a\nbest\n", false, 0));
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "a\r\nbest\r\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn line_endings_are_put_back_however_the_turn_ends() {
+        for how in ["stopped", "the agent quit", "in a session behind", "the file can't be written"] {
+            println!("{how}");
+            let (dir, ctx, mut app) = asked_about("ended-endings", "a\r\nb\r\n", true);
+            let a = dir.join("a.md");
+            write_file(&ctx, &mut app, &a, "a\nbetter\n");
+            let before = errors(&app);
+            match how {
+                "stopped" => {
+                    app.agent_stop();
+                    app.agent_event(&ctx, Ev::Done("cancelled".into()));
+                }
+                "the agent quit" => app.agent_event(&ctx, Ev::Error("the agent stopped".into())),
+                "in a session behind" => {
+                    app.agent.new_session();
+                    app.agent.switch_to(0);
+                    done(&ctx, &mut app);
+                }
+                _ => {
+                    crate::lock_file(&a, true);
+                    done(&ctx, &mut app);
+                    crate::lock_file(&a, false);
+                    // Said once, and the document still has its own.
+                    assert_eq!((errors(&app), notes(&app)), (before + 1, 0));
+                    assert_eq!(std::fs::read_to_string(&a).unwrap(), "a\nbetter\n");
+                    assert!(app.save());
+                }
+            }
+            assert_eq!(std::fs::read_to_string(&a).unwrap(), "a\r\nbetter\r\n");
+            assert_eq!((app.text.as_str(), app.dirty()), ("a\nbetter\n", false));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// An edit, and then a formatter run on the file (or the other way round).
+    #[test]
+    fn a_reject_puts_back_the_line_endings_an_assistant_changed_in_a_step_of_their_own() {
+        let raw = "a\r\nb\r\n";
+        for (first, then) in [("a\r\nbetter\r\n", "a\nbetter\n"), ("a\nb\n", "a\nbetter\n")] {
+            for during in [true, false] {
+                println!("{first:?} {then:?}, during the turn {during}");
+                let (dir, ctx, mut app) = asked_about("reject-steps", raw, false);
+                let a = dir.join("a.md");
+                write_file(&ctx, &mut app, &a, first);
+                write_file(&ctx, &mut app, &a, then);
+                if !during {
+                    done(&ctx, &mut app);
+                }
+                while let Some(k) = app.agent.items.iter().rposition(|i| matches!(i, Item::Edit(e) if e.state == EditState::Waiting)) {
+                    app.agent_edit_decide(&ctx, k, false);
+                }
+                if during {
+                    done(&ctx, &mut app);
+                }
+                assert_eq!(std::fs::read_to_string(&a).unwrap(), raw, "what was last saved");
+                app.text.push_str("c\n");
+                assert!(app.save());
+                assert_eq!(std::fs::read_to_string(&a).unwrap(), "a\r\nb\r\nc\r\n");
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    #[test]
+    fn line_endings_changed_in_a_step_of_their_own_are_put_back_when_the_text_changed_too() {
+        for (first, then) in [("a\r\nbetter\r\n", "a\nbetter\n"), ("a\nb\n", "a\nbetter\n")] {
+            println!("{first:?} {then:?}");
+            let (dir, ctx, mut app) = asked_about("steps", "a\r\nb\r\n", true);
+            let a = dir.join("a.md");
+            write_file(&ctx, &mut app, &a, first);
+            write_file(&ctx, &mut app, &a, then);
+            done(&ctx, &mut app);
+            assert_eq!((app.text.as_str(), app.dirty()), ("a\nbetter\n", false));
+            assert_eq!(std::fs::read_to_string(&a).unwrap(), "a\r\nbetter\r\n");
+            assert_eq!(notes(&app), 1);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    fn has(p: &Path) -> String {
+        std::fs::read_to_string(p).unwrap()
+    }
+
+    #[test]
+    fn line_endings_are_put_back_when_a_turn_is_cut_short() {
+        for how in ["tab closed", "tab reused", "session deleted", "stopped, no answer", "connection lost", "quit"] {
+            println!("{how}");
+            let (dir, ctx, mut app) = asked_about("cut-short", "a\r\nb\r\n", true);
+            let a = dir.join("a.md");
+            write_file(&ctx, &mut app, &a, "a\nbetter\n");
+            app.agent_settle(true);
+            assert_eq!(has(&a), "a\nbetter\n", "the agent is at work");
+            let first = app.agent.items.len();
+            match how {
+                "tab closed" => app.close_tab(&ctx, 0),
+                "tab reused" => {
+                    std::fs::write(dir.join("c.md"), "c\n").unwrap();
+                    app.load(&dir.join("c.md"));
+                }
+                "session deleted" => {
+                    app.agent.delete_session();
+                    app.agent_poll(&ctx);
+                }
+                "stopped, no answer" => app.agent_stop(),
+                "connection lost" => app.agent_event(&ctx, Ev::Status { connected: false, note: "Claude Code stopped.".into() }),
+                _ => app.agent.stop_all(),
+            }
+            // (The others are seen to on the next frame.)
+            if how != "stopped, no answer" && how != "session deleted" {
+                app.agent_settle(false);
+            }
+            assert_eq!(has(&a), "a\r\nbetter\r\n");
+            assert_eq!(app.agent.items.iter().skip(if how == "session deleted" { 0 } else { first }).filter(|i| matches!(i, Item::Note(_))).count(), 1);
+            if how == "stopped, no answer" {
+                // It writes once more all the same, then says it has stopped.
+                write_file(&ctx, &mut app, &a, "a\nbest\n");
+                app.agent_settle(false);
+                assert_eq!(has(&a), "a\r\nbest\r\n");
+                app.agent_event(&ctx, Ev::Done("cancelled".into()));
+            }
+            if how != "tab closed" && how != "tab reused" {
+                app.text.push_str("mine\n");
+                assert!(app.save());
+                assert!(has(&a).ends_with("t\r\nmine\r\n") || has(&a).ends_with("r\r\nmine\r\n"));
+            }
+            if how == "session deleted" || how == "stopped, no answer" {
+                assert!(app.agent.due.is_empty(), "nothing left to do");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn typing_during_the_turn_doesnt_keep_line_endings_from_being_put_back() {
+        for how in ["undone", "not saved"] {
+            let (dir, ctx, mut app) = asked_about("typed-endings", "a\r\nb\r\n", true);
+            let a = dir.join("a.md");
+            app.auto_save = false;
+            write_file(&ctx, &mut app, &a, "a\nbetter\n");
+            app.text.push_str("mine\n");
+            done(&ctx, &mut app);
+            assert_eq!((has(&a).as_str(), app.dirty()), ("a\r\nbetter\r\n", true), "only the file's own text is written");
+            if how == "undone" {
+                app.text = "a\nbetter\n".into();
+                assert!(!app.dirty());
+            } else {
+                app.saved_text = app.text.clone(); // stands in for Don't Save
+                app.close_tab(&ctx, 0);
+                app.open_file(&ctx, &a);
+                assert_eq!(app.text, "a\nbetter\n");
+            }
+            ask(&ctx, &mut app, true, true);
+            done(&ctx, &mut app);
+            assert_eq!(has(&a), "a\r\nbetter\r\n");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn the_next_question_doesnt_take_over_line_endings_still_to_be_put_back() {
+        for then in ["asked", "asked while locked", "another saved", "opened again"] {
+            println!("{then}");
+            let (dir, ctx, mut app) = asked_about("next-question", "a\r\nb\r\n", true);
+            let a = dir.join("a.md");
+            write_file(&ctx, &mut app, &a, "a\nbetter\n");
+            crate::lock_file(&a, true);
+            done(&ctx, &mut app);
+            app.agent_settle(false);
+            assert_eq!((has(&a).as_str(), errors(&app), notes(&app)), ("a\nbetter\n", 1, 0), "said once, and not as done");
+            match then {
+                "asked while locked" => {
+                    ask(&ctx, &mut app, true, true);
+                    assert_eq!((errors(&app), notes(&app)), (1, 0));
+                    crate::lock_file(&a, false);
+                    done(&ctx, &mut app);
+                }
+                _ => crate::lock_file(&a, false),
+            }
+            match then {
+                "asked" => ask(&ctx, &mut app, true, true),
+                "another saved" => app.write_tab(1).unwrap(),
+                "opened again" => {
+                    app.close_tab(&ctx, 0);
+                    app.open_file(&ctx, &a);
+                    assert!(app.save());
+                }
+                _ => {}
+            }
+            assert_eq!(has(&a), "a\r\nbetter\r\n");
+            assert_eq!(notes(&app), usize::from(then != "opened again"), "an ordinary save needs no note");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        // From a second session, while the first is at work.
+        let (dir, ctx, mut app) = asked_about("next-session", "a\r\nb\r\n", true);
+        let a = dir.join("a.md");
+        write_file(&ctx, &mut app, &a, "a\nbetter\n");
+        app.agent.new_session();
+        ask(&ctx, &mut app, true, true);
+        done(&ctx, &mut app);
+        assert_eq!(has(&a), "a\nbetter\n");
+        app.agent.switch_to(0);
+        done(&ctx, &mut app);
+        assert_eq!(has(&a), "a\r\nbetter\r\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn line_endings_still_to_be_put_back_leave_newer_text_alone() {
+        let (dir, ctx, mut app) = asked_about("newer-text", "a\r\nb\r\n", true);
+        let a = dir.join("a.md");
+        write_file(&ctx, &mut app, &a, "a\nbetter\n");
+        crate::lock_file(&a, true);
+        done(&ctx, &mut app);
+        crate::lock_file(&a, false);
+        std::fs::write(&a, "someone else's\n").unwrap();
+        app.write_tab(1).unwrap();
+        ask(&ctx, &mut app, true, true);
+        assert_eq!((has(&a).as_str(), notes(&app)), ("someone else's\n", 0));
+        done(&ctx, &mut app);
+        assert!(app.save());
+        assert_eq!(has(&a), "a\r\nbetter\r\n");
+        assert!(app.agent.due.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejecting_two_changes_one_after_the_other_restores_what_was_saved() {
+        let (dir, ctx, mut app) = asked_about("reject-two", "a\r\nb\nc\r\n", false);
+        let a = dir.join("a.md");
+        write_file(&ctx, &mut app, &a, "a\nb\nbetter\n");
+        let first = last_change(&app);
+        write_file(&ctx, &mut app, &a, "a\nb\nbest\n");
+        done(&ctx, &mut app);
+        assert_eq!(has(&a), "a\nb\nbest\n", "undecided");
+        app.agent_edit_decide(&ctx, last_change(&app), false);
+        assert_eq!(has(&a), "a\r\nb\nbetter\r\n");
+        app.agent_edit_decide(&ctx, first, false);
+        assert_eq!((has(&a).as_str(), app.dirty(), notes(&app)), ("a\r\nb\nc\r\n", false, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn line_endings_changed_after_a_change_was_saved_are_put_back() {
+        let (dir, ctx, mut app) = asked_about("saved-then-endings", "a\r\nb\r\n", true);
+        let a = dir.join("a.md");
+        write_file(&ctx, &mut app, &a, "a\r\nbetter\r\n");
+        app.text.push_str("mine\n");
+        assert_eq!(auto_save(&mut app), 0);
+        write_file(&ctx, &mut app, &a, "a\nbetter\nmine\n");
+        done(&ctx, &mut app);
+        assert_eq!((has(&a).as_str(), notes(&app)), ("a\r\nbetter\r\nmine\r\n", 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_git_changed_during_the_turn_has_gits_line_endings() {
+        for (git, want) in [(None, "a\r\nbetter\r\nmine\r\n"), (Some("git\n"), "git\nmine\n")] {
+            let (dir, ctx, mut app) = asked_about("git-turn", "a\r\nb\r\n", true);
+            let a = dir.join("a.md");
+            write_file(&ctx, &mut app, &a, "a\nbetter\n");
+            if let Some(raw) = git {
+                std::fs::write(&a, raw).unwrap();
+            }
+            app.reload_from_disk(None);
+            app.text.push_str("mine\n");
+            assert!(app.save());
+            assert_eq!(has(&a), want);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn what_a_question_notes_about_the_file_has_no_carriage_returns() {
+        // Unsaved text, and another program converted the file: the
+        // document keeps its own line endings.
+        let (dir, ctx, mut app) = asked_about("notes-endings", "a\r\nb\r\n", false);
+        let a = dir.join("a.md");
+        done(&ctx, &mut app);
+        app.auto_save = false;
+        app.text.push_str("mine\n");
+        ask(&ctx, &mut app, true, false);
+        assert_eq!(app.agent.aim.knows[&app.draft_id], "a\nb\n", "what the agent read");
+        done(&ctx, &mut app);
+        std::fs::write(&a, "a\nb\n").unwrap();
+        ask(&ctx, &mut app, true, false);
+        done(&ctx, &mut app);
+        assert_eq!(has(&a), "a\nb\n", "the agent did nothing");
+        assert!(app.save());
+        assert_eq!(has(&a), "a\r\nb\r\nmine\r\n");
+        // Clean, but the file has other text: also its own.
+        std::fs::write(&a, "other\n").unwrap();
+        ask(&ctx, &mut app, true, false);
+        done(&ctx, &mut app);
+        assert!(app.save());
+        assert_eq!(has(&a), "a\r\nb\r\nmine\r\n");
+        // The document closed: its change is compared without them too.
+        ask(&ctx, &mut app, true, false);
+        app.close_tab(&ctx, 0);
+        write_file(&ctx, &mut app, &a, "a\r\nbetter\r\nmine\r\n");
+        let k = last_change(&app);
+        assert_eq!(app.agent.aim.edits[&k].base, "a\nb\nmine\n");
+        app.agent_edit_decide(&ctx, k, false);
+        assert_eq!(has(&a), "a\r\nb\r\nmine\r\n");
+        // Not saved yet: its working copy isn't its file.
+        app.new_tab(&ctx, crate::Doc { text: "one\ntwo\n".into(), ..Default::default() });
+        app.agent.busy = false;
+        ask(&ctx, &mut app, true, false);
+        let copy = app.agent_doc_path();
+        assert_eq!(has(&copy), "one\ntwo\n");
+        write_file(&ctx, &mut app, &copy, "one\r\ntwo\r\n");
+        assert!(app.agent.due_at(&copy).is_none());
+        done(&ctx, &mut app);
+        app.write_to(&dir.join("new.md")).unwrap();
+        assert_eq!(has(&dir.join("new.md")), "one\ntwo\n");
+        let _ = std::fs::remove_dir_all(copy.parent().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Random turns: what the assistant and the person do, in any order. After
+    /// each step the file, the document and the panel are compared with what
+    /// the steps should have led to.
+    #[test]
+    fn random_turns_lose_no_words_and_leave_the_right_line_endings() {
+        const RUNS: u64 = 150;
+        let mut seen = std::collections::BTreeMap::new();
+        for seed in 1..=RUNS {
+            random_turn(seed, &mut seen);
+        }
+        // Every kind of step has to have been tried.
+        for what in [
+            "changed the text", "changed line endings", "typed", "saved", "auto save", "accepted", "rejected", "back to what was saved", "stopped", "done", "error",
+            "another tab", "asked again", "second session", "session deleted", "closed", "saved as", "locked", "put back", "taken over",
+        ] {
+            assert!(seen.get(what).is_some_and(|n| *n >= 3), "{what}: {seen:?}");
+        }
+    }
+
+    fn random_turn(seed: u64, seen: &mut std::collections::BTreeMap<&'static str, usize>) {
+        use crate::line_endings::Endings;
+        let mut n = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut below = move |end: usize| {
+            n ^= n << 13;
+            n ^= n >> 7;
+            n ^= n << 17;
+            ((n >> 11) % end as u64) as usize
+        };
+        let raw = ["a\r\nb\r\nc\r\nd\r\n", "a\r\nb\nc\r\nd\r\n", "a\nb\nc\r\nd\n", "a\nb\nc\nd\n"][below(4)];
+        let auto = below(2) == 0;
+        let (dir, ctx, mut app) = asked_about("random", raw, auto);
+        let a = dir.join("a.md");
+        app.auto_save = below(2) == 0;
+        let id = app.draft_id;
+        let mut log = vec![format!("seed {seed}, {raw:?}, auto edits {auto}, auto save {}", app.auto_save)];
+        // The file as last saved, whether text the assistant changed since was
+        // taken, and what the assistant last wrote.
+        let (mut base, mut kept, mut theirs) = (raw.to_string(), false, raw.to_string());
+        let mut typed: Vec<String> = Vec::new();
+        let mut locked = false;
+        let waiting = |app: &App| -> Vec<(usize, usize)> {
+            let shown = app.agent.active;
+            let mut all = Vec::new();
+            for (s, items) in app.agent.sessions.iter().map(|s| &s.items).enumerate() {
+                let items = if s == shown { &app.agent.items } else { items };
+                let edits = if s == shown { &app.agent.aim.edits } else { &app.agent.sessions[s].aim.edits };
+                all.extend(items.iter().enumerate().filter(|(k, i)| matches!(i, Item::Edit(e) if e.state == EditState::Waiting) && !edits.get(k).is_some_and(|m| m.saved_since)).map(|(k, _)| (s, k)));
+            }
+            all
+        };
+        let working = |app: &App| {
+            let shown = app.agent.active;
+            (0..app.agent.sessions.len()).any(|s| if s == shown { app.agent.watch.is_some() && at_work(&app.agent.conn, app.agent.connected, &app.agent.status) } else {
+                let x = &app.agent.sessions[s];
+                x.watch.is_some() && at_work(&x.conn, x.connected, &x.status)
+            })
+        };
+        let count = |app: &App| {
+            let all = app.agent.sessions.iter().flat_map(|s| &s.items).chain(&app.agent.items);
+            all.filter(|i| matches!(i, Item::Note(t) if t.contains("The file keeps the ones it had"))).count()
+        };
+        for step in 0..14 {
+            let before = has(&a);
+            let notes = count(&app);
+            let mut to_text: Option<String> = None; // what the step should make of the file's text
+            let mut gone = false; // its document isn't open any more
+            let mut lost_notes = false;
+            let i = app.agent_tab(id).unwrap();
+            let text = app.agent_doc(id).unwrap().0.to_string();
+            let what = match below(17) {
+                0..=2 if app.agent.watch.is_some() => {
+                    let from = if below(3) == 0 { text.clone() } else { plain(&before).into_owned() };
+                    let mut lines: Vec<String> = from.lines().map(String::from).collect();
+                    let at = below(lines.len());
+                    if below(2) == 0 { lines.insert(at, format!("their{step}")) } else { lines[at] += &format!(" their{step}") }
+                    theirs = lines.iter().map(|l| format!("{l}{}", if below(2) == 0 { "\n" } else { "\r\n" })).collect();
+                    if below(3) > 0 { theirs = theirs.replace("\r\n", "\n") }
+                    to_text = Some(plain(&theirs).into_owned());
+                    "changed the text"
+                }
+                3 | 4 if app.agent.watch.is_some() => {
+                    theirs = plain(&before).into_owned();
+                    if below(3) == 0 { theirs = theirs.replace('\n', "\r\n") }
+                    "changed line endings"
+                }
+                5 | 6 => {
+                    let w = format!("mine{step}");
+                    let t = if i == app.active { &mut app.text } else { &mut app.docs[i].text };
+                    t.push_str(&format!("{w}\n"));
+                    typed.push(w);
+                    "typed"
+                }
+                7 if !locked => {
+                    if i == app.active { app.write_to(&a).unwrap() } else { app.write_tab(i).unwrap() }
+                    to_text = Some(text.clone());
+                    "saved"
+                }
+                8 if !locked => {
+                    let dirty = if i == app.active { app.dirty() } else { app.docs[i].dirty() };
+                    if app.auto_save && dirty && !app.agent_holds(i) { to_text = Some(text.clone()) }
+                    if app.auto_save { assert!(app.auto_save_now().is_empty(), "{log:#?}") }
+                    "auto save"
+                }
+                9 | 10 if !waiting(&app).is_empty() => {
+                    let all = waiting(&app);
+                    let (s, k) = if below(3) == 0 { all[below(all.len())] } else { all[all.len() - 1] };
+                    app.agent.switch_to(s);
+                    let accept = below(2) == 0;
+                    let Item::Edit(e) = &app.agent.items[k] else { unreachable!() };
+                    let (proposed, was) = (e.text.clone(), plain(&e.disk_before.as_ref().unwrap().1).into_owned());
+                    let drops = app.agent.aim.edits[&k].drops;
+                    app.agent_edit_decide(&ctx, k, accept);
+                    let decided = *state(&app, k) != EditState::Waiting;
+                    if accept && decided {
+                        kept = true;
+                        if drops { typed.retain(|w| proposed.contains(w.as_str())) }
+                    }
+                    if !accept && decided && plain(&before) == proposed {
+                        to_text = Some(was.clone());
+                        if was == plain(&base) {
+                            assert_eq!(has(&a), base, "Reject puts back what was saved, {log:#?}");
+                            *seen.entry("back to what was saved").or_default() += 1;
+                        }
+                    }
+                    if accept { "accepted" } else { "rejected" }
+                }
+                11 if app.agent.watch.is_some() => {
+                    app.agent_stop();
+                    if below(2) == 0 { app.agent_event(&ctx, Ev::Done("cancelled".into())) }
+                    "stopped"
+                }
+                12 if app.agent.watch.is_some() => {
+                    if below(2) == 0 { done(&ctx, &mut app); "done" } else { app.agent_event(&ctx, Ev::Error("the agent stopped".into())); "error" }
+                }
+                13 => {
+                    if below(2) == 0 && app.agent.sessions.len() > 1 {
+                        let next = (app.agent.active + 1) % app.agent.sessions.len();
+                        app.agent.switch_to(next);
+                    }
+                    app.switch_tab(&ctx, 1 - app.active);
+                    "another tab"
+                }
+                14 if app.active == i && (app.agent.watch.is_none() || app.agent.sessions.len() == 1) => {
+                    let second = app.agent.watch.is_some();
+                    if second { app.agent.new_session() }
+                    if app.agent.conn.as_ref().is_some_and(|c| c.cancel.load(std::sync::atomic::Ordering::Relaxed)) { app.agent.conn = None }
+                    ask(&ctx, &mut app, true, auto);
+                    if second { "second session" } else { "asked again" }
+                }
+                15 => match below(6) {
+                    0 => {
+                        lost_notes = true;
+                        app.agent.delete_session();
+                        "session deleted"
+                    }
+                    1 => {
+                        if app.active != i { app.switch_tab(&ctx, i) }
+                        app.saved_text = app.text.clone(); // stands in for Don't Save
+                        app.close_tab(&ctx, i);
+                        gone = true;
+                        "closed"
+                    }
+                    2 if app.active == i => {
+                        app.write_to(&dir.join("c.md")).unwrap();
+                        assert_eq!(plain(&has(&dir.join("c.md"))), text, "{log:#?}");
+                        gone = true;
+                        "saved as"
+                    }
+                    _ => {
+                        locked = !locked;
+                        crate::lock_file(&a, locked);
+                        if !locked { app.agent_settle(true) }
+                        "locked"
+                    }
+                },
+                _ => continue,
+            };
+            *seen.entry(what).or_default() += 1;
+            if what.starts_with("changed") {
+                if locked { crate::lock_file(&a, false) }
+                std::fs::write(&a, &theirs).unwrap();
+                if locked { crate::lock_file(&a, true) }
+                // Each session looks at the file.
+                let shown = app.agent.active;
+                for s in 0..app.agent.sessions.len() {
+                    app.agent.switch_to(s);
+                    if let Some(w) = app.agent.watch.as_mut() { w.modified = None; app.agent_watch_now(&ctx) }
+                }
+                app.agent.switch_to(shown);
+                if what == "changed the text" && app.agent_doc(id).unwrap().0 == plain(&theirs) { kept = true }
+            }
+            log.push(format!("{what}: {:?} -> {:?}, doc {:?}", before, has(&a), app.agent_doc(id).map(|d| d.0)));
+            // The next frame.
+            let frame = has(&a);
+            app.agent_settle(false);
+            let now = has(&a);
+            if now != frame { log.push(format!("   next frame: {now:?}")) }
+            let say = || format!("{log:#?}");
+            // The file's text is only ever what the step was meant to put there.
+            assert_eq!(plain(&now), to_text.as_deref().unwrap_or(&plain(&before)), "the file's text, {}", say());
+            if let Some((t, _)) = app.agent_doc(id) {
+                assert!(typed.iter().all(|w| t.contains(w.as_str())), "typed words, {}", say());
+                assert!(!t.contains("\r"), "{}", say());
+                let j = app.agent_tab(id).unwrap();
+                let saved = if j == app.active { &app.saved_text } else { &app.docs[j].saved_text };
+                if app.agent_doc(id).unwrap().1 == Some(&*a) {
+                    assert_eq!(*saved, plain(&now), "the unsaved mark, {}", say());
+                }
+            }
+            let right = Endings::of(&base).apply(&plain(&now)).into_owned();
+            // It's said when, and only when, it was done.
+            let put_back = count(&app).saturating_sub(notes);
+            if put_back > 0 {
+                *seen.entry("put back").or_default() += 1;
+                assert!(put_back == 1 && now == right, "{put_back} notes, {right:?} {}", say());
+            } else if !lost_notes && now != frame {
+                panic!("changed without a word, {}", say());
+            }
+            if what == "saved" || what == "auto save" && to_text.is_some() {
+                assert_eq!(now, right, "{}", say());
+                (base, kept) = (now.clone(), false);
+            }
+            if !locked && waiting(&app).is_empty() && (gone || !working(&app)) {
+                let only_endings = plain(&now) == plain(&base) && now == theirs;
+                if now != base && now != right {
+                    // (Text that was changed and then changed back may be either.)
+                    assert!(only_endings && !kept, "settled, wanted {right:?} or {base:?} {}", say());
+                    *seen.entry("taken over").or_default() += 1;
+                }
+                (base, kept) = (now.clone(), false);
+            }
+            if gone { break }
+        }
+        crate::lock_file(&a, false);
+        // The turns end. Opened again, it's saved as it is.
+        for s in 0..app.agent.sessions.len() {
+            app.agent.switch_to(s);
+            done(&ctx, &mut app);
+        }
+        if app.agent_doc(id).is_none_or(|d| d.1 != Some(&*a)) {
+            app.agent_settle(true);
+            let now = has(&a);
+            app.open_file(&ctx, &a);
+            assert_eq!(app.text, plain(&now));
+            app.write_to(&a).unwrap();
+            let right = Endings::of(&base).apply(&plain(&now)).into_owned();
+            assert!(has(&a) == now || has(&a) == right, "{log:#?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What a file has now is never replaced with what was noted about it.
+    #[test]
+    fn a_file_that_was_moved_deleted_or_replaced_is_left_alone() {
+        for how in ["deleted", "moved", "replaced"] {
+            for locked in [false, true] {
+                println!("{how}, {locked}");
+                let (dir, ctx, mut app) = asked_about("moved", "a\r\nb\r\n", true);
+                let (a, x) = (dir.join("a.md"), dir.join("x.md"));
+                write_file(&ctx, &mut app, &a, "a\nbetter\n");
+                if locked {
+                    // Its line endings are still to be put back then.
+                    crate::lock_file(&a, true);
+                    done(&ctx, &mut app);
+                    crate::lock_file(&a, false);
+                }
+                match how {
+                    "deleted" => std::fs::remove_file(&a).unwrap(),
+                    _ => std::fs::rename(&a, &x).unwrap(),
+                }
+                if how == "replaced" {
+                    std::fs::write(&a, "someone else's\n").unwrap();
+                    if let Some(w) = app.agent.watch.as_mut() {
+                        w.modified = std::fs::metadata(&a).and_then(|m| m.modified()).ok(); // not noticed yet
+                    }
+                }
+                if !locked {
+                    done(&ctx, &mut app);
+                }
+                app.write_tab(1).unwrap(); // settles what is still due
+                assert_eq!(std::fs::read_to_string(&a).ok().as_deref(), (how == "replaced").then_some("someone else's\n"));
+                assert_eq!(std::fs::read_to_string(&x).ok().as_deref(), (how != "deleted").then_some("a\nbetter\n"));
+                assert_eq!(notes(&app), 0);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    /// Another program converted the file (and git, say, changed its text)
+    /// before the question. The assistant keeps the line endings it found.
+    #[test]
+    fn an_assistant_that_kept_the_line_endings_isnt_said_to_have_changed_them() {
+        for unsaved in [true, false] {
+            let (dir, ctx, mut app) = asked_about("kept-endings", "a\r\nb\r\n", true);
+            let a = dir.join("a.md");
+            done(&ctx, &mut app);
+            app.auto_save = false;
+            if unsaved {
+                app.text.push_str("mine\n");
+            }
+            std::fs::write(&a, if unsaved { "a\nb\n" } else { "a\nb\nc\n" }).unwrap();
+            ask(&ctx, &mut app, true, true);
+            write_file(&ctx, &mut app, &a, if unsaved { "a\nbetter\nmine\n" } else { "a\nbetter\nc\n" });
+            done(&ctx, &mut app);
+            assert_eq!(notes(&app), 0, "the file had \\n, the assistant kept it, and the file has {:?} now", has(&a));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Something is still noted about the file when the next question is asked.
+    #[test]
+    fn a_reject_puts_back_what_another_program_wrote_before_the_question() {
+        let (dir, ctx, mut app) = asked_about("others-bytes", "a\r\nb\r\n", false);
+        let a = dir.join("a.md");
+        write_file(&ctx, &mut app, &a, "a\nbetter\n");
+        done(&ctx, &mut app);
+        std::fs::write(&a, "a\nother\n").unwrap();
+        app.agent_edit_decide(&ctx, last_change(&app), false);
+        assert_eq!(has(&a), "a\nother\n", "changed since, so left as it is");
+        ask(&ctx, &mut app, true, false);
+        write_file(&ctx, &mut app, &a, "a\nother, better\n");
+        done(&ctx, &mut app);
+        app.agent_edit_decide(&ctx, last_change(&app), false);
+        assert_eq!(has(&a), "a\nother\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The window's close button, through the whole window.
+    #[test]
+    fn closing_the_window_puts_line_endings_back_and_is_never_held_up() {
+        for how in ["during the turn", "typed", "locked", "nothing"] {
+            println!("{how}");
+            let (dir, _, mut app) = asked_about("closing", "a\r\nb\r\n", true);
+            let a = dir.join("a.md");
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx, None, None, None);
+            app.spell_on = false;
+            app.agent.settings.open = false;
+            let mut window = eframe::Frame::_new_kittest();
+            let mut frame = |app: &mut App, close: bool| {
+                let mut raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1200.0, 900.0))), ..Default::default() };
+                if close {
+                    raw.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+                }
+                let mut out = ctx.run_ui(raw, |ui| eframe::App::ui(app, ui, &mut window));
+                out.textures_delta.clear();
+                out.viewport_output[&egui::ViewportId::ROOT].commands.contains(&egui::ViewportCommand::CancelClose)
+            };
+            // (The agent isn't there: once that's heard, it's made to seem so.)
+            app.agent.connected = true;
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let (_tx, rx) = std::sync::mpsc::channel();
+            let def = app.agent.settings.agents[0].clone();
+            app.agent.conn = Some(agent::Conn { tx, rx, cancel: Default::default(), def, cwd: dir.clone() });
+            if how != "nothing" {
+                write_file(&ctx, &mut app, &a, "a\nbetter\n");
+            }
+            frame(&mut app, false);
+            assert_eq!(has(&a), if how == "nothing" { "a\r\nb\r\n" } else { "a\nbetter\n" }, "the agent is at work");
+            if how == "typed" {
+                app.text.push_str("mine\n"); // (Auto Save is on.)
+            }
+            crate::lock_file(&a, how == "locked");
+            let held_up = frame(&mut app, true);
+            crate::lock_file(&a, false);
+            assert!(!held_up);
+            let want = match how {
+                "during the turn" => "a\r\nbetter\r\n",
+                "typed" => "a\r\nbetter\r\nmine\r\n",
+                "locked" => "a\nbetter\n",
+                _ => "a\r\nb\r\n",
+            };
+            assert_eq!(has(&a), want);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// An agent at work on a CRLF file, which it writes with `\n`: `seen` by
+    /// the watch, or just now. The window isn't drawn if `minimized`.
+    fn leaving(name: &str, seen: bool, minimized: bool) -> (PathBuf, egui::Context, App, egui::RawInput) {
+        let (dir, ctx, mut app) = asked_about(name, "a\r\nb\r\n", true);
+        app.drafts.dir = Some(dir.join("Drafts"));
+        let a = dir.join("a.md");
+        if seen {
+            write_file(&ctx, &mut app, &a, "a\nbetter\n");
+        } else {
+            std::fs::write(&a, "a\nbetter\n").unwrap();
+        }
+        assert_eq!((app.agent.endings_due(), app.unsaved_count()), (seen, 0));
+        let mut raw = egui::RawInput { time: Some(1.0), ..Default::default() };
+        eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
+        if !minimized {
+            ctx.run_ui(raw.clone(), |_| {}).textures_delta.clear();
+        }
+        assert_eq!(app.drawn(&ctx), !minimized);
+        (dir, ctx, app, raw)
+    }
+
+    #[test]
+    fn closing_a_minimized_window_puts_line_endings_back_where_it_is() {
+        for locked in [false, true] {
+            for seen in [true, false] {
+                for given_up in [false, true] {
+                    println!("locked {locked}, seen {seen}, given up {given_up}");
+                    let (dir, ctx, mut app, mut raw) = leaving("close-minimized", seen, true);
+                    let a = dir.join("a.md");
+                    if given_up {
+                        // Another document is unsaved, and the window never came back to ask.
+                        app.docs[1].text.push_str("mine\n");
+                        app.close_waits = Instant::now().checked_sub(crate::GIVE_UP);
+                    }
+                    raw.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+                    crate::lock_file(&a, locked);
+                    let mut show = true;
+                    let mut out = ctx.run_logic(&raw, |ctx| show = app.close_unseen(ctx));
+                    crate::lock_file(&a, false);
+                    let sent = out.viewport_commands.remove(&egui::ViewportId::ROOT).unwrap_or_default();
+                    assert!(!show && !sent.contains(&egui::ViewportCommand::CancelClose), "it closes, and isn't brought back");
+                    assert_eq!(has(&a), if locked { "a\nbetter\n" } else { "a\r\nbetter\r\n" });
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_minimized_window_that_has_to_ask_leaves_the_agent_at_work() {
+        let (dir, ctx, mut app, mut raw) = leaving("close-asks", true, true);
+        app.docs[1].text.push_str("mine\n");
+        raw.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+        let mut show = false;
+        let _ = ctx.run_logic(&raw, |ctx| show = app.close_unseen(ctx));
+        assert!(show && app.agent.endings_due());
+        assert_eq!(has(&dir.join("a.md")), "a\nbetter\n", "the person may still choose Cancel");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn quitting_puts_line_endings_back_first() {
+        for minimized in [false, true] {
+            for locked in [false, true] {
+                for seen in [true, false] {
+                    println!("minimized {minimized}, locked {locked}, seen {seen}");
+                    let (dir, ctx, mut app, raw) = leaving("quit-endings", seen, minimized);
+                    let a = dir.join("a.md");
+                    crate::lock_file(&a, locked);
+                    if minimized {
+                        // All of it happens before the quit is answered.
+                        let _ = ctx.run_logic(&raw, |ctx| app.quit_asked(ctx));
+                        assert_eq!(app.asks_before_closing(), locked);
+                    } else {
+                        app.quit_asked(&ctx);
+                        assert!(app.asks_before_closing(), "put off, for the window to do it");
+                        assert_eq!(has(&a), "a\nbetter\n");
+                        crate::macos_open::put_off_for_test();
+                        app.closing(&ctx);
+                        assert!(app.allow_close && !app.asks_before_closing(), "it closes, locked or not");
+                    }
+                    crate::lock_file(&a, false);
+                    assert_eq!(has(&a), if locked { "a\nbetter\n" } else { "a\r\nbetter\r\n" });
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn line_endings_an_assistant_was_asked_to_change_count_in_every_tab_of_the_file() {
+        let raw = "a\r\nb\r\n";
+        let (dir, ctx, mut app) = asked_about("both-tabs", raw, true);
+        let a = dir.join("a.md");
+        app.docs[1] = crate::Doc { text: "a\nb\n".into(), saved_text: "a\nb\n".into(), path: Some(a.clone()), ..Default::default() };
+        app.endings_of_file(1, &a, raw);
+        write_file(&ctx, &mut app, &a, "a\nb\n");
+        done(&ctx, &mut app);
+        app.docs[1].text.push_str("c\n");
+        app.write_tab(1).unwrap();
+        assert_eq!((has(&a).as_str(), notes(&app)), ("a\nb\nc\n", 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_file_decides_what_is_put_back_and_the_document_what_is_saved() {
+        // The document has \r\n and unsaved text; another program made the
+        // file \n. What the agent did to that is undone, and no more.
+        for (theirs, noted) in [("a\nbetter\nmine\n", 0), ("a\r\nbetter\r\nmine\r\n", 1)] {
+            for then in ["saved", "asked, then saved"] {
+                println!("{theirs:?} {then}");
+                let (dir, ctx, mut app) = asked_about("two-kinds", "a\r\nb\r\n", true);
+                let a = dir.join("a.md");
+                done(&ctx, &mut app);
+                app.auto_save = false;
+                app.text.push_str("mine\n");
+                std::fs::write(&a, "a\nb\n").unwrap();
+                ask(&ctx, &mut app, true, true);
+                write_file(&ctx, &mut app, &a, theirs);
+                assert!(app.agent.endings_due());
+                done(&ctx, &mut app);
+                assert!(!app.agent.endings_due());
+                assert_eq!((has(&a).as_str(), app.dirty(), notes(&app)), ("a\nbetter\nmine\n", false, noted));
+                if then != "saved" {
+                    // The same text in both: the document takes the file's.
+                    ask(&ctx, &mut app, true, true);
+                    done(&ctx, &mut app);
+                }
+                app.text.push_str("more\n");
+                assert!(app.save());
+                assert_eq!(has(&a), if then == "saved" { "a\r\nbetter\r\nmine\r\nmore\r\n" } else { "a\nbetter\nmine\nmore\n" });
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+        // A file without lines had no line endings to put back.
+        let (dir, ctx, mut app) = asked_about("no-lines", "a", true);
+        let a = dir.join("a.md");
+        write_file(&ctx, &mut app, &a, "a\r\nb\r\n");
+        done(&ctx, &mut app);
+        assert_eq!((has(&a).as_str(), notes(&app)), ("a\r\nb\r\n", 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_mixed_document_keeps_its_own_when_the_file_has_others() {
+        let (dir, ctx, mut app) = asked_about("mixed-own", "a\r\nb\nc\r\n", true);
+        let a = dir.join("a.md");
+        done(&ctx, &mut app);
+        app.auto_save = false;
+        app.text.push_str("mine\n");
+        std::fs::write(&a, "a\nb\nc\n").unwrap();
+        ask(&ctx, &mut app, true, true);
+        write_file(&ctx, &mut app, &a, "a\r\nb\r\nc\r\nmine\r\nmore\r\n");
+        done(&ctx, &mut app);
+        assert_eq!(has(&a), "a\nb\nc\nmine\nmore\n");
+        assert!(app.save());
+        assert_eq!(has(&a), "a\r\nb\nc\r\nmine\r\nmore\r\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_turn_starts_from_the_file_as_it_is_while_an_older_change_waits() {
+        let (dir, ctx, mut app) = asked_about("waits-on", "a\r\nb\r\n", false);
+        let a = dir.join("a.md");
+        write_file(&ctx, &mut app, &a, "a\nbetter\n");
+        let first = last_change(&app);
+        done(&ctx, &mut app);
+        std::fs::write(&a, "a\nother\n").unwrap();
+        ask(&ctx, &mut app, true, false);
+        write_file(&ctx, &mut app, &a, "a\r\nother, better\r\n");
+        done(&ctx, &mut app);
+        app.agent_edit_decide(&ctx, last_change(&app), false);
+        assert_eq!(has(&a), "a\nother\n");
+        app.agent_edit_decide(&ctx, first, false);
+        assert_eq!(has(&a), "a\nother\n", "not the agent's, so left as it is");
+        assert!(app.agent.due.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_turn_counts_from_what_was_saved_during_it_and_not_from_an_older_turn() {
+        // Saved during the turn, with the document's own line endings.
+        let (dir, ctx, mut app) = asked_about("saved-count", "a\r\nb\r\n", true);
+        let a = dir.join("a.md");
+        done(&ctx, &mut app);
+        app.auto_save = false;
+        app.text.push_str("mine\n");
+        std::fs::write(&a, "a\nb\n").unwrap();
+        ask(&ctx, &mut app, true, true);
+        assert!(app.save());
+        write_file(&ctx, &mut app, &a, "a\r\nbetter\r\nmine\r\n");
+        done(&ctx, &mut app);
+        assert_eq!((has(&a).as_str(), notes(&app)), ("a\r\nbetter\r\nmine\r\n", 0));
+        // The connection is lost, and the end of the turn is never heard.
+        ask(&ctx, &mut app, true, true);
+        write_file(&ctx, &mut app, &a, "a\r\nbest\r\nmine\r\n");
+        app.agent.conn = None;
+        ask(&ctx, &mut app, true, true);
+        write_file(&ctx, &mut app, &a, "a\nbest\nmine\n");
+        done(&ctx, &mut app);
+        assert_eq!((has(&a).as_str(), notes(&app)), ("a\nbest\nmine\n", 0), "only the line endings, this turn");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_second_session_doesnt_start_from_a_change_not_noticed_yet() {
+        let (dir, ctx, mut app) = asked_about("not-noticed", "a\r\nb\r\n", true);
+        let a = dir.join("a.md");
+        std::fs::write(&a, "a\nbetter\n").unwrap();
+        app.agent.new_session();
+        ask(&ctx, &mut app, true, true);
+        app.agent.switch_to(0);
+        write_file(&ctx, &mut app, &a, "a\nbetter\n");
+        done(&ctx, &mut app);
+        app.agent.switch_to(1);
+        done(&ctx, &mut app);
+        assert_eq!((app.text.as_str(), has(&a).as_str(), notes(&app)), ("a\nbetter\n", "a\r\nbetter\r\n", 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A change waits as a card, and its turn is over. Someone else then gives
+    /// the file other line endings: the assistant didn't, so they stay.
+    #[test]
+    fn line_endings_another_program_changed_while_a_card_waits_stay() {
+        for (raw, theirs, others) in [("a\nb\n", "a\nbetter\n", "a\r\nbetter\r\n"), ("a\r\nb\r\n", "a\r\nbetter\r\n", "a\nbetter\n")] {
+            let (dir, ctx, mut app) = asked_about("card-others", raw, false);
+            let a = dir.join("a.md");
+            write_file(&ctx, &mut app, &a, theirs);
+            done(&ctx, &mut app);
+            std::fs::write(&a, others).unwrap();
+            app.agent_edit_decide(&ctx, last_change(&app), true);
+            assert_eq!((has(&a).as_str(), notes(&app)), (others, 0), "{raw:?}: the assistant kept the line endings");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// The same, and another question is asked before the card is rejected.
+    #[test]
+    fn a_card_rejected_during_the_next_turn_puts_back_the_bytes_that_were_saved() {
+        let raw = "a\nb\n";
+        let (dir, ctx, mut app) = asked_about("card-next-turn", raw, false);
+        let a = dir.join("a.md");
+        write_file(&ctx, &mut app, &a, "a\nbetter\n");
+        done(&ctx, &mut app);
+        std::fs::write(&a, "a\r\nbetter\r\n").unwrap();
+        ask(&ctx, &mut app, true, false);
+        app.agent_edit_decide(&ctx, last_change(&app), false);
+        assert_eq!(has(&a), raw);
+        done(&ctx, &mut app);
+        assert_eq!((has(&a).as_str(), notes(&app)), (raw, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Or a quit is put off, and a logout cancelled, for nothing.
+    #[test]
+    fn an_assistant_that_kept_the_line_endings_doesnt_hold_up_a_quit() {
+        for (raw, theirs) in [("a\nb\n", "a\nbetter\n"), ("a\r\nb\r\n", "a\r\nbetter\r\n")] {
+            let (dir, ctx, mut app) = asked_about("kept-quit", raw, true);
+            write_file(&ctx, &mut app, &dir.join("a.md"), theirs);
+            assert_eq!(app.unsaved_count(), 0);
+            assert!(!app.asks_before_closing(), "{raw:?}: nothing to save, ask or put back");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Nothing is put back then: the document takes them over.
+    #[test]
+    fn an_assistant_that_changed_only_the_line_endings_doesnt_hold_up_a_quit() {
+        let (dir, ctx, mut app) = asked_about("only-quit", "a\r\nb\r\n", true);
+        let a = dir.join("a.md");
+        write_file(&ctx, &mut app, &a, "a\nb\n");
+        assert!(!app.asks_before_closing());
+        app.agent_closing();
+        assert_eq!(has(&a), "a\nb\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Its document is closed without saving, or saved under another name,
+    /// while a change waits as a card: those line endings aren't put back, so
+    /// they don't hold up a quit either.
+    #[test]
+    fn a_change_that_still_waits_as_a_card_doesnt_hold_up_a_quit() {
+        for save_as in [false, true] {
+            let (dir, ctx, mut app) = asked_about("card-quit", "a\r\nb\r\n", false);
+            let a = dir.join("a.md");
+            write_file(&ctx, &mut app, &a, "a\nbetter\n");
+            done(&ctx, &mut app);
+            app.text.push_str("mine\n");
+            if save_as {
+                app.write_to(&dir.join("c.md")).unwrap();
+            } else {
+                // Don't Save.
+                app.saved_text = app.text.clone();
+                app.close_tab(&ctx, 0);
+            }
+            assert_eq!(app.unsaved_count(), 0);
+            assert!(!app.asks_before_closing(), "save as: {save_as}");
+            app.agent_closing();
+            assert_eq!(has(&a), "a\nbetter\n", "nothing was to be put back");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

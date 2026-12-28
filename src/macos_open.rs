@@ -153,6 +153,10 @@ impl Drop for Running {
 
 /// True once for each quit: the drafts should be written now.
 pub fn take_keep_drafts() -> bool {
+    #[cfg(test)]
+    if !my_turn(false) {
+        return false;
+    }
     KEEP_DRAFTS.swap(false, Relaxed)
 }
 
@@ -164,7 +168,7 @@ pub fn take_show() -> bool {
 /// True when a quit was put off: the window should close now, as if by its close button.
 pub fn take_quit() -> bool {
     #[cfg(test)]
-    if !QUITS.get() {
+    if !my_turn(false) {
         return false;
     }
     QUIT.lock().unwrap().put_off.take().is_some()
@@ -175,19 +179,30 @@ pub fn stayed() {
     QUIT.lock().unwrap().stayed = Some(Instant::now());
 }
 
-// Tests run side by side: one's quit isn't for another's window.
+/// Tests run side by side, and one's quit isn't for another's window: whether
+/// this test's thread has the turn, which it keeps to its end. `wait` for it.
 #[cfg(test)]
-thread_local!(static QUITS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+fn my_turn(wait: bool) -> bool {
+    static TURN: Mutex<()> = Mutex::new(());
+    thread_local!(static MINE: std::cell::RefCell<Option<std::sync::MutexGuard<'static, ()>>> = const { std::cell::RefCell::new(None) });
+    MINE.with_borrow_mut(|mine| {
+        if wait && mine.is_none() {
+            *mine = Some(TURN.lock().unwrap_or_else(|e| e.into_inner()));
+        }
+        mine.is_some()
+    })
+}
 
 /// A quit that is put off, without the app delegate.
 #[cfg(test)]
 pub fn put_off_for_test() {
-    QUITS.set(true);
+    my_turn(true);
     QUIT.lock().unwrap().put_off = Some(Instant::now());
 }
 
 #[cfg(test)]
 pub fn keep_drafts_for_test() {
+    my_turn(true);
     KEEP_DRAFTS.store(true, Relaxed);
 }
 

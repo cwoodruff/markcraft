@@ -452,7 +452,7 @@ impl App {
                     let text = match open.get(f) {
                         Some(t) => t.clone(),
                         None => match std::fs::read_to_string(f) {
-                            Ok(t) => t.replace("\r\n", "\n"),
+                            Ok(t) => crate::line_endings::plain(&t).into_owned(),
                             Err(_) => continue,
                         },
                     };
@@ -1177,7 +1177,7 @@ impl App {
             if let Some(p) = path {
                 info += &format!("path={}\n", p.display());
             }
-            if crate::safe_write::write(&file(id), text).is_ok() && crate::safe_write::write(&file(id).with_extension("info"), info).is_ok() {
+            if crate::safe_write::write(&file(id), &*self.with_endings(i)).is_ok() && crate::safe_write::write(&file(id).with_extension("info"), info).is_ok() {
                 self.drafts.written.insert(id, th);
             }
         }
@@ -1252,11 +1252,13 @@ impl App {
                 });
             });
         if let Some(d) = recover {
-            let text = std::fs::read_to_string(&d.file).unwrap_or_default();
+            let draft = std::fs::read_to_string(&d.file).unwrap_or_default();
+            let text = crate::line_endings::plain(&draft).into_owned();
             // Back in its own file when that's still there (shown as changed),
             // otherwise as a new, untitled document.
             let path = d.path.filter(|x| x.is_file());
-            let saved = path.as_ref().and_then(|x| std::fs::read_to_string(x).ok()).map(|t| t.replace("\r\n", "\n")).unwrap_or_default();
+            let on_disk = path.as_ref().and_then(|x| std::fs::read_to_string(x).ok()).unwrap_or_default();
+            let saved = crate::line_endings::plain(&on_disk).into_owned();
             if let Some(x) = &path {
                 if let Some(i) = (0..self.docs.len()).find(|&i| i != self.active && self.docs[i].path.as_deref() == Some(x.as_path())) {
                     self.switch_tab(ctx, i);
@@ -1267,6 +1269,9 @@ impl App {
                 self.agent_apply(ctx, t);
             } else {
                 self.new_tab(ctx, Doc { text, saved_text: saved, path, cursor: 0, draft_id: 0 });
+                // A draft has its document's line endings. One without \r\n
+                // may be from an earlier version, which didn't keep them.
+                self.set_endings(self.active, crate::line_endings::Endings::of(if draft.contains("\r\n") { &draft } else { &on_disk }));
             }
             remove_draft(&d.file);
             let left = drafts_dir().map(|d| orphan_drafts(&d)).unwrap_or_default();
@@ -1527,6 +1532,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(md_path("My Pics (1).png"), "My%20Pics%20%281%29.png");
         assert!(is_picture(Path::new("x.JPG")) && !is_picture(Path::new("x.md")));
+    }
+
+    #[test]
+    fn folder_search_finds_the_same_in_a_windows_file() {
+        let dir = std::env::temp_dir().join(format!("markcraft-search-endings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("lf.md"), "one\ntwo\nmore\n").unwrap();
+        std::fs::write(dir.join("crlf.md"), "one\r\ntwo\r\nmore\r\n").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::for_test();
+        app.set_folder(dir.clone());
+        app.search.q.text = "one$|two\\nmore".into();
+        app.search.q.regex = true;
+        let started = std::time::Instant::now();
+        let mut time = 0.0;
+        while app.search.done_for.is_none() {
+            assert!(started.elapsed().as_secs() < 30, "no answer");
+            time += 1.0;
+            let mut out = ctx.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |ui| app.search_tick(&ui.ctx().clone()));
+            out.textures_delta.clear();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let mut found: Vec<_> = app.search.results.iter().map(|r| (r.path.file_name().unwrap().to_string_lossy().to_string(), r.total)).collect();
+        found.sort();
+        assert_eq!(found, [("crlf.md".to_string(), 2), ("lf.md".to_string(), 2)]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
