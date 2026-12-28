@@ -6,7 +6,7 @@
 //! The document becomes a new file with the old one's name, so what belongs to
 //! the file itself is carried over:
 //! - macOS: permissions, owner, group and access list; Finder tags (extended
-//!   attributes) and the creation date where the disk can.
+//!   attributes), the Hidden flag and the creation date where the disk can.
 //! - Linux: permissions, owner, group, access list and other extended attributes.
 //! - Windows: the access rules, owner, integrity label and central access
 //!   policy; attributes, alternate streams and creation date.
@@ -15,8 +15,7 @@
 //! be given to the new file, the document is written in place instead. The
 //! temporary file is never open to more people than the document, not even
 //! while it's empty. What is lost: other hard links keep the old text; on
-//! macOS the Hidden flag and others like it; on Windows the short 8.3 name and
-//! NTFS compression.
+//! Windows the short 8.3 name and NTFS compression.
 //!
 //! On Windows the owner counts as an access rule, because an owner may always
 //! change the others, and so does the integrity label, which keeps out programs
@@ -36,10 +35,13 @@
 //!
 //! The one exception to all this is `overwrite`, for places where a file may be
 //! changed but not replaced: see `can_overwrite`.
+//!
+//! A crash can leave the temporary file behind: see `clear_leftovers`.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Error, ErrorKind, Result, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Like `std::fs::write`, but the old contents survive a save that fails or is
 /// interrupted.
@@ -59,6 +61,12 @@ pub fn write_if_changed(path: &Path, contents: impl AsRef<[u8]>) -> Result<()> {
 
 /// `write`, with the final step given (the tests make it fail).
 fn write_with(path: &Path, bytes: &[u8], replace: impl Fn(&Path, &Path) -> Result<()>) -> Result<()> {
+    write_steps(path, bytes, |_| {}, replace)
+}
+
+/// `write_with`, telling first when a new document is about to be made without a temporary file.
+#[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+fn write_steps(path: &Path, bytes: &[u8], before_direct: impl Fn(&Path), replace: impl Fn(&Path, &Path) -> Result<()>) -> Result<()> {
     let target = match follow_links(path) {
         // Only the system can follow this link: replacing would need its target's name.
         Err(e) if too_long(&e) => return if path.exists() { overwrite(path, bytes) } else { std::fs::write(path, bytes) },
@@ -105,6 +113,13 @@ fn write_with(path: &Path, bytes: &[u8], replace: impl Fn(&Path, &Path) -> Resul
             return otherwise(e);
         }
     }
+    // In a folder that takes new files but lets none be deleted, a temporary
+    // file would stay for good.
+    #[cfg(target_os = "macos")]
+    if !exists && mac::keeps_every_file(folder_of(&target)) {
+        before_direct(&target);
+        return create_new(&target, bytes);
+    }
     let (temp, file) = match create_temp(&target, exists) {
         Ok(t) => t,
         // The document's own name fits, but none that's free beside it does.
@@ -136,17 +151,29 @@ fn write_with(path: &Path, bytes: &[u8], replace: impl Fn(&Path, &Path) -> Resul
     };
     #[cfg(not(unix))]
     let done = Ok(());
+    #[cfg(target_os = "macos")]
+    let about = old.as_ref().and_then(|f| f.metadata().ok());
     if let Err(e) = done.and_then(|_| replace(&temp, &target)) {
         discard(&temp);
         return otherwise(e);
     }
+    // ExFAT disks take the Hidden flag away when a name loses its dot.
+    #[cfg(target_os = "macos")]
+    if let Some(about) = about {
+        mac::restore_flags(&about, &target);
+    }
     // The new name reaches the disk too. The save has already happened, so a
     // folder that can't be flushed isn't an error.
     #[cfg(unix)]
-    if let Some(Ok(d)) = target.parent().map(|d| File::open(if d.as_os_str().is_empty() { Path::new(".") } else { d })) {
+    if let Ok(d) = File::open(folder_of(&target)) {
         let _ = d.sync_all();
     }
     Ok(())
+}
+
+/// The folder a file is in, as a path that can be opened.
+fn folder_of(file: &Path) -> &Path {
+    file.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."))
 }
 
 /// The file a link points to (which may not exist yet), so that the link stays
@@ -191,6 +218,21 @@ fn explain(e: Error, target: &Path) -> Error {
     e
 }
 
+/// How a temporary file's name starts. Windows: file servers hide names with a
+/// dot, and a hidden file can't be copied to.
+const MARK: char = if cfg!(windows) { '~' } else { '.' };
+
+/// A temporary file's name: who makes it, when (in nanoseconds), a number, and
+/// the session it's from (see made_here.rs).
+fn session_name(process: u32, time: u128, n: u64, session: u64) -> String {
+    temp_name(process, time, n).replace(".tmp", &format!("-{session:016x}.tmp"))
+}
+
+/// The name MarkCraft 1.2.4 gave one, without a session.
+fn temp_name(process: u32, time: u128, n: u64) -> String {
+    format!("{MARK}markcraft-{process}-{time:x}-{n}.tmp")
+}
+
 /// A new, empty file beside `target`. Its name doesn't end like a document's,
 /// so the sidebar never lists it. When it's to replace a file, nobody else can
 /// open it until it has that file's permissions.
@@ -212,16 +254,14 @@ fn create_temp(target: &Path, private: bool) -> Result<(PathBuf, File)> {
     if private {
         win::alone(&mut options);
     }
-    // Windows: file servers hide names with a dot, and a hidden file can't be copied to.
-    let mark = if cfg!(windows) { '~' } else { '.' };
     let room = target.file_name().map_or(0, |n| n.len()).min(12);
     let mut short = None;
     for _ in 0..1000 {
-        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let t = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let n = N.fetch_add(1, Ordering::Relaxed);
         let name = match &short {
-            None => format!("{mark}markcraft-{}-{t:x}-{n}.tmp", std::process::id()),
-            Some(_) => short_name(mark, (t as u64 / 1000).wrapping_add(n), room),
+            None => session_name(std::process::id(), t, n, crate::made_here::session()),
+            Some(_) => short_name(MARK, (t as u64 / 1000).wrapping_add(n), room),
         };
         let temp = target.with_file_name(name);
         #[cfg(target_os = "macos")]
@@ -284,6 +324,8 @@ fn carry_over(from: &File, temp: &Path) -> Result<()> {
         if let Ok(t) = old.created() {
             let _ = file.set_times(std::fs::FileTimes::new().set_created(t));
         }
+        // (None of these flags stops the file from being changed or moved.)
+        mac::copy_flags(&old, &file);
     }
     // With another owner or group the same permissions would let in other
     // people and shut out some who had access, so both have to be right.
@@ -405,27 +447,341 @@ fn overwrite(target: &Path, bytes: &[u8]) -> Result<()> {
 /// Makes a new document where a temporary file can't be made (macOS may give
 /// access to just the name chosen in the save window).
 fn create(target: &Path, bytes: &[u8]) -> Result<()> {
-    match OpenOptions::new().write(true).create_new(true).open(target) {
-        Ok(f) => fill(f, bytes).inspect_err(|_| discard(target)),
+    match create_new(target, bytes) {
         // Someone else made it just now.
         Err(e) if e.kind() == ErrorKind::AlreadyExists => overwrite(target, bytes),
-        Err(e) => Err(e),
+        r => r,
     }
+}
+
+/// Makes a new document without a temporary file. One that's already there is an error.
+fn create_new(target: &Path, bytes: &[u8]) -> Result<()> {
+    let file = OpenOptions::new().write(true).create_new(true).open(target)?;
+    fill(file, bytes).inspect_err(|_| discard(target))
+}
+
+// -------------------------------------------------------------- leftovers
+
+/// What is saved in a folder, and so what a temporary file left there holds.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Holds {
+    Documents,
+    Settings,
+    Drafts,
+}
+
+/// How old a temporary file must be before it counts as left behind.
+const LEFT_AFTER: Duration = Duration::from_secs(86_400);
+
+/// Clears away the temporary files that a crash or a power cut left in this
+/// folder (not in the ones inside it). One that may hold a document's text is
+/// moved to `drafts`, where only this person can open it; settings and empty
+/// ones are deleted. Returns how many were moved.
+///
+/// Left alone: files with any other name, files younger than a day, other
+/// people's (and all files on disks that don't really know whose they are),
+/// and those that can't be read or deleted. `running` says whether
+/// the MarkCraft with this process id is still running, or with None whether
+/// any other one is: a save can take days if the computer sleeps in the middle.
+///
+/// This is for MarkCraft's own folders. It doesn't ask which computer made a
+/// leftover: see `clear_made_here`.
+pub fn clear_leftovers(folder: &Path, holds: Holds, drafts: &Path, running: impl Fn(Option<u32>) -> bool) -> usize {
+    let ours = |f: &File, p: &Path| Ok(owners_count(f, p)? && is_ours(f, drafts)?);
+    let remove = |p: &Path| patiently(|| std::fs::remove_file(p));
+    clear_with(folder, holds, drafts, running, &Steps { ours: &ours, settle: &sync_folder, remove: &remove })
+}
+
+/// `clear_leftovers` for a document's folder, which other people and computers
+/// may share: only what a session that `made_here` knows has left. Names
+/// without a session (short ones, and MarkCraft 1.2.4's) don't say, so those
+/// files stay.
+pub fn clear_made_here(folder: &Path, drafts: &Path, running: impl Fn(Option<u32>) -> bool, made_here: impl Fn(u64) -> bool) -> usize {
+    let ours = |f: &File, p: &Path| Ok(owners_count(f, p)? && is_ours(f, drafts)?);
+    let remove = |p: &Path| patiently(|| std::fs::remove_file(p));
+    clear_known(folder, Holds::Documents, drafts, running, |s| s.is_some_and(&made_here), &Steps { ours: &ours, settle: &sync_folder, remove: &remove })
+}
+
+/// The steps of clearing that the tests replace.
+struct Steps<'a> {
+    /// Whether a leftover is this person's, for certain.
+    ours: &'a dyn Fn(&File, &Path) -> Result<bool>,
+    /// Waits until the names in a folder are on the disk.
+    settle: &'a dyn Fn(&Path) -> Result<()>,
+    remove: &'a dyn Fn(&Path) -> Result<()>,
+}
+
+fn clear_with(folder: &Path, holds: Holds, drafts: &Path, running: impl Fn(Option<u32>) -> bool, steps: &Steps) -> usize {
+    clear_known(folder, holds, drafts, running, |_| true, steps)
+}
+
+/// `known` says whether files from this session (if the name has one) may be cleared.
+fn clear_known(folder: &Path, holds: Holds, drafts: &Path, running: impl Fn(Option<u32>) -> bool, known: impl Fn(Option<u64>) -> bool, steps: &Steps) -> usize {
+    let Ok(list) = std::fs::read_dir(folder) else { return 0 };
+    let now = SystemTime::now();
+    // (A time in the future is a clock that was wrong: not old.)
+    let old = |t: SystemTime| now.duration_since(t).is_ok_and(|age| age > LEFT_AFTER);
+    let mut moved = 0;
+    for entry in list.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str().filter(|n| n.starts_with(MARK)) else { continue };
+        let made = parse_temp_name(name);
+        // Both times, since Windows' file copy gives a temporary file the document's date for a moment.
+        if made.is_some_and(|(_, t, _)| !old(t)) || made.is_none() && !could_be_short_name(name) {
+            continue;
+        }
+        if !known(made.and_then(|m| m.2)) {
+            continue;
+        }
+        let path = folder.join(name);
+        // The file itself, not what a link points to.
+        let Ok(found) = std::fs::symlink_metadata(&path) else { continue };
+        let Some(written) = found.modified().ok().filter(|t| found.is_file() && old(*t)) else { continue };
+        if made.is_none() && !(is_short_name(name, written) && only_short_names_fit(folder)) || running(made.map(|m| m.0)) {
+            continue;
+        }
+        if clear(&path, &found, written, holds, drafts, steps).unwrap_or(false) {
+            moved += 1;
+        }
+    }
+    moved
+}
+
+/// The process id, time and session (if it has one) in a temporary file's name;
+/// None for any other name.
+fn parse_temp_name(name: &str) -> Option<(u32, SystemTime, Option<u64>)> {
+    let mut parts = name.strip_prefix(MARK)?.strip_prefix("markcraft-")?.strip_suffix(".tmp")?.split('-');
+    let process = parts.next()?.parse().ok()?;
+    let time = u64::from_str_radix(parts.next()?, 16).ok()?;
+    let n = parts.next()?.parse().ok()?;
+    let session = parts.next().map(|s| u64::from_str_radix(s, 16)).transpose().ok()?;
+    // Made again it must be the same, so nothing else is taken for one ("+1", "007").
+    let again = match session {
+        Some(s) => session_name(process, time.into(), n, s),
+        None => temp_name(process, time.into(), n),
+    };
+    (again == name).then(|| (process, UNIX_EPOCH + Duration::from_nanos(time), session))
+}
+
+/// Whether `short_name` could have made this. Names under 8 characters say too
+/// little about their time to tell them from other people's (".env").
+fn could_be_short_name(name: &str) -> bool {
+    (8..=12).contains(&name.len()) && name[1..].bytes().all(|b| b.is_ascii_digit() || b.is_ascii_lowercase())
+}
+
+/// Whether the time in a short name is when the file was written: a name like
+/// ".profile" looks the same otherwise.
+fn is_short_name(name: &str, written: SystemTime) -> bool {
+    let Ok(written) = written.duration_since(UNIX_EPOCH) else { return false };
+    // Microseconds; the name has only as many of the last digits as fit.
+    let made = name[1..].bytes().rev().fold(0, |n, b| n * 36 + u64::from(if b.is_ascii_digit() { b - b'0' } else { b - b'a' + 10 }));
+    let span = 36u64.pow(name.len() as u32 - 1);
+    // Up to a minute later, or a little earlier on disks that round their dates.
+    let early = 3_000_000;
+    (written.as_micros() as u64 % span + span + early - made) % span <= early + 60_000_000
+}
+
+/// Whether the folder's path is so long that `create_temp` uses short names.
+fn only_short_names_fit(folder: &Path) -> bool {
+    let longest = session_name(u32::MAX, u64::MAX.into(), u64::MAX, u64::MAX);
+    std::fs::symlink_metadata(folder.join(longest)).is_err_and(|e| too_long(&e))
+}
+
+/// Moves one leftover to Drafts (true) or deletes it (false). After an error it's still where it was.
+fn clear(path: &Path, found: &std::fs::Metadata, written: SystemTime, holds: Holds, drafts: &Path, steps: &Steps) -> Result<bool> {
+    let mut file = open_found(path, found)?;
+    if !(steps.ours)(&file, path)? {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
+    #[cfg(windows)]
+    drop(win::open_to_delete(path)?);
+    #[cfg(target_os = "macos")]
+    mac::may_delete(path)?;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut bytes)?;
+    drop(file);
+    let text = match std::str::from_utf8(&bytes) {
+        Ok(t) => t,
+        // Cut off in the middle of a letter.
+        Err(e) if e.error_len().is_none() => std::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap_or_default(),
+        // Not something MarkCraft writes.
+        Err(e) => return Err(Error::new(ErrorKind::InvalidData, e)),
+    };
+    if text.is_empty() || is_our_own_data(text, holds) {
+        return (steps.remove)(path).map(|_| false);
+    }
+    // A copy, so that it gets no access rules from the old place and can come
+    // from another disk. The original goes only once the copy is on the disk.
+    let draft = drafts.join(format!("{LEFT}{:016x}.md", crate::extras::new_draft_id()));
+    let about = draft.with_extension("info");
+    let from = std::path::absolute(folder_of(path))?.to_string_lossy().replace(['\n', '\r'], " ");
+    let when = written.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let copied = write_private(&about, format!("title={UNFINISHED}\nfrom={from}\nwritten={when}\n").as_bytes())
+        // With the line ends that open documents have.
+        .and_then(|_| write_private(&draft, text.replace("\r\n", "\n").as_bytes()))
+        .and_then(|_| (steps.settle)(drafts));
+    let r = match copied {
+        // An error doesn't always mean that nothing was deleted, and another
+        // window can have been first: the copy only goes if the original is
+        // surely still there.
+        Ok(()) => (steps.remove)(path).or_else(|e| if still_holds(path, found, &bytes) { Err(e) } else { Ok(()) }),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = r {
+        discard(&draft);
+        discard(&about);
+        return Err(e);
+    }
+    Ok(true)
+}
+
+/// Whether the file that was found is still there, with this in it.
+fn still_holds(path: &Path, found: &std::fs::Metadata, bytes: &[u8]) -> bool {
+    let mut now = Vec::new();
+    open_found(path, found).and_then(|mut f| std::io::Read::read_to_end(&mut f, &mut now)).is_ok() && now == bytes
+}
+
+/// Waits until a folder's list of names is on the disk, where the system can do that.
+fn sync_folder(folder: &Path) -> Result<()> {
+    #[cfg(unix)]
+    sync(&File::open(folder)?)?;
+    #[cfg(windows)]
+    {
+        // FILE_FLAG_BACKUP_SEMANTICS opens a folder. Not every disk or user may do this.
+        let mut options = OpenOptions::new();
+        std::os::windows::fs::OpenOptionsExt::custom_flags(options.write(true), 0x0200_0000);
+        let _ = options.open(folder).and_then(|f| f.sync_all());
+    }
+    Ok(())
+}
+
+/// Whether the disk a file is on keeps track of owners, in a way that means
+/// something on this computer. Network disks, and those that ignore owners or
+/// have none, can show everybody's files as ours. Only what's known to be right
+/// counts: anything else, or not knowing, is a no.
+fn owners_count(file: &File, path: &Path) -> Result<bool> {
+    #[cfg(target_os = "macos")]
+    let r = mac::owners_count(file);
+    #[cfg(target_os = "linux")]
+    let r = linux::owners_count(file);
+    #[cfg(windows)]
+    let r = win::owners_count(path);
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    let r = Ok(false);
+    let _ = (file, path);
+    r
+}
+
+/// Opens the very file that was found, and never what a link put there since points to.
+fn open_found(path: &Path, found: &std::fs::Metadata) -> Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        // FILE_FLAG_OPEN_REPARSE_POINT: a link itself.
+        std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, 0x0020_0000);
+    }
+    let file = options.open(path)?;
+    let now = file.metadata()?;
+    #[cfg(unix)]
+    let same = {
+        use std::os::unix::fs::MetadataExt;
+        (now.dev(), now.ino()) == (found.dev(), found.ino())
+    };
+    #[cfg(not(unix))]
+    let same = now.is_file() && now.len() == found.len();
+    if same { Ok(file) } else { Err(ErrorKind::NotFound.into()) }
+}
+
+/// Whether a leftover is this person's own, with nothing about it that a copy
+/// in `drafts` would protect less.
+#[cfg(unix)]
+fn is_ours(file: &File, _drafts: &Path) -> Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    unsafe extern "C" {
+        safe fn geteuid() -> u32;
+    }
+    Ok(file.metadata()?.uid() == geteuid())
+}
+
+#[cfg(windows)]
+fn is_ours(file: &File, drafts: &Path) -> Result<bool> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_ENCRYPTED: u32 = 0x4000;
+    // Who owns the files we make, which can be the Administrators group.
+    let (temp, new) = create_temp(&drafts.join("owner"), true)?;
+    let ours = win::access(&new);
+    drop(new);
+    discard(&temp);
+    let its = win::access(file)?;
+    Ok(its.owner == ours?.owner && its.label.is_empty() && file.metadata()?.file_attributes() & FILE_ATTRIBUTE_ENCRYPTED == 0)
+}
+
+/// What the note about a leftover in Drafts calls it.
+pub const UNFINISHED: &str = "Unfinished save";
+
+/// How the names of leftovers in Drafts start, so that they're known without the note.
+pub const LEFT: &str = "left-";
+
+/// Whether a leftover is surely one of MarkCraft's own settings files, or what
+/// it notes about a draft. Anything else, also one of those cut off early,
+/// could be a document.
+fn is_our_own_data(text: &str, holds: Holds) -> bool {
+    let mut lines = text.lines();
+    let mut next = |start: &str| lines.next().and_then(|l| l.strip_prefix(start));
+    let number = |v: Option<&str>| v.is_some_and(|v| v.parse::<u64>().is_ok());
+    match holds {
+        Holds::Documents => false,
+        Holds::Settings => {
+            // Keys of the outermost level.
+            let has = |key: &str| text.contains(&format!("\n  \"{key}\": "));
+            // state.txt, agents.json and agent-sessions.json.
+            next("theme=").is_some() && next("sidebar=").is_some()
+                || text.starts_with("{\n  \"") && has("auto_commands") && has("auto_edits")
+                || text.starts_with("{\n  \"active\": ") && text.lines().skip(2).map(str::trim_end).take(2).eq(["  \"sessions\": [", "    {"]) && text.contains("\n      \"agent\": ")
+        }
+        Holds::Drafts if !text.ends_with('\n') => false,
+        Holds::Drafts if text.starts_with(&format!("title={UNFINISHED}\nfrom=")) => {
+            next("title=");
+            next("from=");
+            // (And when it was shown, if it was.)
+            number(next("written=")) && lines.next().is_none_or(|l| number(l.strip_prefix("shown="))) && lines.next().is_none()
+        }
+        Holds::Drafts => next("title=").is_some() && number(next("owner=")) && lines.next().is_none_or(|l| l.starts_with("path=")) && lines.next().is_none(),
+    }
+}
+
+/// Makes a file that nobody else can open.
+pub fn write_private(target: &Path, bytes: &[u8]) -> Result<()> {
+    let (temp, file) = create_temp(target, true)?;
+    fill(file, bytes).and_then(|_| replace(&temp, target)).inspect_err(|_| discard(&temp))
+}
+
+/// The folder a document is really in, which is where its temporary files are.
+pub fn real_folder(document: &Path) -> Option<PathBuf> {
+    follow_links(document).ok().map(|p| folder_of(&p).to_path_buf())
 }
 
 /// Calls of the macOS system library that Rust's doesn't have.
 #[cfg(target_os = "macos")]
 mod mac {
     use std::ffi::{CString, c_char, c_int, c_void};
-    use std::fs::{File, OpenOptions};
+    use std::fs::{File, Metadata, OpenOptions};
     use std::io::{Error, ErrorKind, Result};
     use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::macos::fs::MetadataExt;
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
 
     // From <copyfile.h>, <unistd.h>, <fcntl.h> and <sys/acl.h>.
     const COPYFILE_XATTR: u32 = 1 << 2;
     const DELETE_OK: c_int = 1 << 12;
+    const RMFILE_OK: c_int = 1 << 14;
+    /// UF_NODUMP and UF_HIDDEN: the flags that are the user's to set and only
+    /// say something about the file. Not carried over: the lock and append-only
+    /// (such files can't be saved), what the system notes for itself
+    /// (compressed, tracked, not downloaded), and the administrator's.
+    const FLAGS_TO_KEEP: u32 = 0x1 | 0x8000;
     const O_WRONLY: c_int = 0x1;
     const O_CREAT: c_int = 0x200;
     const O_EXCL: c_int = 0x800;
@@ -440,6 +796,10 @@ mod mac {
         unsafe extern "C" {
             pub fn fcopyfile(from: c_int, to: c_int, state: *mut c_void, flags: u32) -> c_int;
             pub fn fsync(fd: c_int) -> c_int;
+            // (Intel Macs also have an older one, with a smaller structure.)
+            #[cfg_attr(target_arch = "x86_64", link_name = "fstatfs$INODE64")]
+            pub fn fstatfs(fd: c_int, about: *mut Disk) -> c_int;
+            pub fn fchflags(fd: c_int, flags: u32) -> c_int;
             pub fn access(path: *const c_char, mode: c_int) -> c_int;
             pub fn openx_np(path: *const c_char, flags: c_int, security: *mut c_void) -> c_int;
             pub fn filesec_init() -> *mut c_void;
@@ -453,6 +813,34 @@ mod mac {
             pub fn acl_get_flagset_np(acl: *mut c_void, flags: *mut *mut c_void) -> c_int;
             pub fn acl_add_flag_np(flags: *mut c_void, flag: c_int) -> c_int;
         }
+    }
+
+    /// `struct statfs` of <sys/mount.h>.
+    #[repr(C)]
+    pub struct Disk {
+        _sizes: [u64; 6],
+        _id_owner_and_kind: [u32; 4],
+        flags: u32,
+        _variant: u32,
+        kind: [u8; 16],
+        _names_and_more: [u8; 2080],
+    }
+
+    /// Only the Mac's own disk formats, not over a network, not on something
+    /// that's carried from one computer to another, and not when the disk is
+    /// set to ignore owners (as others are unless someone changes that).
+    pub fn owners_count(f: &File) -> Result<bool> {
+        const MNT_REMOVABLE: u32 = 0x200;
+        const MNT_LOCAL: u32 = 0x1000;
+        const MNT_IGNORE_OWNERSHIP: u32 = 0x20_0000;
+        // SAFETY: every field may be zero; the file is open and the structure is as big as the system's.
+        let disk = unsafe {
+            let mut disk: Disk = std::mem::zeroed();
+            check(sys::fstatfs(f.as_raw_fd(), &mut disk))?;
+            disk
+        };
+        let known = [&b"apfs\0"[..], b"hfs\0"].iter().any(|k| disk.kind.starts_with(k));
+        Ok(known && disk.flags & (MNT_LOCAL | MNT_REMOVABLE | MNT_IGNORE_OWNERSHIP) == MNT_LOCAL)
     }
 
     fn check(result: c_int) -> Result<()> {
@@ -529,6 +917,27 @@ mod mac {
         }
     }
 
+    /// Whether a folder lets no new file be deleted again: by its own access
+    /// list or flags, or by a rule that its new files get. (If that rule is
+    /// about someone else, a new document is only written less carefully.)
+    pub fn keeps_every_file(folder: &Path) -> bool {
+        let Ok(path) = c_path(folder) else { return false };
+        // SAFETY: the path ends with a zero.
+        if let Err(e) = check(unsafe { sys::access(path.as_ptr(), RMFILE_OK) }) {
+            return matches!(e.kind(), ErrorKind::PermissionDenied);
+        }
+        let rules = File::open(folder).and_then(|f| List::of(&f)?.map(|l| l.text()).transpose());
+        // One line for each entry: kind, id, name, number, "deny,file_inherit", "write,delete".
+        rules.ok().flatten().is_some_and(|text| {
+            String::from_utf8_lossy(&text).lines().any(|l| {
+                let mut parts = l.rsplit(':');
+                let (what, how) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+                let has = |list: &str, word: &str| list.trim_matches('\0').split(',').any(|w| w == word);
+                has(what, "delete") && has(how, "deny") && has(how, "file_inherit")
+            })
+        })
+    }
+
     /// Makes a new file that only we can open. A folder's access list can apply
     /// to its new files whatever their permissions are, so this one is made
     /// without it: removing it afterwards would leave a moment to open the file.
@@ -601,6 +1010,25 @@ mod mac {
         unsafe { sys::fcopyfile(from.as_raw_fd(), to.as_raw_fd(), std::ptr::null_mut(), COPYFILE_XATTR) };
     }
 
+    /// Copies the Hidden flag and the like, as far as the disk can.
+    pub fn copy_flags(from: &Metadata, to: &File) {
+        let flags = from.st_flags() & FLAGS_TO_KEEP;
+        let has = if flags == 0 { return } else { to.metadata().map(|m| m.st_flags()) };
+        if let Ok(has) = has && has & flags != flags {
+            // SAFETY: the file is open for the whole call.
+            unsafe { sys::fchflags(to.as_raw_fd(), has | flags) };
+        }
+    }
+
+    /// `copy_flags` for a file that has just been moved into place.
+    pub fn restore_flags(from: &Metadata, p: &Path) {
+        if from.st_flags() & FLAGS_TO_KEEP != 0
+            && let Ok(f) = File::open(p)
+        {
+            copy_flags(from, &f);
+        }
+    }
+
     pub fn fsync(file: &File) -> Result<()> {
         // SAFETY: the file is open for the whole call.
         check(unsafe { sys::fsync(file.as_raw_fd()) })
@@ -611,7 +1039,7 @@ mod mac {
 /// doesn't have these calls.
 #[cfg(target_os = "linux")]
 mod linux {
-    use std::ffi::{CStr, CString, c_char, c_int, c_void};
+    use std::ffi::{CStr, CString, c_char, c_int, c_long, c_void};
     use std::fs::File;
     use std::io::{Error, ErrorKind, Result};
     use std::os::fd::AsRawFd;
@@ -625,11 +1053,26 @@ mod linux {
     mod sys {
         use super::*;
         unsafe extern "C" {
+            pub fn fstatfs(fd: c_int, about: *mut c_long) -> c_int;
             pub fn flistxattr(fd: c_int, list: *mut c_char, size: usize) -> isize;
             pub fn fgetxattr(fd: c_int, name: *const c_char, value: *mut c_void, size: usize) -> isize;
             pub fn fsetxattr(fd: c_int, name: *const c_char, value: *const c_void, size: usize, flags: c_int) -> c_int;
             pub fn fremovexattr(fd: c_int, name: *const c_char) -> c_int;
         }
+    }
+
+    /// Only disk formats that store each file's owner. Not network disks, FUSE,
+    /// or FAT and the like, where a mount option decides.
+    pub fn owners_count(f: &File) -> Result<bool> {
+        // From <linux/magic.h>: ext2 to ext4, XFS, Btrfs, F2FS, ZFS, bcachefs, tmpfs and overlayfs.
+        const KNOWN: [u32; 8] = [0xef53, 0x5846_5342, 0x9123_683e, 0xf2f5_2010, 0x2fc1_2fc1, 0xca45_1a4e, 0x0102_1994, 0x794c_7630];
+        // `struct statfs` starts with the disk's kind, and is much smaller than this.
+        let mut about = [0 as c_long; 64];
+        // SAFETY: the file is open and the buffer is big enough.
+        if unsafe { sys::fstatfs(f.as_raw_fd(), about.as_mut_ptr()) } != 0 {
+            return Err(Error::last_os_error());
+        }
+        Ok(KNOWN.contains(&(about[0] as u32)))
     }
 
     /// Runs a call that fills a buffer, after asking it how big that must be.
@@ -734,6 +1177,41 @@ mod win {
     unsafe extern "system" {
         fn GetKernelObjectSecurity(handle: *mut c_void, what: u32, descriptor: *mut c_void, size: u32, needed: *mut u32) -> i32;
         fn SetKernelObjectSecurity(handle: *mut c_void, what: u32, descriptor: *const c_void) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetVolumePathNameW(path: *const u16, root: *mut u16, len: u32) -> i32;
+        fn GetDriveTypeW(root: *const u16) -> u32;
+        fn GetVolumeInformationW(root: *const u16, name: *mut u16, name_len: u32, serial: *mut u32, longest: *mut u32, flags: *mut u32, kind: *mut u16, kind_len: u32) -> i32;
+    }
+
+    /// Only a drive that's built in (not a network or removable one) and has access rules.
+    pub fn owners_count(p: &Path) -> Result<bool> {
+        use std::os::windows::ffi::OsStrExt;
+        const DRIVE_FIXED: u32 = 3;
+        const FILE_PERSISTENT_ACLS: u32 = 8;
+        // Where it really is, whatever links and drive letters lead there.
+        let path: Vec<u16> = std::fs::canonicalize(p)?.as_os_str().encode_wide().chain([0]).collect();
+        let mut root = vec![0u16; path.len() + 2];
+        // SAFETY: the path ends with a zero, and the call writes at most the given length.
+        if unsafe { GetVolumePathNameW(path.as_ptr(), root.as_mut_ptr(), root.len() as u32) } == 0 {
+            return Err(Error::last_os_error());
+        }
+        // "\\?\C:\" is "C:\", which every version of these calls takes.
+        let start = if root.get(5) == Some(&u16::from(b':')) { 4 } else { 0 };
+        let mut flags = 0;
+        // SAFETY: the root ends with a zero; the parts that aren't asked for are null.
+        unsafe {
+            let null = std::ptr::null_mut();
+            if GetDriveTypeW(root[start..].as_ptr()) != DRIVE_FIXED {
+                return Ok(false);
+            }
+            if GetVolumeInformationW(root[start..].as_ptr(), null, 0, null.cast(), null.cast(), &mut flags, null, 0) == 0 {
+                return Err(Error::last_os_error());
+            }
+        }
+        Ok(flags & FILE_PERSISTENT_ACLS != 0)
     }
 
     /// Opens a file only to see whether it may be deleted, which replacing it needs.
@@ -870,7 +1348,7 @@ mod win {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// An empty folder of the test's own, removed when it ends.
@@ -1765,5 +2243,717 @@ mod tests {
             assert_eq!(read(&p), "changed");
             assert_eq!(std::fs::read_dir(&folder).unwrap().flatten().filter(|e| e.path().is_file()).count(), 1);
         }
+    }
+
+    /// A time so many seconds ago.
+    fn ago(seconds: u64) -> SystemTime {
+        SystemTime::now() - Duration::from_secs(seconds)
+    }
+
+    const DAY: u64 = 86_400;
+
+    /// The name a temporary file made at this time by MarkCraft 4000000001 has.
+    fn name_from(t: SystemTime) -> String {
+        temp_name(4_000_000_001, t.duration_since(UNIX_EPOCH).unwrap().as_nanos(), 7)
+    }
+
+    /// Makes a file last written at this time.
+    fn dated(p: &Path, text: impl AsRef<[u8]>, t: SystemTime) {
+        std::fs::write(p, text).unwrap();
+        OpenOptions::new().write(true).open(p).unwrap().set_modified(t).unwrap();
+    }
+
+    /// A folder with a Drafts folder beside it.
+    struct Left {
+        dir: Dir,
+        folder: PathBuf,
+        drafts: PathBuf,
+    }
+
+    impl Left {
+        fn new(name: &str) -> Left {
+            let dir = Dir::new(name);
+            let (folder, drafts) = (dir.0.join("docs"), dir.0.join("drafts"));
+            std::fs::create_dir(&folder).unwrap();
+            std::fs::create_dir(&drafts).unwrap();
+            Left { dir, folder, drafts }
+        }
+        /// Leaves a temporary file from two days ago.
+        fn leave(&self, text: impl AsRef<[u8]>) -> PathBuf {
+            let t = ago(2 * DAY);
+            let p = self.folder.join(name_from(t));
+            dated(&p, text, t);
+            p
+        }
+        fn clear(&self, holds: Holds) -> usize {
+            clear_leftovers(&self.folder, holds, &self.drafts, |_| false)
+        }
+        /// The texts in Drafts, checking that there's nothing else but their notes.
+        fn drafts(&self) -> Vec<String> {
+            let files: Vec<PathBuf> = std::fs::read_dir(&self.drafts).unwrap().flatten().map(|e| e.path()).collect();
+            let of = |x: &str| files.iter().filter(|f| f.extension().is_some_and(|e| e == x)).collect::<Vec<_>>();
+            assert_eq!((of("md").len(), of("info").len()), (files.len() / 2, files.len().div_ceil(2)), "{files:?}");
+            let mut texts: Vec<String> = of("md").into_iter().map(|f| read(f)).collect();
+            texts.sort();
+            texts
+        }
+        fn count(&self) -> usize {
+            std::fs::read_dir(&self.folder).unwrap().count()
+        }
+    }
+
+    #[test]
+    fn a_leftover_is_moved_to_drafts() {
+        let l = Left::new("left");
+        let p = l.leave("# My words\r\nmore\r\n");
+        #[cfg(unix)]
+        set_mode(&p, 0o644);
+        assert_eq!(l.clear(Holds::Documents), 1);
+        assert!(!p.exists());
+        assert_eq!(l.drafts(), ["# My words\nmore\n"]);
+        for f in std::fs::read_dir(&l.drafts).unwrap().flatten().map(|e| e.path()) {
+            #[cfg(unix)]
+            assert_eq!(mode(&f), 0o600);
+            if f.extension().unwrap() == "info" {
+                assert!(read(&f).contains(&format!("\nfrom={}\n", l.folder.display())), "{}", read(&f));
+            }
+        }
+        // Nothing more to do.
+        assert_eq!((l.clear(Holds::Documents), l.count()), (0, 0));
+    }
+
+    #[test]
+    fn a_leftover_cut_off_in_a_letter_keeps_its_text() {
+        let l = Left::new("left-cut");
+        l.leave(&"naïve é".as_bytes()[.."naïve é".len() - 1]);
+        assert_eq!(l.clear(Holds::Documents), 1);
+        assert_eq!(l.drafts(), ["naïve "]);
+        // Something that was never text isn't ours; an empty one has nothing to keep.
+        let p = l.leave(b"\xff\xfe\x00text");
+        assert_eq!((l.clear(Holds::Documents), p.exists()), (0, true));
+        let empty = l.leave("");
+        assert_eq!((l.clear(Holds::Documents), empty.exists(), l.drafts().len()), (0, false, 1));
+    }
+
+    #[test]
+    fn only_old_leftovers_with_our_exact_name_are_touched() {
+        let l = Left::new("left-names");
+        let old = ago(2 * DAY);
+        let ours = name_from(old);
+        let time = old.duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        // Two that are less than a day old by one of their times (Windows copies
+        // the document's date to a temporary file), and one from the future.
+        dated(&l.folder.join(name_from(ago(DAY - 60))), "x", old);
+        dated(&l.folder.join(&ours), "x", ago(DAY - 60));
+        dated(&l.folder.join(name_from(SystemTime::now() + Duration::from_secs(9 * DAY))), "x", old);
+        // Names that are nearly ours.
+        let mark = MARK;
+        for name in [
+            format!("{ours}.md"),
+            format!("x{ours}"),
+            ours[1..].to_string(),
+            ours.replace(".tmp", ".TMP"),
+            format!("{mark}markcraft-notes.tmp"),
+            format!("{mark}markcraft-1-{time:x}.tmp"),
+            format!("{mark}markcraft-1-{time:x}-0-0.tmp"),
+            format!("{mark}markcraft-01-{time:x}-0.tmp"),
+            format!("{mark}markcraft-+1-{time:x}-0.tmp"),
+            format!("{mark}markcraft-1-{time:X}-0.tmp"),
+            format!("{mark}markcraft-1-{time:x}-x.tmp"),
+            format!("{mark}markcraft-99999999999-{time:x}-0.tmp"),
+            format!("{mark}zshrc"),
+            format!("{mark}profile"),
+            format!("{mark}gitconfig"),
+            // What a short name would be, where there's room for a long one.
+            short_name(mark, (time / 1000) as u64, 12),
+        ] {
+            // (Windows takes "a.TMP" for "a.tmp".)
+            if !l.folder.join(&name).exists() {
+                dated(&l.folder.join(&name), "x", old);
+            }
+        }
+        // A folder with our name, and one inside with a leftover.
+        let inner = l.folder.join(temp_name(2, time, 0));
+        std::fs::create_dir(&inner).unwrap();
+        dated(&inner.join(&ours), "x", old);
+        let before = l.count();
+        assert!(before >= 18);
+        assert_eq!(l.clear(Holds::Documents), 0);
+        assert_eq!((l.count(), l.drafts().len()), (before, 0));
+        assert!(inner.join(&ours).exists());
+    }
+
+    #[test]
+    fn a_save_in_progress_is_left_alone() {
+        let l = Left::new("left-running");
+        let p = l.leave("text");
+        let asked = std::cell::Cell::new(None);
+        let clear = |running: bool| {
+            clear_leftovers(&l.folder, Holds::Documents, &l.drafts, |id| {
+                asked.set(id);
+                running
+            })
+        };
+        assert_eq!((clear(true), p.exists(), asked.get()), (0, true, Some(4_000_000_001)));
+        assert_eq!((clear(false), p.exists()), (1, false));
+        // One that's just being made, by whatever process.
+        write_with(&l.folder.join("a.md"), b"new", |temp, target| {
+            assert_eq!((clear(false), temp.exists()), (0, true));
+            replace(temp, target)
+        })
+        .unwrap();
+        assert_eq!(read(&l.folder.join("a.md")), "new");
+    }
+
+    #[test]
+    fn settings_leftovers_are_deleted() {
+        let l = Left::new("left-settings");
+        for text in [
+            "theme=dark\nsidebar=1\n",
+            "{\n  \"agents\": [],\n  \"auto_commands\": false,\n  \"auto_edits\": false,\n  \"op",
+            "{\n  \"active\": 0,\n  \"sessions\": [\n    {\n      \"agent\": 0,\n      \"it",
+        ] {
+            let p = l.leave(text);
+            assert_eq!((l.clear(Holds::Settings), p.exists(), l.drafts().len()), (0, false, 0), "{text}");
+        }
+        let p = l.leave("title=a.md\nowner=12\npath=/x/a.md\n");
+        assert_eq!((l.clear(Holds::Drafts), p.exists(), l.drafts().len()), (0, false, 0));
+        // What isn't surely settings is kept, and so is the same text in a document's folder.
+        for (holds, text) in [
+            (Holds::Settings, "# Someone's document\n"),
+            (Holds::Drafts, "theme=dark\n"),
+            (Holds::Drafts, "title=a.md\nowner=12\nand more\n"),
+            (Holds::Documents, "{\n  \"a\": 1\n}"),
+            (Holds::Documents, "title=b.md\nowner=12\n"),
+        ] {
+            l.leave(text);
+            assert_eq!((l.clear(holds), l.count()), (1, 0), "{text}");
+        }
+        assert_eq!(l.drafts().len(), 5);
+    }
+
+    #[test]
+    fn a_leftover_that_cant_be_moved_stays() {
+        let l = Left::new("left-stuck");
+        let p = l.leave("my words");
+        // No Drafts folder to move it to.
+        std::fs::remove_dir(&l.drafts).unwrap();
+        assert_eq!((l.clear(Holds::Documents), read(&p).as_str()), (0, "my words"));
+        std::fs::create_dir(&l.drafts).unwrap();
+        // It may not be deleted: no copy stays in Drafts either.
+        #[cfg(unix)]
+        set_mode(&l.folder, 0o500);
+        #[cfg(windows)]
+        {
+            only(&l.folder, "*S-1-1-0:(OI)(CI)(RX,W)");
+            icacls(&p, &["/reset"]);
+            assert_eq!(rules(&p).len(), 1, "{:?}", rules(&p));
+        }
+        let can_anyway = cfg!(unix) && std::fs::write(l.folder.join("x"), "").is_ok();
+        let moved = l.clear(Holds::Documents);
+        #[cfg(unix)]
+        set_mode(&l.folder, 0o700);
+        #[cfg(windows)]
+        icacls(&l.folder, &["/reset", "/T"]);
+        if can_anyway {
+            return not_tested("a leftover that can't be deleted: this user may delete anything");
+        }
+        assert_eq!((moved, read(&p).as_str(), l.drafts().len()), (0, "my words", 0));
+        assert_eq!(std::fs::read_dir(&l.drafts).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_leftover_of_someone_else_isnt_ours() {
+        let l = Left::new("left-owner");
+        assert!(is_ours(&File::open(l.leave("x")).unwrap(), &l.drafts).unwrap());
+        // A file of the system's.
+        let theirs = if cfg!(windows) { "C:\\Windows\\win.ini" } else { "/etc/hosts" };
+        #[cfg(unix)]
+        let same = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(theirs).unwrap().uid() == std::fs::metadata(&l.drafts).unwrap().uid()
+        };
+        #[cfg(windows)]
+        let same = access(Path::new(theirs)).owner == access(&l.dir.file("x", "")).owner;
+        if same {
+            return not_tested("someone else's leftover: the tests run as the system's own user");
+        }
+        assert!(!is_ours(&File::open(theirs).unwrap(), &l.drafts).unwrap());
+        assert_eq!(std::fs::read_dir(&l.drafts).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_with_our_name_are_never_followed() {
+        let l = Left::new("left-links");
+        let real = l.dir.file("real.md", "someone's document");
+        OpenOptions::new().write(true).open(&real).unwrap().set_modified(ago(3 * DAY)).unwrap();
+        let link = l.folder.join(name_from(ago(2 * DAY)));
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!((l.clear(Holds::Documents), l.count(), l.drafts().len()), (0, 1, 0));
+        // Not even when it takes a leftover's place after that was looked at.
+        let found = std::fs::symlink_metadata(l.dir.file("other", "x")).unwrap();
+        assert!(open_found(&link, &found).is_err());
+        assert_eq!(read(&real), "someone's document");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn short_leftovers_are_found_only_where_long_names_dont_fit() {
+        let l = Left::new("left-short");
+        let folder = deep_folder(&l.folder, "/notes.md".len());
+        let old = ago(2 * DAY);
+        // The name create_temp makes there, and when.
+        let (temp, file) = create_temp(&folder.join("notes.md"), true).unwrap();
+        drop(file);
+        let name = temp.file_name().unwrap().to_str().unwrap();
+        assert!(name.len() == 8 && is_short_name(name, SystemTime::now()), "{name}");
+        std::fs::remove_file(&temp).unwrap();
+        let micros = old.duration_since(UNIX_EPOCH).unwrap().as_micros() as u64;
+        let ours = folder.join(short_name(MARK, micros, 8));
+        dated(&ours, "my words", old);
+        // Other files that could have such a name: written at another time, or too short to tell.
+        for (name, t) in [(".profile", old), (".env", old), (short_name(MARK, micros, 7).as_str(), old), (short_name(MARK, micros + 1, 8).as_str(), ago(3 * DAY))] {
+            assert!(name == ".profile" || !is_short_name(".profile", old));
+            dated(&folder.join(name), "x", t);
+        }
+        // Whose it is can't be told, so not while any MarkCraft is running.
+        assert_eq!(clear_leftovers(&folder, Holds::Documents, &l.drafts, |id| id.is_none()), 0);
+        assert!(ours.exists());
+        assert_eq!(clear_leftovers(&folder, Holds::Documents, &l.drafts, |_| false), 1);
+        assert!(!ours.exists());
+        assert_eq!(l.drafts(), ["my words"]);
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 4);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_moved_leftover_is_private_even_in_a_shared_drafts_folder() {
+        let l = Left::new("left-private");
+        tool("/bin/chmod", &["+a", "everyone allow read,file_inherit"], &l.drafts);
+        let p = l.leave("my words");
+        tool("/bin/chmod", &["+a", "everyone allow read"], &p);
+        assert_eq!(l.clear(Holds::Documents), 1);
+        for f in std::fs::read_dir(&l.drafts).unwrap().flatten().map(|e| e.path()) {
+            assert_eq!((list(&f), mode(&f)), (vec![], 0o600));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_new_document_in_a_folder_without_deleting_leaves_no_copy() {
+        // The folder's own rule, its flag, and a rule for the files in it.
+        let cases = [("/bin/chmod", "+a", "everyone deny delete_child"), ("/usr/bin/chflags", "uappnd", ""), ("/bin/chmod", "+a", "everyone deny delete,file_inherit")];
+        for (cmd, how, rule) in cases {
+            let d = Dir::new("add-only");
+            let args: Vec<&str> = [how, rule].into_iter().filter(|a| !a.is_empty()).collect();
+            tool(cmd, &args, &d.0);
+            let p = d.0.join("a.md");
+            // Not even a moment's temporary file, which is the final step's.
+            let first = write_with(&p, b"new", |_, _| panic!("{rule}: no temporary file"));
+            let (text, names) = (std::fs::read_to_string(&p), d.names());
+            // Nothing already there is overwritten by it.
+            let again = create_new(&p, b"other");
+            let second = write(&p, "changed");
+            let after = (std::fs::read_to_string(&p), d.names());
+            tool("/usr/bin/chflags", &["nouappnd"], &d.0);
+            tool("/bin/chmod", &["-R", "-N"], &d.0);
+            first.unwrap();
+            assert_eq!((text.unwrap().as_str(), names), ("new", vec!["a.md".to_string()]), "{how} {rule}");
+            assert_eq!(again.unwrap_err().kind(), ErrorKind::AlreadyExists);
+            // Later saves write in place, as before.
+            second.unwrap();
+            assert_eq!((after.0.unwrap().as_str(), after.1), ("changed", vec!["a.md".to_string()]));
+        }
+        // Ordinary folders, and rules about something else, still get the careful way.
+        let d = Dir::new("add-only-not");
+        assert!(!mac::keeps_every_file(&d.0));
+        tool("/bin/chmod", &["+a", "everyone deny delete"], &d.0);
+        tool("/bin/chmod", &["+a", "everyone allow delete,file_inherit"], &d.0);
+        assert!(!mac::keeps_every_file(&d.0));
+        tool("/bin/chmod", &["-N"], &d.0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_hidden_flag_is_kept() {
+        use std::os::macos::fs::MetadataExt;
+        let flags = |p: &Path| std::fs::metadata(p).unwrap().st_flags();
+        let d = Dir::new("flags");
+        let p = d.file("a.md", "old");
+        for (set, expected) in [("hidden", 0x8000), ("nodump", 0x8001), ("nohidden", 0x1), ("dump", 0)] {
+            tool("/usr/bin/chflags", &[set], &p);
+            if flags(&p) & 0x8001 != expected {
+                return not_tested(&format!("file flags on this disk: {set}"));
+            }
+            let was = inode(&p);
+            write_with(&p, b"new", |temp, target| {
+                assert_eq!(flags(temp) & 0x8001, expected);
+                replace(temp, target)
+            })
+            .unwrap();
+            // Replaced, not written in place, which would keep them anyway.
+            assert_ne!(inode(&p), was);
+            assert_eq!(flags(&p) & 0x8001, expected, "{set}");
+        }
+        // A locked file is still refused, and stays locked and hidden.
+        tool("/usr/bin/chflags", &["uchg,hidden"], &p);
+        let r = write(&p, "newer");
+        let after = flags(&p);
+        tool("/usr/bin/chflags", &["nouchg"], &p);
+        assert_eq!(r.unwrap_err().kind(), ErrorKind::PermissionDenied);
+        assert_eq!((after & 0x8002, read(&p).as_str()), (0x8002, "new"));
+        assert_eq!(d.names(), ["a.md"]);
+    }
+
+    #[test]
+    fn two_windows_clearing_one_folder_lose_nothing() {
+        let l = Left::new("left-both");
+        for i in 0..40 {
+            let t = ago(2 * DAY + i);
+            dated(&l.folder.join(name_from(t)), format!("text {i:02}"), t);
+        }
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| {
+                    start.wait();
+                    l.clear(Holds::Documents)
+                });
+            }
+        });
+        // Each text is in Drafts or still where it was. (macOS now and then lets
+        // both delete a file, which leaves two copies.)
+        let mut texts = l.drafts();
+        texts.extend(std::fs::read_dir(&l.folder).unwrap().flatten().map(|e| read(&e.path())));
+        texts.sort();
+        texts.dedup();
+        assert_eq!(texts, (0..40).map(|i| format!("text {i:02}")).collect::<Vec<_>>());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_add_only_folder_is_recognized_through_links_and_rules_from_above() {
+        let d = Dir::new("add-only-links");
+        let top = d.0.join("top");
+        std::fs::create_dir(&top).unwrap();
+        tool("/bin/chmod", &["+a", "everyone deny delete,file_inherit,directory_inherit"], &top);
+        // The rule comes from the folder above, and the way in is a link.
+        let inner = top.join("inner");
+        std::fs::create_dir(&inner).unwrap();
+        let link = d.0.join("link");
+        std::os::unix::fs::symlink(&inner, &link).unwrap();
+        let r = write_with(&link.join("a.md"), b"new", |_, _| panic!("no temporary file"));
+        // A link to a document that isn't there yet.
+        let waiting = d.0.join("b.md");
+        std::os::unix::fs::symlink(inner.join("b.md"), &waiting).unwrap();
+        let second = write_with(&waiting, b"new", |_, _| panic!("no temporary file"));
+        let mut names: Vec<_> = std::fs::read_dir(&inner).unwrap().flatten().map(|e| e.file_name()).collect();
+        names.sort();
+        tool("/bin/chmod", &["-R", "-N"], &top);
+        r.unwrap();
+        second.unwrap();
+        assert_eq!(names, ["a.md", "b.md"]);
+        assert!(std::fs::symlink_metadata(&waiting).unwrap().is_symlink());
+    }
+
+    #[test]
+    fn text_that_only_looks_like_settings_is_kept() {
+        let l = Left::new("left-looks");
+        // Another program's JSON in the settings folder, and settings in a document's.
+        for (holds, text) in [(Holds::Settings, "{\"a\": 1}"), (Holds::Settings, "my theme=dark"), (Holds::Documents, "theme=dark\n"), (Holds::Documents, "{")] {
+            l.leave(text);
+            assert_eq!((l.clear(holds), l.count()), (1, 0), "{text}");
+        }
+        assert_eq!(l.drafts().len(), 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_leftover_whose_copy_doesnt_fit_stays() {
+        // In a process of its own that can't write files over a few blocks: like
+        // a disk that fills up, the note about the text fits and the text doesn't.
+        const CHILD: &str = "MARKCRAFT_TEST_SMALL_FILES";
+        let Some(dir) = std::env::var_os(CHILD).map(PathBuf::from) else {
+            let l = Left::new("left-full");
+            let p = l.leave("my words".repeat(5000));
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-c", "trap '' XFSZ; ulimit -f 8; exec \"$0\" --exact safe_write::tests::a_leftover_whose_copy_doesnt_fit_stays"])
+                .arg(std::env::current_exe().unwrap())
+                .env(CHILD, &l.dir.0)
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(read(&p).len(), 40_000);
+            assert_eq!(std::fs::read_dir(&l.drafts).unwrap().count(), 0);
+            return;
+        };
+        assert!(std::fs::write(dir.join("too-long"), "my words".repeat(5000)).is_err(), "the limit works");
+        assert_eq!(clear_leftovers(&dir.join("docs"), Holds::Documents, &dir.join("drafts"), |_| false), 0);
+    }
+
+    #[test]
+    fn json_that_isnt_surely_ours_is_kept() {
+        let l = Left::new("left-json");
+        let texts = [
+            "{",
+            "th",
+            "theme=dark\n",
+            "{\n  \"name\": \"my own notes\"\n}",
+            "{\n  \"agents\": []\n}",
+            "{\n  \"note\": {\n    \"auto_commands\": 1,\n    \"auto_edits\": 1\n  }\n}",
+            "{\n  \"active\": true,\n  \"words\": \"mine\"\n}",
+            "{\n  \"active\": 0,\n  \"sessions\": [\n    {\n      \"speaker\": \"me\"\n    }\n  ]\n}",
+        ];
+        for text in texts {
+            l.leave(text);
+            assert_eq!((l.clear(Holds::Settings), l.count()), (1, 0), "{text}");
+        }
+        assert_eq!(l.drafts().len(), texts.len());
+    }
+
+    #[test]
+    fn the_note_about_a_leftover_is_known_as_ours() {
+        let l = Left::new("left-note");
+        l.leave("my words");
+        assert_eq!(l.clear(Holds::Documents), 1);
+        let note = std::fs::read_dir(&l.drafts).unwrap().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "info")).unwrap();
+        // As it's written, and once it has been shown.
+        for note in [read(&note), format!("{}shown=1800000000\n", read(&note))] {
+            let p = l.leave(&note);
+            assert_eq!((l.clear(Holds::Drafts), p.exists(), l.drafts().len()), (0, false, 1), "{note}");
+            // With anything else in it, it could be a document.
+            l.leave(format!("{note}and more\n"));
+            assert_eq!(l.clear(Holds::Drafts), 1);
+            for f in std::fs::read_dir(&l.drafts).unwrap().flatten().map(|e| e.path()) {
+                if f.extension().is_some_and(|x| x == "md") && read(&f) != "my words" {
+                    std::fs::remove_file(f.with_extension("info")).unwrap();
+                    std::fs::remove_file(f).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn both_kinds_of_names_are_known_exactly() {
+        let t = ago(2 * DAY);
+        let nanos = t.duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let (old, new) = (temp_name(12, nanos, 3), session_name(12, nanos, 3, 0xab));
+        assert_eq!(new, format!("{MARK}markcraft-12-{nanos:x}-3-00000000000000ab.tmp"));
+        let parsed = |n: &str| parse_temp_name(n).map(|(p, t, s)| (p, t.duration_since(UNIX_EPOCH).unwrap().as_nanos(), s));
+        assert_eq!((parsed(&old), parsed(&new)), (Some((12, nanos, None)), Some((12, nanos, Some(0xab)))));
+        for wrong in ["-ab.tmp", "-0000000000000000ab.tmp", "-00000000000000AB.tmp", "-+0000000000000ab.tmp", "-00000000000000ab-0.tmp", "-.tmp", "-00000000000000ag.tmp"] {
+            assert_eq!(parsed(&old.replace(".tmp", wrong)), None, "{wrong}");
+        }
+        // What's really made, and the longest there can be.
+        let d = Dir::new("names");
+        let (made, _file) = create_temp(&d.0.join("a.md"), true).unwrap();
+        assert_eq!(parse_temp_name(made.file_name().unwrap().to_str().unwrap()).unwrap().2, Some(crate::made_here::session()));
+        assert!(session_name(u32::MAX, u64::MAX.into(), u64::MAX, u64::MAX).len() <= 100);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn every_length_of_path_can_be_saved_and_is_cleared_safely() {
+        let l = Left::new("left-lengths");
+        // From where even the longest name fits to where only short ones do.
+        for room in [12, 40, 47, 48, 60, 63, 64, 65, 80, 81, 90] {
+            let folder = deep_folder(&l.folder.join(room.to_string()), room);
+            let p = folder.join("notes.md");
+            write(&p, "new file").unwrap();
+            write_with(&p, b"changed", |temp, target| {
+                let name = temp.file_name().unwrap().to_str().unwrap();
+                assert!(parse_temp_name(name).is_some() || is_short_name(name, SystemTime::now()) && only_short_names_fit(&folder), "{room}: {name}");
+                replace(temp, target)
+            })
+            .unwrap();
+            assert_eq!((read(&p).as_str(), std::fs::read_dir(&folder).unwrap().count()), ("changed", 1), "{room}");
+        }
+        // A short name doesn't say who made it, so it stays in a document's folder.
+        let folder = deep_folder(&l.folder.join("short"), "/notes.md".len());
+        let old = ago(2 * DAY);
+        let short = folder.join(short_name(MARK, old.duration_since(UNIX_EPOCH).unwrap().as_micros() as u64, 8));
+        dated(&short, "my words", old);
+        assert_eq!(clear_made_here(&folder, &l.drafts, |_| false, |_| true), 0);
+        assert!(short.exists());
+    }
+
+    /// Saves, and crashes just before the document would be replaced.
+    pub(crate) fn save_and_crash(p: &Path, text: &str) -> ! {
+        let r = write_with(p, text.as_bytes(), |_, _| std::process::abort());
+        panic!("no crash: {r:?}")
+    }
+
+    /// `Left::clear` with some of its steps replaced.
+    fn clear_steps(l: &Left, ours: bool, settle: &dyn Fn(&Path) -> Result<()>, remove: &dyn Fn(&Path) -> Result<()>) -> usize {
+        clear_with(&l.folder, Holds::Documents, &l.drafts, |_| false, &Steps { ours: &|_, _| Ok(ours), settle, remove })
+    }
+
+    #[test]
+    fn a_leftover_that_isnt_surely_ours_stays() {
+        let l = Left::new("left-theirs");
+        let p = l.leave("a colleague's words");
+        let empty = l.leave("");
+        assert_eq!(clear_steps(&l, false, &|_| Ok(()), &|_| panic!("deletes it")), 0);
+        assert!(p.exists() && empty.exists());
+        assert!(l.drafts().is_empty());
+    }
+
+    #[test]
+    fn the_copy_goes_only_if_the_original_is_surely_there() {
+        // Deleted, and an error all the same.
+        let l = Left::new("left-error");
+        let p = l.leave("my words");
+        let deletes = |p: &Path| {
+            std::fs::remove_file(p).unwrap();
+            Err(Error::from(ErrorKind::TimedOut))
+        };
+        assert_eq!(clear_steps(&l, true, &|_| Ok(()), &deletes), 1);
+        assert_eq!((p.exists(), l.drafts()), (false, vec!["my words".to_string()]));
+        // Something else has its name now.
+        l.leave("more words");
+        let swaps = |p: &Path| {
+            std::fs::remove_file(p).unwrap();
+            std::fs::write(p, "other text").unwrap();
+            Err(Error::from(ErrorKind::TimedOut))
+        };
+        assert_eq!(clear_steps(&l, true, &|_| Ok(()), &swaps), 1);
+        assert_eq!(l.drafts(), ["more words", "my words"]);
+        // Not deleted.
+        let l = Left::new("left-error-stays");
+        let p = l.leave("my words");
+        assert_eq!(clear_steps(&l, true, &|_| Ok(()), &|_| Err(ErrorKind::TimedOut.into())), 0);
+        assert_eq!((read(&p).as_str(), l.drafts().len()), ("my words", 0));
+    }
+
+    #[test]
+    fn drafts_is_on_the_disk_before_the_original_is_deleted() {
+        let l = Left::new("left-order");
+        let p = l.leave("my words");
+        let settled = std::cell::Cell::new(false);
+        let settle = |d: &Path| {
+            assert_eq!((d, l.drafts().len(), p.exists()), (l.drafts.as_path(), 1, true));
+            settled.set(true);
+            sync_folder(d)
+        };
+        let remove = |p: &Path| {
+            assert!(settled.get(), "deleted too early");
+            std::fs::remove_file(p)
+        };
+        assert_eq!(clear_steps(&l, true, &settle, &remove), 1);
+        // A disk that fails then: the original stays.
+        let p = l.leave("more");
+        assert_eq!(clear_steps(&l, true, &|_| Err(ErrorKind::Other.into()), &|_| panic!("deletes it")), 0);
+        assert_eq!((read(&p).as_str(), l.drafts().len()), ("more", 1));
+        assert!(sync_folder(&l.dir.0.join("nowhere")).is_err() || cfg!(windows));
+    }
+
+    #[test]
+    fn owners_count_only_on_disks_that_keep_them() {
+        let d = Dir::new("owners");
+        let p = d.file("a", "x");
+        assert!(owners_count(&File::open(&p).unwrap(), &p).unwrap(), "the disk with the temporary folder");
+        // Not a disk at all, and with files of ours in it (or everyone's).
+        #[cfg(target_os = "macos")]
+        let other = Path::new("/dev/null");
+        #[cfg(target_os = "linux")]
+        let other = Path::new("/proc/self/status");
+        #[cfg(unix)]
+        assert!(!owners_count(&File::open(other).unwrap(), other).unwrap());
+        // This computer over its own network, where its administrators may do that.
+        #[cfg(windows)]
+        {
+            let local = p.canonicalize().unwrap().to_string_lossy().replace("\\\\?\\", "");
+            let shared = PathBuf::from(format!("\\\\localhost\\{}", local.replacen(':', "$", 1)));
+            match File::open(&shared) {
+                Ok(f) => assert!(!owners_count(&f, &shared).unwrap_or(false), "{}", shared.display()),
+                Err(e) => not_tested(&format!("a network drive on Windows: {e}")),
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_file_made_just_before_a_direct_write_isnt_overwritten() {
+        let d = Dir::new("add-only-race");
+        tool("/bin/chmod", &["+a", "everyone deny delete_child"], &d.0);
+        let p = d.0.join("a.md");
+        let r = write_steps(&p, b"new", |p| std::fs::write(p, "someone else's").unwrap(), |_, _| panic!("no temporary file"));
+        let text = read(&p);
+        tool("/bin/chmod", &["-N"], &d.0);
+        assert_eq!((r.unwrap_err().kind(), text.as_str()), (ErrorKind::AlreadyExists, "someone else's"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_hidden_flag_lost_in_the_move_is_set_again() {
+        use std::os::macos::fs::MetadataExt;
+        let d = Dir::new("flags-moved");
+        let p = d.file("a.md", "old");
+        tool("/usr/bin/chflags", &["hidden"], &p);
+        // As on an ExFAT disk.
+        write_with(&p, b"new", |temp, target| {
+            replace(temp, target)?;
+            tool("/usr/bin/chflags", &["nohidden"], target);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(std::fs::metadata(&p).unwrap().st_flags() & 0x8000, 0x8000);
+    }
+
+    /// Clearing itself, not only the check it uses: on a disk that ignores
+    /// owners, mounted inside a trusted folder and reached through a link.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn leftovers_on_a_disk_without_owners_stay() {
+        /// Only this test's own disk, by where it's mounted.
+        struct Mounted(PathBuf);
+        impl Drop for Mounted {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("/usr/bin/hdiutil").args(["detach", "-force"]).arg(&self.0).output();
+            }
+        }
+        let l = Left::new("left-disk");
+        let (image, disk) = (l.dir.0.join("disk.dmg"), l.folder.join("disk"));
+        std::fs::create_dir(&disk).unwrap();
+        let hdiutil = |args: &[&std::ffi::OsStr]| {
+            let mut said = String::new();
+            // (It's sometimes busy for a moment.)
+            for _ in 0..5 {
+                let out = std::process::Command::new("/usr/bin/hdiutil").args(args).output().unwrap();
+                if out.status.success() {
+                    return Ok(());
+                }
+                said = String::from_utf8_lossy(&out.stderr).to_string();
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            Err(said)
+        };
+        let made = hdiutil(&["create".as_ref(), "-size".as_ref(), "2m".as_ref(), "-fs".as_ref(), "HFS+".as_ref(), "-volname".as_ref(), "MCTEST".as_ref(), image.as_os_str()]);
+        let mounted = Mounted(disk.clone());
+        let made = made.and_then(|_| hdiutil(&["attach".as_ref(), "-nobrowse".as_ref(), "-owners".as_ref(), "off".as_ref(), "-mountpoint".as_ref(), disk.as_os_str(), image.as_os_str()]));
+        if let Err(e) = made {
+            return not_tested(&format!("leftovers on a disk without owners: {e}"));
+        }
+        let link = l.dir.0.join("link");
+        std::os::unix::fs::symlink(&disk, &link).unwrap();
+        let (t, name) = (ago(2 * DAY), name_from(ago(2 * DAY)));
+        dated(&disk.join(&name), "a colleague's words", t);
+        // (And one with a session's number, which is what a document's folder needs.)
+        let noted = session_name(4_000_000_001, t.duration_since(UNIX_EPOCH).unwrap().as_nanos(), 8, 7);
+        dated(&disk.join(&noted), "more of them", t);
+        let cleared = [&disk, &link].map(|d| clear_leftovers(d, Holds::Documents, &l.drafts, |_| false));
+        let made_here = [&disk, &link].map(|d| clear_made_here(d, &l.drafts, |_| false, |_| true));
+        let text = std::fs::read_to_string(disk.join(&name));
+        let more = std::fs::read_to_string(disk.join(&noted));
+        drop(mounted);
+        assert_eq!((cleared, text.unwrap().as_str(), l.drafts().len()), ([0, 0], "a colleague's words", 0));
+        assert_eq!((made_here, more.unwrap().as_str()), ([0, 0], "more of them"));
+        // The same file on the computer's own disk is taken.
+        dated(&l.folder.join(&name), "my words", t);
+        assert_eq!(l.clear(Holds::Documents), 1);
+        dated(&l.folder.join(&noted), "my words", t);
+        assert_eq!(clear_made_here(&l.folder, &l.drafts, |_| false, |_| true), 1);
     }
 }

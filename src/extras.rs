@@ -3,6 +3,7 @@
 //! or paste.
 
 use crate::menu::Cmd;
+use crate::safe_write::{Holds, LEFT, UNFINISHED};
 use crate::{App, Doc, Tab, find};
 use eframe::egui;
 use egui::{Align, Align2, Color32, FontId, Id, Key, Pos2, Rect, Sense, Shape, Stroke, Vec2};
@@ -828,6 +829,12 @@ pub struct Drafts {
     pub last_edit: f64,
     /// The recovery window's list, when it's open.
     pub window: Option<Vec<DraftInfo>>,
+    /// Why the last draft chosen there couldn't be opened.
+    problem: Option<String>,
+    /// The drafts that have been in view since the window opened.
+    shown: std::collections::HashSet<PathBuf>,
+    /// Delete All was clicked and waits for an answer.
+    delete_all: bool,
     /// The last session ended without closing properly.
     pub crashed: bool,
     started: bool,
@@ -837,6 +844,10 @@ pub struct Drafts {
     /// fingerprint then, and why. Auto Save leaves that text alone until it
     /// changes or is saved.
     failed: HashMap<u64, (PathBuf, u64, String)>,
+    /// When each document's folder was last looked through for text that an
+    /// interrupted save left there, and how many were found (see clear_leftovers).
+    cleared: HashMap<PathBuf, std::time::Instant>,
+    found: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[derive(Clone, Debug)]
@@ -848,6 +859,13 @@ pub struct DraftInfo {
     pub preview: String,
     /// The MarkCraft (process id) whose draft it is; None for drafts written before windows had their own.
     pub owner: Option<u32>,
+    /// Text from an interrupted save, not a draft, and if its note says so
+    /// the folder it was in and when it was written.
+    pub unfinished: bool,
+    pub left_in: Option<PathBuf>,
+    pub written: Option<std::time::SystemTime>,
+    /// When such text was last seen in the recovery window.
+    pub shown: Option<std::time::SystemTime>,
 }
 
 /// How often drafts are written (seconds), and how long Auto Save waits
@@ -871,6 +889,14 @@ fn test_drafts_dir() -> Option<PathBuf> {
     std::env::var_os("MW_DRAFTS_DIR").map(PathBuf::from)
 }
 
+/// Where this computer's sessions are noted (see made_here.rs).
+fn sessions_dir() -> Option<PathBuf> {
+    match test_drafts_dir() {
+        Some(d) => Some(d.join("Sessions")),
+        None => Some(crate::state_path()?.parent()?.join("Sessions")),
+    }
+}
+
 /// Drafts aren't kept in a --screenshot run (unless a test folder is given).
 fn drafts_off(app: &App) -> bool {
     app.shot.is_some() && test_drafts_dir().is_none()
@@ -885,9 +911,8 @@ pub fn new_draft_id() -> u64 {
 }
 
 /// The drafts on disk, newest first.
-pub fn list_drafts() -> Vec<DraftInfo> {
-    let Some(dir) = drafts_dir() else { return Vec::new() };
-    let Ok(rd) = std::fs::read_dir(&dir) else { return Vec::new() };
+pub fn list_drafts(dir: &Path) -> Vec<DraftInfo> {
+    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut out = Vec::new();
     for e in rd.flatten() {
         let f = e.path();
@@ -897,7 +922,13 @@ pub fn list_drafts() -> Vec<DraftInfo> {
         let meta = std::fs::read_to_string(f.with_extension("info")).unwrap_or_default();
         let mut path = None;
         let mut owner = None;
-        let mut title = String::from("Untitled");
+        let (mut left_in, mut written, mut shown) = (None, None, None);
+        let time = |v: &str| v.parse().ok().and_then(|s| std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(s)));
+        let named = f.file_name().is_some_and(|n| n.to_string_lossy().starts_with(LEFT));
+        let unfinished = named || meta.lines().any(|l| l.starts_with("from="));
+        // A line that was cut off says nothing for certain.
+        let meta = if unfinished { &meta[..meta.rfind('\n').map_or(0, |i| i + 1)] } else { &meta[..] };
+        let mut title = String::from(if unfinished { UNFINISHED } else { "Untitled" });
         for l in meta.lines() {
             if let Some(v) = l.strip_prefix("path=") {
                 path = Some(PathBuf::from(v));
@@ -905,12 +936,18 @@ pub fn list_drafts() -> Vec<DraftInfo> {
                 title = v.to_string();
             } else if let Some(v) = l.strip_prefix("owner=") {
                 owner = v.trim().parse().ok();
+            } else if let Some(v) = l.strip_prefix("from=") {
+                left_in = Some(PathBuf::from(v)).filter(|_| !v.is_empty());
+            } else if let Some(v) = l.strip_prefix("written=") {
+                written = time(v);
+            } else if let Some(v) = l.strip_prefix("shown=") {
+                shown = time(v);
             }
         }
         let text = std::fs::read_to_string(&f).unwrap_or_default();
         let preview: String = text.lines().map(str::trim).filter(|l| !l.is_empty()).take(2).collect::<Vec<_>>().join(" ").chars().take(120).collect();
         let when = e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
-        out.push(DraftInfo { file: f, title, path, when, preview, owner });
+        out.push(DraftInfo { file: f, title, path, when, preview, owner, unfinished, left_in, written, shown });
     }
     out.sort_by(|a, b| b.when.cmp(&a.when));
     out
@@ -949,10 +986,75 @@ pub fn sessions(dir: &Path) -> (Vec<u32>, Vec<u32>) {
     (live, ended)
 }
 
-/// Drafts that belong to no running window (shown for recovery).
+/// Makes a window's session file and locks it. It gets its name once it's
+/// locked: a window starting at the same moment would remove one nobody holds.
+fn hold_session(dir: &Path, id: u32) -> Option<(PathBuf, std::fs::File)> {
+    let open = |p: &Path| std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(p);
+    let (lock, new) = (dir.join(format!("session-{id}.lock")), dir.join(format!("session-{id}.new")));
+    let mut f = open(&new).ok()?;
+    let mut held = f.try_lock().is_ok();
+    if std::fs::rename(&new, &lock).is_err() {
+        let _ = std::fs::remove_file(&new);
+        f = open(&lock).ok()?;
+        held = f.try_lock().is_ok();
+    }
+    held.then_some((lock, f))
+}
+
+/// Whether a MarkCraft is running: the one with this process id, or with None
+/// any but this one. Unlike `sessions` it leaves the session files alone.
+fn is_running(dir: &Path, id: Option<u32>) -> bool {
+    let me = std::process::id();
+    let held = |id: u32| match std::fs::OpenOptions::new().write(true).open(dir.join(format!("session-{id}.lock"))) {
+        Ok(f) => f.try_lock().is_err(),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    };
+    if let Some(id) = id {
+        return id == me || held(id);
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else { return false };
+    rd.flatten()
+        .filter_map(|e| e.file_name().to_str()?.strip_prefix("session-")?.strip_suffix(".lock")?.parse().ok())
+        .any(|id: u32| id != me && held(id))
+}
+
+/// Drafts that belong to no other running window (shown for recovery, without
+/// those open in this one: see `App::recoverable`).
 pub fn orphan_drafts(dir: &Path) -> Vec<DraftInfo> {
+    // In this order: a window has its session file before its first draft.
+    let drafts = list_drafts(dir);
     let (live, _) = sessions(dir);
-    list_drafts().into_iter().filter(|d| d.owner.is_none_or(|o| !live.contains(&o) || o == std::process::id())).collect()
+    drafts.into_iter().filter(|d| d.owner.is_none_or(|o| !live.contains(&o) || o == std::process::id())).collect()
+}
+
+/// Whether a draft has been kept long enough. The time of text from an
+/// interrupted save only starts once it has been seen: nobody knows of it before.
+fn is_expired(d: &DraftInfo) -> bool {
+    let day = std::time::Duration::from_secs(86_400);
+    let since = match (d.unfinished, d.shown) {
+        (true, None) => return false,
+        // Seen long before it was put here: a clock was wrong.
+        (true, Some(shown)) if shown.checked_add(day).is_some_and(|t| t < d.when) => return false,
+        (true, Some(shown)) => shown,
+        // A note that can't be read could say that it's such text.
+        _ if std::fs::read_to_string(d.file.with_extension("info")).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound) => return false,
+        _ => d.when,
+    };
+    std::time::SystemTime::now().duration_since(since).is_ok_and(|age| age > day * DRAFT_DAYS as u32)
+}
+
+/// Notes that text from an interrupted save was seen in the recovery window.
+/// If it can't be noted, the text is just kept longer.
+fn note_shown(d: &DraftInfo) {
+    let info = d.file.with_extension("info");
+    // (Another window can have deleted it. A note that's there but can't be read now is left alone.)
+    if !d.file.exists() || std::fs::read(&info).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound) {
+        return;
+    }
+    let secs = |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH).map(|t| t.as_secs()).unwrap_or(0);
+    let from = d.left_in.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+    let (written, now) = (secs(d.written.unwrap_or(d.when)), secs(std::time::SystemTime::now()));
+    let _ = crate::safe_write::write_private(&info, format!("title={UNFINISHED}\nfrom={from}\nwritten={written}\nshown={now}\n").as_bytes());
 }
 
 fn remove_draft(file: &Path) {
@@ -973,41 +1075,84 @@ pub fn ago(t: std::time::SystemTime) -> String {
 }
 
 impl App {
+    /// Notes this session, so that what it might leave behind is known to be
+    /// ours. It has to be done before anything is saved.
+    pub(crate) fn note_session(&self) {
+        if let Some(dir) = sessions_dir().filter(|_| !drafts_off(self)) {
+            crate::made_here::note_session(&dir);
+        }
+    }
+
     /// Start-up: notice an unfinished last session and tidy old drafts.
     fn drafts_start(&mut self) {
         self.drafts.started = true;
+        self.note_session();
         if drafts_off(self) {
             return;
         }
         let Some(dir) = drafts_dir() else { return };
         let _ = std::fs::create_dir_all(&dir);
-        let old = std::time::Duration::from_secs(DRAFT_DAYS * 86_400);
-        for d in list_drafts() {
-            if std::time::SystemTime::now().duration_since(d.when).is_ok_and(|age| age > old) {
+        for d in list_drafts(&dir) {
+            if is_expired(&d) {
                 remove_draft(&d.file);
             }
         }
         // Another MarkCraft window may be running: only a window that stopped
-        // without closing properly leaves drafts to recover.
+        // without closing properly leaves drafts to recover. Text from
+        // interrupted saves is offered each time MarkCraft starts, but not in
+        // every new window, until it's recovered or deleted.
+        let first = !is_running(&dir, None);
         let (_, ended) = sessions(&dir);
-        let drafts: Vec<DraftInfo> = list_drafts()
+        let drafts: Vec<DraftInfo> = list_drafts(&dir)
             .into_iter()
             .filter(|d| match d.owner {
+                _ if d.unfinished => first,
                 Some(o) => ended.contains(&o),
                 None => ended.contains(&0),
             })
             .collect();
-        self.drafts.crashed = !drafts.is_empty();
-        if self.drafts.crashed {
+        self.drafts.crashed = drafts.iter().any(|d| !d.unfinished);
+        if !drafts.is_empty() {
             self.drafts.window = Some(drafts);
         }
         // This window's own session file, held locked while it runs.
-        let lock = dir.join(format!("session-{}.lock", std::process::id()));
-        if let Ok(f) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock) {
-            if f.try_lock().is_ok() {
-                self.drafts.lock = Some((lock, f));
+        self.drafts.lock = hold_session(&dir, std::process::id());
+        let settings = crate::state_path().and_then(|p| Some((p.parent()?.to_path_buf(), Holds::Settings)));
+        self.clear_leftovers(settings.into_iter().chain([(dir, Holds::Drafts)]).collect());
+    }
+
+    /// Clears these folders of what interrupted saves left there, in the
+    /// background: a folder can be big, or on a slow network.
+    fn clear_leftovers(&self, folders: Vec<(PathBuf, Holds)>) {
+        let Some(drafts) = drafts_dir() else { return };
+        let (found, sessions) = (self.drafts.found.clone(), sessions_dir());
+        std::thread::spawn(move || {
+            for (folder, holds) in folders {
+                let running = |id| is_running(&drafts, id);
+                let made_here = |session| sessions.as_ref().is_some_and(|d| crate::made_here::is_ours(d, session));
+                let n = match holds {
+                    // Shared with others, perhaps.
+                    Holds::Documents => crate::safe_write::clear_made_here(&folder, &drafts, running, made_here),
+                    _ => crate::safe_write::clear_leftovers(&folder, holds, &drafts, running),
+                };
+                found.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
             }
+        });
+    }
+
+    /// A document was saved here: its folder is cleared too, at most once an hour.
+    pub(crate) fn saved_in_folder_of(&mut self, p: &Path) {
+        if drafts_off(self) {
+            return;
         }
+        let Some(folder) = crate::safe_write::real_folder(p) else { return };
+        // MarkCraft's own folders are done at start-up.
+        let own = [crate::state_path().and_then(|p| Some(p.parent()?.to_path_buf())), drafts_dir()];
+        if own.contains(&Some(folder.clone())) || self.drafts.cleared.get(&folder).is_some_and(|t| t.elapsed().as_secs() < 3600) {
+            return;
+        }
+        self.drafts.cleared.insert(folder.clone(), std::time::Instant::now());
+        self.clear_leftovers(vec![(folder, Holds::Documents)]);
     }
 
     /// A clean exit: the next start won't offer recovery.
@@ -1100,6 +1245,9 @@ impl App {
         if drafts_off(self) {
             return;
         }
+        if self.drafts.found.swap(0, std::sync::atomic::Ordering::Relaxed) > 0 {
+            self.flash(ctx, "Found text from an interrupted save: see File, Recover Unsaved Drafts");
+        }
         // Auto Save: documents that have a file are saved shortly after typing stops.
         if self.auto_save && now - self.drafts.last_edit >= AUTO_SAVE_AFTER {
             let failed = self.auto_save_now();
@@ -1154,16 +1302,32 @@ impl App {
             if let Some(p) = path {
                 info += &format!("path={}\n", p.display());
             }
-            if crate::safe_write::write(&file(id), text).is_ok() && crate::safe_write::write(&file(id).with_extension("info"), info).is_ok() {
+            // The note first: another window would offer text that has no owner.
+            // (The text is kept even when its note can't be.)
+            let noted = crate::safe_write::write(&file(id).with_extension("info"), info).is_ok();
+            if crate::safe_write::write(&file(id), text).is_ok() && noted {
                 self.drafts.written.insert(id, th);
             }
         }
     }
 
+    /// The drafts to list for recovery: not those of text that's still open,
+    /// here or in another window. Deleting one would leave that text without
+    /// its copy until it's changed again.
+    fn recoverable(&self) -> Vec<DraftInfo> {
+        let mut list = drafts_dir().map(|d| orphan_drafts(&d)).unwrap_or_default();
+        let open: Vec<String> = (0..self.docs.len()).map(|i| if i == self.active { self.draft_id } else { self.docs[i].draft_id }).map(|id| format!("{id:016x}.md")).collect();
+        list.retain(|d| !d.file.file_name().is_some_and(|n| open.iter().any(|o| n == o.as_str())));
+        list
+    }
+
     /// File ▸ Recover Unsaved Drafts…
     pub(crate) fn open_drafts(&mut self) {
         self.drafts.crashed = false;
-        self.drafts.window = Some(drafts_dir().map(|d| orphan_drafts(&d)).unwrap_or_default());
+        self.drafts.problem = None;
+        self.drafts.shown.clear();
+        self.drafts.delete_all = false;
+        self.drafts.window = Some(self.recoverable());
     }
 
     pub(crate) fn drafts_window(&mut self, ctx: &egui::Context) {
@@ -1174,6 +1338,19 @@ impl App {
         let mut delete: Option<PathBuf> = None;
         let mut delete_all = false;
         let mut close = false;
+        // Once a draft goes, the next one's buttons come under the pointer. They
+        // wait, so that a double-click takes one draft and not two: until the
+        // pointer has moved to another (a hand isn't quite still), or 2 seconds.
+        let clicked = Id::new("drafts-window-clicked");
+        let wait = ctx.data(|d| d.get_temp::<(Pos2, f64)>(clicked)).is_some_and(|(at, time)| {
+            let (now, pointer) = ctx.input(|i| (i.time - time, i.pointer.latest_pos()));
+            now < 0.6 || now < 2.0 && pointer.is_none_or(|p| p.distance(at) <= 12.0)
+        });
+        if wait {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        // The rest of the window needs at most 242 points, with a problem and the question.
+        let list_height = (ctx.content_rect().height() - 268.0).clamp(64.0, 320.0);
         egui::Window::new("Recover Unsaved Drafts")
             .id(Id::new("drafts-window"))
             .open(&mut open)
@@ -1184,42 +1361,86 @@ impl App {
                 ui.set_width(520.0);
                 let intro = if self.drafts.crashed {
                     "MarkCraft didn't close properly last time. These documents had unsaved changes:"
+                } else if !list.is_empty() && list.iter().all(|d| d.unfinished) {
+                    "This text is from saves that were interrupted, by a crash or a power cut for example. Recover it to open it as a new document, or delete it if you don't need it."
                 } else {
                     "MarkCraft keeps a copy of each document with unsaved changes. Recover one to open it with those changes."
                 };
                 ui.add(egui::Label::new(egui::RichText::new(intro).color(p.text)).wrap());
+                if let Some(e) = &self.drafts.problem {
+                    ui.add_space(4.0);
+                    // (It has a path in it, which can be long.)
+                    egui::ScrollArea::vertical().id_salt("problem").max_height(64.0).show(ui, |ui| {
+                        ui.add(egui::Label::new(egui::RichText::new(e).color(ui.visuals().error_fg_color)).wrap());
+                    });
+                }
                 ui.add_space(8.0);
                 if list.is_empty() {
                     ui.label(egui::RichText::new("There are no unsaved drafts.").color(p.muted));
                 }
-                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                egui::ScrollArea::vertical().max_height(list_height).show(ui, |ui| {
                     for d in &list {
-                        egui::Frame::new().fill(p.sidebar).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+                        let row = egui::Frame::new().fill(p.sidebar).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 ui.label(egui::RichText::new(&d.title).strong().size(14.0).color(p.heading));
                                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.button("Delete").clicked() {
+                                    if ui.add_enabled(!wait, egui::Button::new("Delete")).clicked() {
                                         delete = Some(d.file.clone());
                                     }
-                                    if ui.add(crate::agent_panel::primary("Recover", &p)).clicked() {
+                                    if ui.add_enabled(!wait, crate::agent_panel::primary("Recover", &p)).clicked() {
                                         recover = Some(d.clone());
                                     }
                                 });
                             });
-                            let place = d.path.as_ref().and_then(|x| x.parent()).map(tilde).unwrap_or_else(|| "never saved".into());
-                            ui.add(egui::Label::new(egui::RichText::new(format!("{} · {place}", ago(d.when))).size(11.5).color(p.faint)).truncate());
+                            let place = d.path.as_ref().and_then(|x| x.parent()).or(d.left_in.as_deref()).map(tilde).unwrap_or_else(|| if d.unfinished { "folder not known" } else { "never saved" }.into());
+                            ui.add(egui::Label::new(egui::RichText::new(format!("{} · {place}", ago(d.written.unwrap_or(d.when)))).size(11.5).color(p.faint)).truncate());
                             if !d.preview.is_empty() {
                                 ui.add(egui::Label::new(egui::RichText::new(&d.preview).size(12.0).color(p.muted)).truncate());
                             }
                         });
+                        // Seen, not further down the list. (The first frame of a window is only measured.)
+                        if ui.is_visible() && ui.clip_rect().contains(row.response.rect.center()) && self.drafts.shown.insert(d.file.clone()) && d.unfinished {
+                            note_shown(d);
+                        }
                         ui.add_space(6.0);
                     }
                 });
+                let kept = match (list.iter().any(|d| d.unfinished), list.iter().any(|d| !d.unfinished)) {
+                    (true, true) => format!("Drafts are kept for {DRAFT_DAYS} days, and text from an interrupted save for {DRAFT_DAYS} days after it was last shown here."),
+                    (true, false) => format!("This text is kept for {DRAFT_DAYS} days after it was last shown here."),
+                    _ => format!("Drafts are kept for {DRAFT_DAYS} days."),
+                };
+                ui.add(egui::Label::new(egui::RichText::new(kept).size(11.5).color(p.faint)).wrap());
                 ui.add_space(6.0);
+                if self.drafts.delete_all && !list.is_empty() {
+                    let n = list.len();
+                    let unseen = list.iter().filter(|d| d.shown.is_none() && !self.drafts.shown.contains(&d.file)).count();
+                    let mut ask = if n == 1 { "Delete this draft?".to_string() } else { format!("Delete all {n} drafts?") };
+                    if unseen > 0 {
+                        ask += &format!(" {unseen} of them {} been shown here yet: scroll down to see the rest.", if unseen == 1 { "hasn't" } else { "haven't" });
+                    }
+                    ask += " This can't be undone.";
+                    ui.add(egui::Label::new(egui::RichText::new(ask).color(p.text)).wrap());
+                    ui.add_space(4.0);
+                    // Nothing that deletes may be near where Delete All was, for a
+                    // double-click there. The window grows and moves up or down, never
+                    // sideways, so what deletes stays at the right.
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            self.drafts.delete_all = false;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button(if n == 1 { "Delete Draft".to_string() } else { format!("Delete {n} Drafts") }).clicked() {
+                                delete_all = true;
+                            }
+                        });
+                    });
+                    return;
+                }
                 ui.horizontal(|ui| {
                     if ui.add_enabled(!list.is_empty(), egui::Button::new("Delete All")).clicked() {
-                        delete_all = true;
+                        self.drafts.delete_all = true;
                     }
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         if ui.button("Close").clicked() {
@@ -1228,8 +1449,28 @@ impl App {
                     });
                 });
             });
-        if let Some(d) = recover {
-            let text = std::fs::read_to_string(&d.file).unwrap_or_default();
+        if recover.is_some() || delete.is_some() {
+            // The question was about another list.
+            self.drafts.delete_all = false;
+        }
+        // (Not after the keyboard, which leaves the pointer out of it.)
+        let wait_for_pointer = || {
+            if let Some(at) = ctx.input(|i| i.pointer.interact_pos().filter(|_| i.pointer.any_click())) {
+                let time = ctx.input(|i| i.time);
+                ctx.data_mut(|d| d.insert_temp(clicked, (at, time)));
+            }
+        };
+        let recover = recover.and_then(|d| match std::fs::read_to_string(&d.file) {
+            Ok(text) => Some((d, text)),
+            Err(e) => {
+                self.drafts.problem = Some(format!("Couldn't open “{}”, so it was left as it is:\n{}\n{e}", d.title, d.file.display()));
+                // (Saying so moves the rows too.)
+                wait_for_pointer();
+                None
+            }
+        });
+        if let Some((d, text)) = recover {
+            self.drafts.problem = None;
             // Back in its own file when that's still there (shown as changed),
             // otherwise as a new, untitled document.
             let path = d.path.filter(|x| x.is_file());
@@ -1246,15 +1487,18 @@ impl App {
                 self.new_tab(ctx, Doc { text, saved_text: saved, path, cursor: 0, draft_id: 0 });
             }
             remove_draft(&d.file);
-            let left = drafts_dir().map(|d| orphan_drafts(&d)).unwrap_or_default();
+            wait_for_pointer();
+            let left = self.recoverable();
             self.drafts.window = (!left.is_empty()).then_some(left);
             self.flash(ctx, "Recovered the draft: save it to keep it");
         }
         if let Some(f) = delete {
             remove_draft(&f);
-            self.drafts.window = Some(drafts_dir().map(|d| orphan_drafts(&d)).unwrap_or_default());
+            wait_for_pointer();
+            self.drafts.window = Some(self.recoverable());
         }
         if delete_all {
+            self.drafts.delete_all = false;
             for d in &list {
                 remove_draft(&d.file);
             }
@@ -1262,6 +1506,8 @@ impl App {
         }
         if !open || close {
             self.drafts.window = None;
+            self.drafts.problem = None;
+            self.drafts.delete_all = false;
             self.drafts.crashed = false;
         }
     }
@@ -1504,6 +1750,1052 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(md_path("My Pics (1).png"), "My%20Pics%20%281%29.png");
         assert!(is_picture(Path::new("x.JPG")) && !is_picture(Path::new("x.md")));
+    }
+
+    #[test]
+    fn text_from_an_interrupted_save_can_be_recovered() {
+        let dir = std::env::temp_dir().join(format!("markcraft-left-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (docs, drafts) = (dir.join("docs"), dir.join("drafts"));
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::create_dir_all(&drafts).unwrap();
+        let three_days_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 86_400);
+        // Left by a MarkCraft that's still running, and by one that isn't.
+        let leave = |id: u32| {
+            let t = three_days_ago.duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let p = docs.join(format!("{}markcraft-{id}-{t:x}-0.tmp", if cfg!(windows) { '~' } else { '.' }));
+            std::fs::write(&p, "# Lost and found\n").unwrap();
+            std::fs::OpenOptions::new().write(true).open(&p).unwrap().set_modified(three_days_ago).unwrap();
+            p
+        };
+        let (busy, left) = (leave(4_000_000_001), leave(4_000_000_002));
+        let session = drafts.join("session-4000000001.lock");
+        let lock = std::fs::File::create(&session).unwrap();
+        lock.try_lock().unwrap();
+        std::fs::write(drafts.join("session-4000000002.lock"), "").unwrap();
+        assert!(is_running(&drafts, Some(4_000_000_001)) && is_running(&drafts, None) && is_running(&drafts, Some(std::process::id())));
+        let clear = || crate::safe_write::clear_leftovers(&docs, Holds::Documents, &drafts, |id| is_running(&drafts, id));
+        assert_eq!(clear(), 1);
+        assert!(busy.exists() && !left.exists());
+        // What a start-up looks at to offer a crashed window's drafts is still there.
+        assert!(drafts.join("session-4000000002.lock").exists());
+        // File, Recover Unsaved Drafts lists it, with where it was and its age.
+        let list = orphan_drafts(&drafts);
+        assert_eq!(list.len(), 1);
+        assert_eq!((list[0].title.as_str(), list[0].preview.as_str()), ("Unfinished save", "# Lost and found"));
+        assert_eq!((list[0].left_in.as_deref(), &list[0].path), (Some(docs.as_path()), &None));
+        assert_eq!(ago(list[0].written.unwrap()), "3 days ago");
+        // It has its full time in Drafts, however old it is.
+        assert_eq!(ago(list[0].when), "just now");
+        // (Let go of outright: a program another test is just starting can have the file open too.)
+        lock.unlock().unwrap();
+        assert!(!is_running(&drafts, Some(4_000_000_001)) && !is_running(&drafts, None));
+        assert_eq!(clear(), 1);
+        assert!(!busy.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The whole way through the app: what start-up clears, and what a save does.
+    #[test]
+    fn interrupted_saves_are_cleared_at_start_up_and_after_a_save() {
+        // In a process of its own, whose settings folder is a temporary one.
+        const HOME: &str = "MARKCRAFT_TEST_CLEARING";
+        let Some(dir) = std::env::var_os(HOME).map(PathBuf::from) else {
+            let dir = std::env::temp_dir().join(format!("markcraft-clearing-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "extras::tests::interrupted_saves_are_cleared_at_start_up_and_after_a_save"])
+                .envs([HOME, "HOME", "APPDATA", "XDG_CONFIG_HOME"].map(|v| (v, &dir)))
+                .env_remove("MW_DRAFTS_DIR")
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        };
+        let state = crate::state_path().unwrap();
+        let (settings, drafts) = (state.parent().unwrap(), drafts_dir().unwrap());
+        assert!(settings.starts_with(&dir) && drafts.starts_with(&dir), "never the person's own folders");
+        let docs = ["front", "tab"].map(|n| dir.join(n));
+        for d in docs.iter().map(|d| d.join("inside")).chain([settings.join("themes"), drafts.clone()]) {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let leave = |folder: &Path, text: &str| {
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let t = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 86_400);
+            let (nanos, n) = (t.duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+            let p = folder.join(format!("{}markcraft-4000000002-{nanos:x}-{n}.tmp", if cfg!(windows) { '~' } else { '.' }));
+            std::fs::write(&p, text).unwrap();
+            std::fs::OpenOptions::new().write(true).open(&p).unwrap().set_modified(t).unwrap();
+            p
+        };
+        let gone = |files: &[PathBuf]| {
+            let start = std::time::Instant::now();
+            while files.iter().any(|f| f.exists()) {
+                assert!(start.elapsed().as_secs() < 20, "still there: {files:?}");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let texts = || {
+            let mut v: Vec<String> = list_drafts(&drafts).iter().map(|d| std::fs::read_to_string(&d.file).unwrap()).collect();
+            v.sort();
+            v
+        };
+        let ctx = egui::Context::default();
+        let window = || {
+            let mut app = App::for_test();
+            // Settings are saved here (they're in the temporary folder).
+            app.shot = None;
+            crate::agent::NO_SAVE.store(false, std::sync::atomic::Ordering::Relaxed);
+            app
+        };
+
+        // One window writes its real settings and a draft...
+        let mut app = window();
+        app.save_state();
+        app.agent.settings.save();
+        app.text = "a draft".into();
+        app.path = Some(docs[0].join("a.md"));
+        app.drafts_tick(&ctx);
+        app.drafts_end();
+        let note = std::fs::read_dir(&drafts).unwrap().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "info")).unwrap();
+        // ...and each of those was also interrupted once.
+        let [state, agents, note] = [state.clone(), state.with_file_name("agents.json"), note].map(|p| std::fs::read_to_string(p).unwrap());
+        let known = [leave(settings, &state), leave(settings, &agents), leave(&drafts, &note), leave(&drafts, "a newer draft")];
+        let inside = [leave(&settings.join("themes"), "x"), leave(&docs[0].join("inside"), "x"), leave(&docs[1].join("inside"), "x")];
+        crate::made_here::note_for_test(&sessions_dir().unwrap(), 9, true);
+        let left = [leave_from(&docs[0], "left in front", Some(9)), leave_from(&docs[1], "left in a tab", Some(9))];
+        let theirs = leave_from(&docs[0], "a colleague's", Some(8));
+
+        // The next one deletes the settings and notes, and keeps the draft's text.
+        let mut app = window();
+        app.drafts_start();
+        gone(&known);
+        assert_eq!(texts(), ["a draft", "a newer draft"]);
+        assert!(left.iter().all(|p| p.exists()), "a document's folder waits for a save there");
+
+        // Saving clears the document's folder, whichever tab it's in.
+        app.text = "saved".into();
+        app.write_to(&docs[0].join("a.md")).unwrap();
+        gone(&left[..1]);
+        assert!(left[1].exists());
+        app.docs.push(Doc { text: "saved".into(), saved_text: String::new(), path: Some(docs[1].join("b.md")), cursor: 0, draft_id: 0 });
+        app.write_tab(app.docs.len() - 1).unwrap();
+        gone(&left[1..]);
+        assert_eq!(texts(), ["a draft", "a newer draft", "left in a tab", "left in front"]);
+        // Again within the hour: not looked at.
+        let later = leave(&docs[0], "later");
+        app.write_to(&docs[0].join("a.md")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(later.exists());
+        assert!(inside.iter().all(|p| p.exists()), "never the folders inside");
+        assert!(theirs.exists(), "only what this computer's MarkCraft made");
+        // And it says so, once the count (added just after the last move) is in.
+        let start = std::time::Instant::now();
+        while !app.status.as_ref().is_some_and(|(s, _)| s.contains("interrupted save")) {
+            assert!(start.elapsed().as_secs() < 20, "nothing was said");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            app.drafts_tick(&ctx);
+        }
+        app.drafts_end();
+    }
+
+    /// Runs a test in a process of its own, whose home is a temporary folder:
+    /// the folder there, and None in the process that started it.
+    fn in_own_home(test: &str) -> Option<PathBuf> {
+        const HOME: &str = "MARKCRAFT_TEST_HOME";
+        if let Some(dir) = std::env::var_os(HOME).map(PathBuf::from) {
+            assert!(drafts_dir().unwrap().starts_with(&dir), "never the person's own folder");
+            std::fs::create_dir_all(drafts_dir().unwrap()).unwrap();
+            return Some(dir);
+        }
+        let dir = std::env::temp_dir().join(format!("markcraft-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("extras::tests::{test}")])
+            .envs([HOME, "HOME", "APPDATA", "XDG_CONFIG_HOME"].map(|v| (v, &dir)))
+            .env_remove("MW_DRAFTS_DIR")
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&out.stderr));
+        None
+    }
+
+    fn days_ago(n: u64) -> std::time::SystemTime {
+        std::time::SystemTime::now() - std::time::Duration::from_secs(n * 86_400)
+    }
+
+    /// A draft last written so many days ago, with this note.
+    fn old_draft(name: &str, text: &[u8], note: &str, days: u64) -> PathBuf {
+        let p = drafts_dir().unwrap().join(format!("{name}.md"));
+        std::fs::write(&p, text).unwrap();
+        std::fs::write(p.with_extension("info"), note).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&p).unwrap().set_modified(days_ago(days)).unwrap();
+        p
+    }
+
+    /// A start of MarkCraft: which drafts it offers.
+    fn start() -> (App, Vec<String>) {
+        let mut app = App::for_test();
+        app.shot = None;
+        app.drafts_start();
+        let mut names: Vec<String> = app.drafts.window.iter().flatten().map(|d| d.file.file_stem().unwrap().to_string_lossy().to_string()).collect();
+        names.sort();
+        (app, names)
+    }
+
+    /// Draws the recovery window a few times, clicking the button with this
+    /// text (the first one), and returns all the text in it.
+    fn draw(app: &mut App, click: Option<&str>) -> String {
+        let ctx = egui::Context::default();
+        crate::setup_fonts(&ctx, None, None, None);
+        let mut said = String::new();
+        let mut events = Vec::new();
+        for frame in 0..8 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 800.0))),
+                events: std::mem::take(&mut events),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.drafts_window(&ui.ctx().clone()));
+            out.textures_delta.clear();
+            let texts: Vec<(String, Pos2)> = out
+                .shapes
+                .iter()
+                .filter_map(|s| if let Shape::Text(t) = &s.shape { Some((t.galley.text().to_string(), t.visual_bounding_rect().center())) } else { None })
+                .collect();
+            said = texts.iter().map(|t| t.0.as_str()).collect::<Vec<_>>().join("\n");
+            if let (3 | 4, Some(what)) = (frame, click) {
+                let at = texts.iter().find(|t| t.0 == what).unwrap_or_else(|| panic!("no {what} in: {said}")).1;
+                events = vec![egui::Event::PointerMoved(at), egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: frame == 3, modifiers: Default::default() }];
+            }
+        }
+        said
+    }
+
+    #[test]
+    fn text_from_interrupted_saves_is_offered_until_its_seen_and_decided() {
+        if in_own_home("text_from_interrupted_saves_is_offered_until_its_seen_and_decided").is_none() {
+            return;
+        }
+        let left = old_draft("left", b"my words", "title=Unfinished save\nfrom=/x\nwritten=1700000000\n", 40);
+        let ordinary = old_draft("ordinary", b"a draft", "title=a.md\nowner=4000000001\n", 2);
+        let expired = old_draft("expired", b"an old draft", "title=b.md\nowner=4000000001\n", 15);
+        let info = || std::fs::read_to_string(left.with_extension("info")).unwrap();
+        // Never seen: it's there however old it is, and offered at every start.
+        for _ in 0..3 {
+            let (mut app, offered) = start();
+            assert_eq!(offered, ["left"], "and ordinary drafts only after a crash");
+            assert!(left.exists() && ordinary.exists() && !expired.exists());
+            assert!(!app.drafts.crashed);
+            app.drafts_end();
+        }
+        assert!(!info().contains("shown="));
+        // Seen, but not decided: offered again, and its 14 days have started.
+        let (mut app, _) = start();
+        let said = draw(&mut app, None);
+        assert!(said.contains("Unfinished save") && said.contains("interrupted") && !said.contains("didn't close properly"), "{said}");
+        app.drafts_end();
+        assert_eq!(info().matches("\nshown=").count(), 1, "{}", info());
+        assert!(info().starts_with("title=Unfinished save\nfrom=/x\nwritten=1700000000\n"));
+        let seen = |days: u64| {
+            let t = days_ago(days).duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+            std::fs::write(left.with_extension("info"), format!("title=Unfinished save\nfrom=/x\nwritten=1700000000\nshown={t}\n")).unwrap();
+        };
+        seen(13);
+        let (mut app, offered) = start();
+        assert_eq!(offered, ["left"]);
+        // Closing the window doesn't decide either.
+        draw(&mut app, Some("Close"));
+        assert!(app.drafts.window.is_none());
+        app.drafts_end();
+        // (Seen again just now, so it has another 14 days.)
+        assert_eq!(list_drafts(&drafts_dir().unwrap()).iter().find(|d| d.file == left).map(|d| ago(d.shown.unwrap())).as_deref(), Some("just now"));
+        seen(15);
+        let (mut app, offered) = start();
+        app.drafts_end();
+        assert!(offered.is_empty() && !left.exists());
+        // Deleted: not offered again.
+        let left = old_draft("left", b"my words", "title=Unfinished save\nfrom=/x\nwritten=1700000000\n", 40);
+        let (mut app, _) = start();
+        draw(&mut app, Some("Delete"));
+        app.drafts_end();
+        assert!(!left.exists());
+        let (mut app, offered) = start();
+        app.drafts_end();
+        assert!(offered.is_empty());
+    }
+
+    #[test]
+    fn only_text_in_view_counts_as_shown() {
+        if in_own_home("only_text_in_view_counts_as_shown").is_none() {
+            return;
+        }
+        for i in 0..30 {
+            old_draft(&format!("{i:02}"), b"my words", "title=Unfinished save\nfrom=/x\nwritten=1700000000\n", i);
+        }
+        let (mut app, offered) = start();
+        assert_eq!(offered.len(), 30);
+        draw(&mut app, None);
+        app.drafts_end();
+        let mut drafts = list_drafts(&drafts_dir().unwrap());
+        drafts.sort_by(|a, b| a.file.cmp(&b.file));
+        let shown = drafts.iter().take_while(|d| d.shown.is_some()).count();
+        assert!((2..10).contains(&shown), "{shown}");
+        assert!(drafts[shown..].iter().all(|d| d.shown.is_none()));
+    }
+
+    #[test]
+    fn a_draft_that_cant_be_read_is_kept() {
+        if in_own_home("a_draft_that_cant_be_read_is_kept").is_none() {
+            return;
+        }
+        let p = old_draft("left", b"my words \xff", "title=Unfinished save\nfrom=/x\nwritten=1700000000\n", 1);
+        let (mut app, _) = start();
+        let (tabs, text) = (app.docs.len(), app.text.clone());
+        let said = draw(&mut app, Some("Recover"));
+        assert!(said.contains("Couldn't open") && said.contains(&*p.to_string_lossy()), "{said}");
+        assert_eq!(std::fs::read(&p).unwrap(), b"my words \xff");
+        assert!(p.with_extension("info").exists());
+        assert_eq!((app.docs.len(), &app.text), (tabs, &text));
+        // Once it can be read it opens, and then it goes.
+        std::fs::write(&p, "my words").unwrap();
+        draw(&mut app, Some("Recover"));
+        app.drafts_end();
+        assert_eq!(app.text, "my words");
+        assert!(app.drafts.problem.is_none() && !p.exists());
+    }
+
+    const NOTE: &str = "title=Unfinished save\nfrom=/x\nwritten=1700000000\n";
+
+    #[test]
+    fn delete_all_asks_first_and_says_how_many() {
+        if in_own_home("delete_all_asks_first_and_says_how_many").is_none() {
+            return;
+        }
+        for i in 0..30 {
+            old_draft(&format!("{i:02}"), b"my words", NOTE, i);
+        }
+        let dir = drafts_dir().unwrap();
+        let (mut app, _) = start();
+        let said = draw(&mut app, Some("Delete All"));
+        let drafts = list_drafts(&dir);
+        assert_eq!(drafts.len(), 30, "nothing goes before the answer");
+        let unseen = drafts.iter().filter(|d| d.shown.is_none()).count();
+        assert!(said.contains("Delete all 30 drafts?") && said.contains(&format!("{unseen} of them haven't been shown")), "{unseen}: {said}");
+        let said = draw(&mut app, Some("Cancel"));
+        assert!(!said.contains("Delete all 30") && said.contains("Delete All"), "{said}");
+        assert_eq!(list_drafts(&dir).len(), 30);
+        draw(&mut app, Some("Delete All"));
+        draw(&mut app, Some("Delete 30 Drafts"));
+        app.drafts_end();
+        assert!(list_drafts(&dir).is_empty() && app.drafts.window.is_none());
+        // One that's in view.
+        old_draft("one", b"my words", NOTE, 1);
+        let (mut app, _) = start();
+        let said = draw(&mut app, Some("Delete All"));
+        app.drafts_end();
+        assert!(said.contains("Delete this draft?") && !said.contains("haven't been shown"), "{said}");
+        assert_eq!(list_drafts(&dir).len(), 1);
+    }
+
+    #[test]
+    fn recovered_text_is_offered_whatever_happened_to_its_note() {
+        let Some(home) = in_own_home("recovered_text_is_offered_whatever_happened_to_its_note") else { return };
+        let (docs, dir) = (home.join("docs"), drafts_dir().unwrap());
+        std::fs::create_dir_all(&docs).unwrap();
+        let t = days_ago(3);
+        let nanos = t.duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let p = docs.join(format!("{}markcraft-4000000002-{nanos:x}-0.tmp", if cfg!(windows) { '~' } else { '.' }));
+        std::fs::write(&p, "my words").unwrap();
+        std::fs::OpenOptions::new().write(true).open(&p).unwrap().set_modified(t).unwrap();
+        assert_eq!(crate::safe_write::clear_leftovers(&docs, Holds::Documents, &dir, |_| false), 1);
+        let draft = list_drafts(&dir).remove(0).file;
+        let info = draft.with_extension("info");
+        let whole = std::fs::read_to_string(&info).unwrap();
+        // Cut off anywhere, empty, and missing.
+        for cut in (0..=whole.len()).filter(|&n| whole.is_char_boundary(n)).map(Some).chain([None]) {
+            match cut {
+                Some(n) => std::fs::write(&info, &whole[..n]).unwrap(),
+                None => std::fs::remove_file(&info).unwrap(),
+            }
+            std::fs::OpenOptions::new().write(true).open(&draft).unwrap().set_modified(days_ago(40)).unwrap();
+            let (mut app, offered) = start();
+            app.drafts_end();
+            assert!(draft.exists(), "expired unseen: {cut:?}");
+            assert_eq!(offered.len(), 1, "not offered: {cut:?}");
+            assert_eq!(app.drafts.window.as_ref().unwrap()[0].title, "Unfinished save");
+        }
+        // Its days still start when it's seen, and end.
+        let (mut app, _) = start();
+        draw(&mut app, None);
+        app.drafts_end();
+        let shown = list_drafts(&dir)[0].shown;
+        assert_eq!(shown.map(ago).as_deref(), Some("just now"));
+        let secs = |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let note = std::fs::read_to_string(&info).unwrap().replace(&format!("shown={}", secs(shown.unwrap())), &format!("shown={}", secs(days_ago(15))));
+        std::fs::write(&info, note).unwrap();
+        let (mut app, _) = start();
+        app.drafts_end();
+        assert!(!draft.exists());
+    }
+
+    #[test]
+    fn recovered_text_is_offered_once_while_markcraft_runs() {
+        if in_own_home("recovered_text_is_offered_once_while_markcraft_runs").is_none() {
+            return;
+        }
+        old_draft("left", b"my words", NOTE, 1);
+        old_draft("crashed", b"a draft", "title=a.md\nowner=4000000003\n", 1);
+        // Another window is open: this is New Window.
+        let first = std::fs::File::create(drafts_dir().unwrap().join("session-4000000001.lock")).unwrap();
+        first.try_lock().unwrap();
+        std::fs::write(drafts_dir().unwrap().join("session-4000000003.lock"), "").unwrap();
+        let (mut app, offered) = start();
+        // (What a crashed window left is offered as before.)
+        assert_eq!(offered, ["crashed"]);
+        // File, Recover Unsaved Drafts still lists it.
+        app.open_drafts();
+        assert_eq!(app.drafts.window.as_ref().unwrap().len(), 2);
+        app.drafts_end();
+        first.unlock().unwrap();
+        let (mut app, offered) = start();
+        assert_eq!(offered, ["left"]);
+        let said = draw(&mut app, None);
+        app.drafts_end();
+        assert!(said.contains("14 days"), "{said}");
+    }
+
+    #[test]
+    fn a_wrong_clock_doesnt_expire_recovered_text() {
+        if in_own_home("a_wrong_clock_doesnt_expire_recovered_text").is_none() {
+            return;
+        }
+        // Seen in 2020, long before it was written.
+        let p = old_draft("left", b"my words", &format!("{NOTE}shown=1580000000\n"), 2);
+        let (mut app, offered) = start();
+        app.drafts_end();
+        assert_eq!(offered, ["left"]);
+        assert!(p.exists());
+    }
+
+    /// The recovery window with a real double-click where Delete All is: true
+    /// if the first click asked. `aside` is how far from its middle, `gap` how
+    /// many frames pass before the second click.
+    fn double_click_delete_all(app: &mut App, size: Vec2, aside: Vec2, gap: usize) -> bool {
+        let ctx = egui::Context::default();
+        crate::setup_fonts(&ctx, None, None, None);
+        let mut at = Pos2::ZERO;
+        let mut asked = false;
+        for frame in 0..gap + 12 {
+            let press = |pressed| vec![egui::Event::PointerMoved(at), egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }];
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                time: Some(frame as f64 * 0.02),
+                events: match frame {
+                    5 => press(true),
+                    6 => press(false),
+                    f if f == 6 + gap => press(true),
+                    f if f == 7 + gap => press(false),
+                    _ => Vec::new(),
+                },
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.drafts_window(&ui.ctx().clone()));
+            out.textures_delta.clear();
+            asked |= app.drafts.delete_all;
+            if frame == 4 {
+                let button = out.shapes.iter().find_map(|s| if let Shape::Text(t) = &s.shape { (t.galley.text() == "Delete All").then(|| t.visual_bounding_rect()) } else { None });
+                at = button.unwrap().center() + aside;
+            }
+        }
+        asked
+    }
+
+    #[test]
+    fn a_double_click_on_delete_all_deletes_nothing() {
+        if in_own_home("a_double_click_on_delete_all_deletes_nothing").is_none() {
+            return;
+        }
+        let dir = drafts_dir().unwrap();
+        let mut deleted = Vec::new();
+        for n in [1, 2, 3, 5, 8, 30] {
+            // (The smallest MarkCraft's window can be, or where the button is still in view.)
+            for size in [Vec2::new(560.0, if n <= 3 { 380.0 } else { 440.0 }), Vec2::new(1000.0, 800.0), Vec2::new(2560.0, 1440.0)] {
+                for (x, y, gap) in [(0.0, 0.0, 1), (0.0, 0.0, 12), (0.0, 8.0, 1), (0.0, 8.0, 4), (0.0, -8.0, 4), (-30.0, 8.0, 4), (30.0, 8.0, 4), (30.0, -8.0, 4)] {
+                    let aside = Vec2::new(x, y);
+                    for i in 0..n {
+                        old_draft(&format!("{i:02}"), b"my words", NOTE, i);
+                    }
+                    let (mut app, _) = start();
+                    assert!(double_click_delete_all(&mut app, size, aside, gap), "{n}: Delete All wasn't clicked");
+                    app.drafts_end();
+                    let left = list_drafts(&dir).len() as u64;
+                    if left != n {
+                        deleted.push(format!("{} of {n} at {size:?}, {aside:?} aside, after {gap} frames", n - left));
+                    }
+                }
+            }
+        }
+        assert!(deleted.is_empty(), "{}", deleted.join("\n"));
+    }
+
+    #[test]
+    fn a_date_too_large_to_add_to_keeps_the_text() {
+        if in_own_home("a_date_too_large_to_add_to_keeps_the_text").is_none() {
+            return;
+        }
+        // Up to the last date there is, and past it. (Windows' is much earlier.)
+        for secs in (0..64).map(|b| u64::MAX >> b).chain((0..90_000).step_by(43_200).map(|n| i64::MAX as u64 - n)).filter(|&s| s > 100_000_000_000) {
+            let p = old_draft("left", b"my words", &format!("{NOTE}shown={secs}\n"), 40);
+            let (mut app, offered) = start();
+            assert_eq!(offered, ["left"], "{secs}");
+            draw(&mut app, None);
+            app.drafts_end();
+            assert!(p.exists(), "{secs}");
+            // Seen: its note is right again.
+            assert_eq!(list_drafts(&drafts_dir().unwrap())[0].shown.map(ago).as_deref(), Some("just now"), "{secs}");
+        }
+    }
+
+    #[test]
+    fn windows_that_start_together_keep_their_session_files() {
+        let dir = std::env::temp_dir().join(format!("markcraft-together-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for round in 0..40u32 {
+            let ready = std::sync::Barrier::new(8);
+            let done = std::sync::atomic::AtomicBool::new(false);
+            let held: Vec<_> = std::thread::scope(|s| {
+                // (More that look for ended ones all the time.)
+                for _ in 0..4 {
+                    s.spawn(|| {
+                        while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                            sessions(&dir);
+                        }
+                    });
+                }
+                let starts: Vec<_> = (0..8)
+                    .map(|i| {
+                        let (dir, ready) = (&dir, &ready);
+                        s.spawn(move || {
+                            let id = 4_000_000_001 + round * 8 + i;
+                            ready.wait();
+                            sessions(dir);
+                            let held = hold_session(dir, id);
+                            sessions(dir);
+                            (id, held)
+                        })
+                    })
+                    .collect();
+                let held = starts.into_iter().map(|t| t.join()).collect::<Vec<_>>();
+                done.store(true, std::sync::atomic::Ordering::Relaxed);
+                held.into_iter().map(|h| h.unwrap()).collect()
+            });
+            for (id, held) in &held {
+                assert!(held.is_some(), "round {round}: {id} has no session file");
+                assert!(is_running(&dir, Some(*id)), "round {round}: {id} isn't known to be running");
+            }
+            let live = sessions(&dir).0;
+            assert_eq!(live.len(), 8, "round {round}: {live:?}");
+            for (path, file) in held.into_iter().filter_map(|h| h.1) {
+                file.unlock().unwrap();
+                drop(file);
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "nothing else is left");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn text_thats_open_isnt_in_the_recovery_list() {
+        if in_own_home("text_thats_open_isnt_in_the_recovery_list").is_none() {
+            return;
+        }
+        let dir = drafts_dir().unwrap();
+        let (mut app, _) = start();
+        let ctx = egui::Context::default();
+        let tick = |app: &mut App, time: f64| {
+            let mut out = ctx.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |ui| app.drafts_tick(&ui.ctx().clone()));
+            out.textures_delta.clear();
+        };
+        // Unsaved text here in front and in another tab, and in another window.
+        app.text = "in front".into();
+        app.new_tab(&egui::Context::default(), Doc { text: "in a tab".into(), saved_text: String::new(), path: None, cursor: 0, draft_id: 0 });
+        tick(&mut app, 100.0);
+        assert_eq!(list_drafts(&dir).len(), 2);
+        old_draft("other", b"another window's", "title=a.md\nowner=4000000001\n", 0);
+        let other = std::fs::File::create(dir.join("session-4000000001.lock")).unwrap();
+        other.try_lock().unwrap();
+        app.open_drafts();
+        assert!(app.drafts.window.as_ref().unwrap().is_empty(), "{:?}", app.drafts.window);
+        // What isn't open anywhere is listed, even if its process had this one's number.
+        old_draft("crashed", b"a crashed window's", &format!("title=b.md\nowner={}\n", std::process::id()), 1);
+        old_draft("left", b"my words", NOTE, 1);
+        let titles = |app: &App| app.drafts.window.iter().flatten().map(|d| d.title.clone()).collect::<Vec<_>>();
+        app.open_drafts();
+        let mut both = titles(&app);
+        both.sort();
+        assert_eq!(both, ["Unfinished save", "b.md"]);
+        // Neither deleting one nor recovering one brings the open ones in.
+        draw(&mut app, Some("Delete"));
+        assert_eq!(app.drafts.window.as_ref().unwrap().len(), 1);
+        draw(&mut app, Some("Recover"));
+        assert!(app.drafts.window.is_none(), "{:?}", app.drafts.window);
+        app.drafts_end();
+        other.unlock().unwrap();
+        let mut kept: Vec<String> = list_drafts(&dir).iter().map(|d| std::fs::read_to_string(&d.file).unwrap()).collect();
+        kept.sort();
+        assert_eq!(kept, ["another window's", "in a tab", "in front"]);
+    }
+
+    /// The recovery window drawn 20 times a second until `end`, with a click
+    /// at each of these times, where the first button with this text was
+    /// before them, plus how far from it. Returns the last frame's texts and
+    /// where they are, only those that can be seen.
+    fn clicks(app: &mut App, size: Vec2, what: &str, at: &[(f64, Vec2)], end: f64) -> Vec<(String, Rect)> {
+        let ctx = egui::Context::default();
+        crate::setup_fonts(&ctx, None, None, None);
+        let screen = Rect::from_min_size(Pos2::ZERO, size);
+        let (mut texts, mut button) = (Vec::<(String, Rect)>::new(), None);
+        for frame in 0..(end * 20.0) as usize {
+            let mut events = Vec::new();
+            for (t, aside) in at {
+                let first = (t * 20.0).round() as usize;
+                if (first..first + 2).contains(&frame) {
+                    let near = button.get_or_insert_with(|| texts.iter().find(|t| t.0 == what).unwrap_or_else(|| panic!("no {what} in {texts:?}")).1.center());
+                    let pos = *near + *aside;
+                    events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: frame == first, modifiers: Default::default() });
+                } else if frame + 1 == first {
+                    // The pointer gets there just before.
+                    let near = button.unwrap_or_else(|| texts.iter().find(|t| t.0 == what).unwrap().1.center());
+                    events.push(egui::Event::PointerMoved(near + *aside));
+                }
+            }
+            let input = egui::RawInput { screen_rect: Some(screen), time: Some(frame as f64 / 20.0), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| app.drafts_window(&ui.ctx().clone()));
+            out.textures_delta.clear();
+            texts = seen(&out.shapes, screen);
+        }
+        texts
+    }
+
+    /// The texts that are wholly in view, and where.
+    fn seen(shapes: &[egui::epaint::ClippedShape], screen: Rect) -> Vec<(String, Rect)> {
+        shapes
+            .iter()
+            .filter_map(|s| if let Shape::Text(t) = &s.shape { Some((t.galley.text().to_string(), t.visual_bounding_rect(), s.clip_rect)) } else { None })
+            .filter(|(_, r, clip)| clip.intersect(screen).expand(0.5).contains_rect(*r))
+            .map(|(t, r, _)| (t, r))
+            .collect()
+    }
+
+    #[test]
+    fn a_double_click_takes_one_draft() {
+        if in_own_home("a_double_click_takes_one_draft").is_none() {
+            return;
+        }
+        let dir = drafts_dir().unwrap();
+        let mut wrong = Vec::new();
+        for what in ["Delete", "Recover"] {
+            for n in [1, 2, 3, 5, 8, 30] {
+                for size in [Vec2::new(560.0, 380.0), Vec2::new(1000.0, 800.0)] {
+                    // Quick, slow, and with a hand that isn't still.
+                    for (gap, x, y) in [(0.1, 0.0, 0.0), (0.1, 0.0, 7.0), (0.1, 0.0, -7.0), (0.3, 6.0, 8.0), (0.3, 14.0, 8.0), (0.9, 3.0, 3.0), (1.5, 0.0, 0.0)] {
+                        for d in list_drafts(&dir) {
+                            remove_draft(&d.file);
+                        }
+                        for i in 0..n {
+                            // (Only some have a second line, so the rows aren't all as high.)
+                            old_draft(&format!("{i:02}"), if i % 3 == 1 { b"" } else { b"my words" }, NOTE, i);
+                        }
+                        let (mut app, _) = start();
+                        let tabs = app.docs.len();
+                        clicks(&mut app, size, what, &[(0.4, Vec2::ZERO), (0.4 + gap, Vec2::new(x, y))], gap + 1.0);
+                        app.drafts_end();
+                        let gone = n - list_drafts(&dir).len() as u64;
+                        let opened = app.docs.len() - tabs;
+                        if gone != 1 || dir.join("00.md").exists() || opened > 1 {
+                            wrong.push(format!("{what}: {gone} of {n} gone, {opened} opened at {size:?}, {gap} s, {x} {y} aside"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn a_double_click_on_a_draft_that_cant_be_read_takes_no_other() {
+        if in_own_home("a_double_click_on_a_draft_that_cant_be_read_takes_no_other").is_none() {
+            return;
+        }
+        let dir = drafts_dir().unwrap();
+        let mut wrong = Vec::new();
+        for size in [Vec2::new(560.0, 380.0), Vec2::new(1000.0, 800.0)] {
+            for n in [2, 3, 5, 8] {
+                for bad in 0..n {
+                    // The rows move down by about half a row, so a hand that slips up is at the one before.
+                    for (gap, x, y) in [(0.1, 0.0, 0.0), (0.1, 0.0, -18.0), (0.3, 4.0, -18.0), (0.3, 0.0, -26.0), (0.5, 0.0, 7.0), (0.9, 3.0, 3.0), (1.5, 0.0, 0.0)] {
+                        for d in list_drafts(&dir) {
+                            remove_draft(&d.file);
+                        }
+                        for i in 0..n {
+                            // (Without a second line the rows are low: another one's buttons are near.)
+                            old_draft(&format!("{i:02}"), if i == bad { b"\xff" } else { b"" }, NOTE, i);
+                        }
+                        let (mut app, _) = start();
+                        let tabs = app.docs.len();
+                        let rows: Vec<f32> = clicks(&mut app, size, "", &[], 0.5).iter().filter(|t| t.0 == "Recover").map(|t| t.1.center().y).collect();
+                        // Further down the list, not in view.
+                        let Some(row) = rows.get(bad as usize) else { continue };
+                        let down = row - rows[0];
+                        clicks(&mut app, size, "Recover", &[(0.4, Vec2::new(0.0, down)), (0.4 + gap, Vec2::new(x, down + y))], gap + 1.0);
+                        app.drafts_end();
+                        let (left, opened) = (list_drafts(&dir).len() as u64, app.docs.len() - tabs);
+                        if left != n || opened != 0 || app.drafts.problem.is_none() {
+                            wrong.push(format!("number {bad} of {n}: {left} left, {opened} opened at {size:?}, {gap} s, {x} {y} aside"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn a_draft_is_never_seen_without_its_owner() {
+        if in_own_home("a_draft_is_never_seen_without_its_owner").is_none() {
+            return;
+        }
+        let dir = drafts_dir().unwrap();
+        let (mut app, _) = start();
+        let ctx = egui::Context::default();
+        let mut time = 100.0;
+        let mut tick = |app: &mut App| {
+            time += 100.0;
+            let mut out = ctx.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |ui| app.drafts_tick(&ui.ctx().clone()));
+            out.textures_delta.clear();
+        };
+        // Another window looks all the time while new drafts are written.
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let (looks, without) = std::thread::scope(|s| {
+            let other = s.spawn(|| {
+                let (mut looks, mut without) = (0, 0);
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    looks += 1;
+                    without += list_drafts(&dir).iter().filter(|d| d.owner.is_none()).count();
+                }
+                (looks, without)
+            });
+            for i in 0..40 {
+                app.draft_id = 0;
+                app.text = format!("text {i}");
+                tick(&mut app);
+            }
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            other.join().unwrap()
+        });
+        assert_eq!(list_drafts(&dir).len(), 40);
+        assert!(looks > 40 && without == 0, "{without} without in {looks} looks");
+        for d in list_drafts(&dir) {
+            remove_draft(&d.file);
+        }
+
+        // Stopped between the two, there's a note without its text: nothing to offer.
+        let files = || std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "md" || x == "info")).count();
+        let note = dir.join(format!("{:016x}.info", app.draft_id));
+        std::fs::write(&note, "title=Untitled\nowner=4000000001\n").unwrap();
+        std::fs::write(dir.join("session-4000000001.lock"), "").unwrap();
+        let (mut next, offered) = start();
+        next.open_drafts();
+        assert!(offered.is_empty() && !next.drafts.crashed && next.drafts.window.as_ref().unwrap().is_empty());
+        // It isn't in the way of the text, and goes with it once that's saved.
+        app.text = "more".into();
+        tick(&mut app);
+        assert_eq!((files(), list_drafts(&dir)[0].owner), (2, Some(std::process::id())));
+        app.saved_text = app.text.clone();
+        tick(&mut app);
+        assert_eq!(files(), 0);
+        app.drafts_end();
+    }
+
+    #[test]
+    fn drafts_can_be_deleted_one_after_another() {
+        if in_own_home("drafts_can_be_deleted_one_after_another").is_none() {
+            return;
+        }
+        let dir = drafts_dir().unwrap();
+        // With the pointer left where it is, and going to the next one down each time.
+        for (gap, next) in [(2.5, false), (0.7, true)] {
+            for i in 0..8 {
+                old_draft(&format!("{i:02}"), b"my words", NOTE, i);
+            }
+            let (mut app, _) = start();
+            let rows: Vec<f32> = clicks(&mut app, Vec2::new(1000.0, 800.0), "", &[], 0.5).iter().filter(|t| t.0 == "Delete").map(|t| t.1.center().y).collect();
+            let down = if next { rows[1] - rows[0] } else { 0.0 };
+            let at: Vec<(f64, Vec2)> = (0..4).map(|i| (0.4 + gap * f64::from(i), Vec2::new(0.0, down * i as f32))).collect();
+            clicks(&mut app, Vec2::new(1000.0, 800.0), "Delete", &at, 0.4 + gap * 4.0);
+            app.drafts_end();
+            assert_eq!(list_drafts(&dir).len(), 4, "{gap} {down}");
+        }
+    }
+
+    #[test]
+    fn the_recovery_window_fits_the_smallest_window() {
+        if in_own_home("the_recovery_window_fits_the_smallest_window").is_none() {
+            return;
+        }
+        let small = Vec2::new(560.0, 380.0);
+        let screen = Rect::from_min_size(Pos2::ZERO, small);
+        for n in [0, 1, 3, 5, 8, 30] {
+            // From interrupted saves, ordinary ones, and both (which says the most).
+            for kind in 0..3 {
+                for problem in [None, Some("It couldn't be opened. ".repeat(4)), Some(format!("/{}", "a long folder/".repeat(70)))] {
+                    let dir = drafts_dir().unwrap();
+                    for d in list_drafts(&dir) {
+                        remove_draft(&d.file);
+                    }
+                    for i in 0..n {
+                        let from = if kind == 0 || kind == 2 && i % 2 == 0 { "from=/x\n" } else { "" };
+                        old_draft(&format!("{i:02}"), b"my words", &format!("title=number {i}\n{from}"), i % 10);
+                    }
+                    let said = format!("{n} {kind} {}", problem.as_ref().map_or(0, |p| p.len()));
+                    let mut app = App::for_test();
+                    app.shot = None;
+                    app.open_drafts();
+                    app.drafts.problem = problem;
+                    assert_eq!(app.drafts.window.as_ref().unwrap().len() as u64, n);
+                    let ctx = egui::Context::default();
+                    crate::setup_fonts(&ctx, None, None, None);
+                    let draw = |app: &mut App, frames: usize, wheel: f32| {
+                        let mut texts = Vec::new();
+                        for _ in 0..frames {
+                            let mut events = vec![egui::Event::PointerMoved(screen.center())];
+                            if wheel != 0.0 {
+                                events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: Vec2::new(0.0, wheel), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: Default::default() });
+                            }
+                            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| app.drafts_window(&ui.ctx().clone()));
+                            out.textures_delta.clear();
+                            texts = seen(&out.shapes, screen);
+                        }
+                        let window = ctx.memory(|m| m.area_rect(Id::new("drafts-window"))).unwrap();
+                        assert!(screen.contains_rect(window), "{said}: {window:?}");
+                        texts.into_iter().map(|t| t.0).collect::<Vec<_>>()
+                    };
+                    let has = |texts: &[String], what: &str| assert!(texts.iter().any(|t| t == what), "{said}: no {what} in {texts:?}");
+                    let texts = draw(&mut app, 8, 0.0);
+                    for what in ["Recover Unsaved Drafts", "Delete All", "Close"] {
+                        has(&texts, what);
+                    }
+                    if n == 0 {
+                        continue;
+                    }
+                    let first = app.drafts.window.as_ref().unwrap()[0].title.clone();
+                    let last = app.drafts.window.as_ref().unwrap()[n as usize - 1].title.clone();
+                    has(&texts, &first);
+                    for ask in [false, true] {
+                        app.drafts.delete_all = ask;
+                        draw(&mut app, 8, 0.0);
+                        // To the last one, and its buttons, by scrolling.
+                        let texts = draw(&mut app, 60, -200.0);
+                        has(&texts, &last);
+                        has(&texts, "Delete");
+                        has(&texts, "Recover");
+                        for what in if ask { vec!["Cancel".to_string(), if n == 1 { "Delete Draft".into() } else { format!("Delete {n} Drafts") }] } else { vec!["Delete All".into(), "Close".into()] } {
+                            has(&texts, &what);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Leaves a temporary file from three days ago; no session is a 1.2.4 name.
+    fn leave_from(folder: &Path, text: &str, session: Option<u64>) -> PathBuf {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let (t, n) = (days_ago(3), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let nanos = t.duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let session = session.map(|s| format!("-{s:016x}")).unwrap_or_default();
+        let p = folder.join(format!("{}markcraft-4000000002-{nanos:x}-{n}{session}.tmp", if cfg!(windows) { '~' } else { '.' }));
+        std::fs::write(&p, text).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&p).unwrap().set_modified(t).unwrap();
+        p
+    }
+
+    /// Saves a document in a folder and waits until that has been cleared: the texts in Drafts then.
+    fn save_and_clear(app: &mut App, folder: &Path) -> Vec<String> {
+        let drafts = drafts_dir().unwrap();
+        // One of ours, made last, shows when it's done with the others: it's
+        // in a folder of its own, cleared by the same thread after this one.
+        let last = folder.with_extension("last");
+        std::fs::create_dir_all(&last).unwrap();
+        let known = 0xffff_0000_0000_0000 | app.docs.len() as u64;
+        let sign = leave_from(&last, "the last one", Some(known));
+        let _ = std::fs::remove_file(sessions_dir().unwrap().join(format!("{known:016x}")));
+        crate::made_here::note_for_test(&sessions_dir().unwrap(), known, true);
+        app.text = "saved".into();
+        app.write_to(&folder.join("a.md")).unwrap();
+        assert!(app.drafts.cleared.contains_key(folder), "a save looks at the folder");
+        app.clear_leftovers(vec![(folder.to_path_buf(), Holds::Documents), (last, Holds::Documents)]);
+        let start = std::time::Instant::now();
+        while sign.exists() {
+            assert!(start.elapsed().as_secs() < 20, "never cleared");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let mut v: Vec<String> = list_drafts(&drafts).iter().map(|d| std::fs::read_to_string(&d.file).unwrap()).filter(|t| t != "the last one").collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    #[test]
+    fn only_what_this_computer_left_in_a_shared_folder_is_moved() {
+        let Some(home) = in_own_home("only_what_this_computer_left_in_a_shared_folder_is_moved") else { return };
+        let docs = home.join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        let sessions = sessions_dir().unwrap();
+        let (mut app, _) = start();
+        // Three windows of this computer, one of another computer whose
+        // settings are synced with ours, and one whose note is damaged.
+        for s in [1, 2, 3, 5] {
+            crate::made_here::note_for_test(&sessions, s, true);
+        }
+        crate::made_here::note_for_test(&sessions, 4, false);
+        let damaged = sessions.join(format!("{:016x}", 5));
+        let whole = std::fs::read_to_string(&damaged).unwrap();
+        std::fs::write(&damaged, &whole[..40]).unwrap();
+        let ours = [1, 2, 3].map(|s| leave_from(&docs, &format!("window {s}"), Some(s)));
+        let others = [
+            leave_from(&docs, "another computer", Some(4)),
+            leave_from(&docs, "a damaged note", Some(5)),
+            leave_from(&docs, "a colleague", Some(6)),
+            leave_from(&docs, "MarkCraft 1.2.4", None),
+        ];
+        assert_eq!(save_and_clear(&mut app, &docs), ["window 1", "window 2", "window 3"]);
+        assert!(ours.iter().all(|p| !p.exists()) && others.iter().all(|p| p.exists()));
+        app.drafts_end();
+        // In MarkCraft's own folders the names of before are still cleared.
+        let own = leave_from(&drafts_dir().unwrap(), "a draft from 1.2.4", None);
+        let (app, _) = start();
+        let begun = std::time::Instant::now();
+        while own.exists() {
+            assert!(begun.elapsed().as_secs() < 20, "never cleared");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        drop(app);
+    }
+
+    /// With files this computer surely made, so that nothing else keeps them where they are.
+    #[test]
+    fn a_folder_is_looked_at_once_an_hour_and_never_the_ones_inside() {
+        let Some(home) = in_own_home("a_folder_is_looked_at_once_an_hour_and_never_the_ones_inside") else { return };
+        let (drafts, docs, other) = (drafts_dir().unwrap(), home.join("docs"), home.join("other"));
+        let settings = crate::state_path().unwrap().parent().unwrap().to_path_buf();
+        let folders_inside = [docs.join("inside"), settings.join("themes"), drafts.join("inside")];
+        for d in folders_inside.iter().chain([&other]) {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        crate::made_here::note_for_test(&sessions_dir().unwrap(), 7, true);
+        let leave = |folder: &Path, text: &str| leave_from(folder, text, Some(7));
+        let gone = |p: &Path| {
+            let begun = std::time::Instant::now();
+            while p.exists() {
+                assert!(begun.elapsed().as_secs() < 20, "never cleared: {}", p.display());
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let inside: Vec<PathBuf> = folders_inside.iter().map(|d| leave(d, "inside")).collect();
+        let own = [leave(&settings, "in the settings"), leave(&drafts, "in Drafts")];
+        let (mut app, _) = start();
+        own.iter().for_each(|p| gone(p));
+        let save = |app: &mut App, folder: &Path| {
+            app.text = "saved".into();
+            app.write_to(&folder.join("a.md")).unwrap();
+        };
+        let first = leave(&docs, "first");
+        save(&mut app, &docs);
+        gone(&first);
+        // Again within the hour: only another folder is looked at.
+        let (later, elsewhere) = (leave(&docs, "later"), leave(&other, "elsewhere"));
+        save(&mut app, &docs);
+        save(&mut app, &other);
+        gone(&elsewhere);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(later.exists(), "looked at again within the hour");
+        assert!(inside.iter().all(|p| p.exists()), "looked in the folders inside");
+        // Those rules were all that kept them: an hour later, and after a save
+        // in the folder inside, they're moved.
+        match std::time::Instant::now().checked_sub(std::time::Duration::from_secs(3601)) {
+            Some(t) => *app.drafts.cleared.get_mut(&docs).unwrap() = t,
+            // (A computer that was started less than an hour ago can't say that.)
+            None => app.drafts.cleared.clear(),
+        }
+        save(&mut app, &docs);
+        gone(&later);
+        assert!(inside[0].exists());
+        save(&mut app, &folders_inside[0]);
+        gone(&inside[0]);
+        app.drafts_end();
+    }
+
+    #[test]
+    fn a_session_that_cant_be_noted_changes_nothing_else() {
+        let Some(home) = in_own_home("a_session_that_cant_be_noted_changes_nothing_else") else { return };
+        let docs = home.join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        // Something else has the folder's name.
+        std::fs::write(sessions_dir().unwrap(), "in the way").unwrap();
+        let (mut app, _) = start();
+        let p = leave_from(&docs, "my words", Some(crate::made_here::session()));
+        app.text = "saved".into();
+        app.write_to(&docs.join("a.md")).unwrap();
+        assert_eq!(std::fs::read_to_string(docs.join("a.md")).unwrap(), "saved");
+        app.drafts_end();
+        let running = |id| is_running(&drafts_dir().unwrap(), id);
+        let made_here = |s| crate::made_here::is_ours(&sessions_dir().unwrap(), s);
+        assert_eq!(crate::safe_write::clear_made_here(&docs, &drafts_dir().unwrap(), running, made_here), 0);
+        assert!(p.exists());
+    }
+
+    #[test]
+    fn what_a_crash_right_after_the_start_leaves_is_known_as_ours() {
+        const CRASH: &str = "MARKCRAFT_TEST_CRASH";
+        if let Some(p) = std::env::var_os(CRASH).map(PathBuf::from) {
+            // The very first thing after the start.
+            let mut app = App::for_test();
+            app.shot = None;
+            app.note_session();
+            crate::safe_write::tests::save_and_crash(&p, "my words");
+        }
+        let Some(home) = in_own_home("what_a_crash_right_after_the_start_leaves_is_known_as_ours") else { return };
+        let docs = home.join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "extras::tests::what_a_crash_right_after_the_start_leaves_is_known_as_ours"])
+            .env(CRASH, docs.join("a.md"))
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let left: Vec<PathBuf> = std::fs::read_dir(&docs).unwrap().flatten().map(|e| e.path()).collect();
+        assert_eq!(left.len(), 1, "{left:?}\n{}", String::from_utf8_lossy(&out.stderr));
+        // Three days later: the same file with an older time.
+        let name = left[0].file_name().unwrap().to_str().unwrap().to_string();
+        let mut parts: Vec<String> = name.split('-').map(str::to_string).collect();
+        parts[2] = format!("{:x}", days_ago(3).duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+        let aged = docs.join(parts.join("-"));
+        std::fs::rename(&left[0], &aged).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&aged).unwrap().set_modified(days_ago(3)).unwrap();
+        let (mut app, _) = start();
+        assert_eq!(save_and_clear(&mut app, &docs), ["my words"]);
+        app.drafts_end();
+        assert!(!aged.exists());
     }
 
     #[test]
