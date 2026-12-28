@@ -664,6 +664,23 @@ mod tests {
         if program().is_none() {
             return;
         }
+        // `init` follows this computer's init.defaultBranch, so the test runs again in a process of
+        // its own where git has no settings (setting that here would affect the other tests).
+        if std::env::var_os("MARKCRAFT_TEST_PLAIN_GIT").is_none() {
+            let config = std::env::temp_dir().join(format!("markcraft-git-new-{}.config", std::process::id()));
+            std::fs::write(&config, "").unwrap();
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "git::tests::reads_a_new_repository"])
+                .env("MARKCRAFT_TEST_PLAIN_GIT", "1")
+                .env("GIT_CONFIG_GLOBAL", &config)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_file(&config);
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
         let dir = std::env::temp_dir().join(format!("markcraft-git-new-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -698,6 +715,8 @@ mod tests {
             Command::new(program().unwrap()).arg("-C").arg(&dir).args(args).stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap()
         };
         run(&["init", "-q", "-b", "main"]);
+        // Git for Windows usually turns line endings into CRLF; here files come back as committed.
+        run(&["config", "core.autocrlf", "false"]);
         std::fs::write(dir.join("a.md"), "one\ntwo\n").unwrap();
         run(&["add", "a.md"]);
         run(&["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "first"]);

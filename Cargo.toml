@@ -49,6 +49,13 @@ opt-level = 3
 strip = "debuginfo"
 lto = "thin"
 
+# `cargo test` only: optimized, since drawing equations is too slow to time
+# otherwise. The debug checks stay on so tests still catch overflows and bad states.
+[profile.test]
+opt-level = 2
+debug-assertions = true
+overflow-checks = true
+
 # Local PDF backend fixes include Windows-1252 encoding and lopdf compatibility.
 [patch.crates-io]
 genpdf = { path = "vendor/genpdf" }
