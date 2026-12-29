@@ -146,8 +146,9 @@ pub struct Settings {
     /// agents.json is there but can't be used: the usual agents are shown
     /// instead, and it's left as it is.
     pub unreadable: Option<PathBuf>,
-    /// The list came from the file, so a position in it means something.
-    from_file: bool,
+    /// The names of the file's list when this version first read it: earlier
+    /// versions' conversations know their agent only by its position in that.
+    earlier_order: Vec<String>,
     /// Why changes aren't saved, for the panel ("" = they are).
     pub trouble: String,
     /// The settings as they were last read from the file or written to it:
@@ -167,7 +168,7 @@ impl Default for Settings {
             width: 380.0,
             offered: vec![MTPLX.into()],
             unreadable: None,
-            from_file: false,
+            earlier_order: Vec::new(),
             trouble: String::new(),
             saved: Value::Null,
         };
@@ -237,10 +238,21 @@ impl Settings {
                 .collect();
             if !parsed.is_empty() {
                 s.agents = parsed;
-                s.from_file = true;
+                // Kept before anyone edits the list by hand: afterwards, a
+                // position could mean another agent.
+                let new_order = v.get(EARLIER_ORDER).is_none();
+                s.earlier_order = match v[EARLIER_ORDER].as_array() {
+                    Some(o) => o.iter().map(|n| n.as_str().unwrap_or("").to_string()).collect(),
+                    None if new_order => s.agents.iter().map(|a| a.name.clone()).collect(),
+                    None => Vec::new(),
+                };
+                if new_order {
+                    v[EARLIER_ORDER] = json!(s.earlier_order);
+                }
                 let offered = v.get("offered").and_then(Value::as_array);
                 s.offered = offered.map(|o| o.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
-                if !s.offered.iter().any(|o| o == MTPLX) {
+                let new_offer = !s.offered.iter().any(|o| o == MTPLX);
+                if new_offer {
                     s.offered.push(MTPLX.into());
                     // At the end: older conversations know their agent by its position.
                     let new = default_agents().into_iter().find(|a| a.name == MTPLX);
@@ -250,9 +262,13 @@ impl Settings {
                         }
                         s.agents.push(new);
                     }
-                    // Only this goes into the file, which is otherwise left as it is.
                     v["offered"] = json!(s.offered);
-                    let _ = crate::safe_write::write_if_changed(path, serde_json::to_string_pretty(&v).unwrap_or_default());
+                }
+                // Only this goes into the file, which is otherwise left as it is.
+                if new_offer || new_order {
+                    if let Err(e) = crate::safe_write::write_if_changed(path, serde_json::to_string_pretty(&v).unwrap_or_default()) {
+                        s.trouble = not_saved(path, &e);
+                    }
                 }
             }
         }
@@ -262,18 +278,19 @@ impl Settings {
     }
 
     /// The agent a conversation was with, from its saved position and name.
-    /// Otherwise the name it had ("" = not known), and the person has to choose:
+    /// Otherwise the name it had, if that's known, and the person has to choose:
     /// a guess could send text meant for this computer to a cloud service.
-    pub fn whose(&self, at: usize, name: Option<&str>) -> Result<usize, String> {
-        let there = self.agents.get(at);
+    pub fn whose(&self, at: usize, name: Option<&str>) -> Result<usize, Option<String>> {
+        // (An earlier version kept only the position.)
+        let name = name.or_else(|| self.earlier_order.get(at).map(String::as_str));
         let found = match name {
-            _ if self.unreadable.is_some() => None,
-            // Saved by an earlier version, which kept only the position.
-            None => there.filter(|_| self.from_file).map(|_| at),
-            Some(n) if there.is_some_and(|a| a.name == n) => Some(at),
-            Some(n) => only(self.agents.iter().map(|a| a.name.as_str()), n),
+            Some(n) if self.unreadable.is_none() => match self.agents.get(at) {
+                Some(a) if a.name == n => Some(at),
+                _ => only(self.agents.iter().map(|a| a.name.as_str()), n),
+            },
+            _ => None,
         };
-        found.ok_or_else(|| name.unwrap_or("").to_string())
+        found.ok_or_else(|| name.map(String::from))
     }
 
     /// The app picked a model itself. That's no change of the person's to save.
@@ -295,16 +312,17 @@ impl Settings {
     /// can't be understood is left alone.
     fn save_to(&mut self, p: &Path) {
         let now = self.json();
+        let mut missing = None;
         let file = match read_settings(p) {
-            Ok(None) => now.clone(),
+            Ok(None) => {
+                let mut new = now.clone();
+                new[EARLIER_ORDER] = json!(self.earlier_order);
+                new
+            }
             _ if self.unreadable.is_some() => return,
             Ok(Some(there)) => {
-                let new = with_changes(&there, &self.saved, &now);
-                if new == there {
-                    self.saved = now;
-                    self.trouble.clear();
-                    return;
-                }
+                let (new, gone) = with_changes(&there, &self.saved, &now);
+                missing = gone;
                 new
             }
             Err(why) => {
@@ -318,10 +336,17 @@ impl Settings {
         if let Some(d) = p.parent() {
             let _ = std::fs::create_dir_all(d);
         }
-        if crate::safe_write::write_if_changed(p, serde_json::to_string_pretty(&file).unwrap_or_default()).is_ok() {
-            self.saved = now;
-            self.unreadable = None;
-            self.trouble.clear();
+        // (Compared as settings: a file laid out by hand stays as it is.)
+        let same = matches!(read_settings(p), Ok(Some(there)) if there == file);
+        match if same { Ok(()) } else { crate::safe_write::write_if_changed(p, serde_json::to_string_pretty(&file).unwrap_or_default()) } {
+            Ok(()) => {
+                self.saved = now;
+                self.unreadable = None;
+                self.trouble = missing.map_or(String::new(), |name| {
+                    format!("What you changed for {name} isn't saved: the settings file no longer has it under that name. Restart MarkCraft to see the assistants in the file: {}", p.display())
+                });
+            }
+            Err(e) => self.trouble = not_saved(p, &e),
         }
     }
 
@@ -339,19 +364,17 @@ impl Settings {
     }
 }
 
+/// Where agents.json keeps [`Settings::earlier_order`].
+const EARLIER_ORDER: &str = "earlier_order";
+
+fn not_saved(p: &Path, e: &std::io::Error) -> String {
+    format!("MarkCraft can't save its assistant settings ({e}). The file: {}", p.display())
+}
+
 /// agents.json, if it's there and all of it can be used. Otherwise why not: one
 /// entry left out would move the others up, and be gone with the next save.
 fn read_settings(p: &Path) -> Result<Option<Value>, String> {
-    let text = match std::fs::read_to_string(p) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => return Err("it isn't plain text".into()),
-        Err(e) => return Err(format!("it can't be read ({e})")),
-    };
-    let v: Value = serde_json::from_str(&text).map_err(|e| format!("it has a mistake at line {}, column {}", e.line(), e.column()))?;
-    if !v.is_object() {
-        return Err("it isn't a list of settings in { }".into());
-    }
+    let Some(v) = read_json(p)? else { return Ok(None) };
     let list = |k: &str| match v.get(k) {
         None => Ok(&[][..]),
         Some(Value::Array(a)) => Ok(&a[..]),
@@ -366,6 +389,21 @@ fn read_settings(p: &Path) -> Result<Option<Value>, String> {
     Ok(Some(v))
 }
 
+/// A settings file's `{ }`, if it's there. Otherwise why it can't be used.
+pub fn read_json(p: &Path) -> Result<Option<Value>, String> {
+    let text = match std::fs::read_to_string(p) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => return Err("it isn't plain text".into()),
+        Err(e) => return Err(format!("it can't be read ({e})")),
+    };
+    let v: Value = serde_json::from_str(&text).map_err(|e| format!("it has a mistake at line {}, column {}", e.line(), e.column()))?;
+    if !v.is_object() {
+        return Err("it isn't a list of settings in { }".into());
+    }
+    Ok(Some(v))
+}
+
 /// Where `name` is in `names`, if it's there once.
 fn only<'a>(names: impl Iterator<Item = &'a str>, name: &str) -> Option<usize> {
     let mut at = names.enumerate().filter(|(_, n)| *n == name).map(|(k, _)| k);
@@ -373,8 +411,9 @@ fn only<'a>(names: impl Iterator<Item = &'a str>, name: &str) -> Option<usize> {
 }
 
 /// The settings file `there` with what changed from `was` to `now`. The rest of
-/// it stays, also what MarkCraft doesn't know.
-fn with_changes(there: &Value, was: &Value, now: &Value) -> Value {
+/// it stays, also what MarkCraft doesn't know. And the name of a changed agent
+/// that isn't there any more.
+fn with_changes(there: &Value, was: &Value, now: &Value) -> (Value, Option<String>) {
     fn names(v: &Value) -> Vec<&str> {
         v["agents"].as_array().map(|l| l.iter().map(|a| a["name"].as_str().unwrap_or("")).collect()).unwrap_or_default()
     }
@@ -389,6 +428,9 @@ fn with_changes(there: &Value, was: &Value, now: &Value) -> Value {
     if whole && now["agents"] != was["agents"] {
         new["agents"] = now["agents"].clone();
         new["offered"] = now["offered"].clone();
+        if names(there).is_empty() {
+            new[EARLIER_ORDER] = json!([]); // no position was one in this list
+        }
     }
     // Agents may have been added, moved or taken out in the file: one that's no
     // longer there (or not clearly the same) doesn't come back.
@@ -397,10 +439,14 @@ fn with_changes(there: &Value, was: &Value, now: &Value) -> Value {
         true => Some(k),
         false => only(mine.iter().copied(), mine[k]).and_then(|_| only(names(&file).into_iter(), mine[k])),
     };
+    let mut missing = None;
     for k in 0..mine.len() {
         for f in ["command", "args", "url", "model"] {
-            if let Some(at) = place(k).filter(|_| names(was) == mine && now["agents"][k][f] != was["agents"][k][f]) {
-                new["agents"][at][f] = now["agents"][k][f].clone();
+            if names(was) == mine && now["agents"][k][f] != was["agents"][k][f] {
+                match place(k) {
+                    Some(at) => new["agents"][at][f] = now["agents"][k][f].clone(),
+                    None => missing = Some(mine[k].to_string()),
+                }
             }
         }
     }
@@ -409,7 +455,7 @@ fn with_changes(there: &Value, was: &Value, now: &Value) -> Value {
             new["selected"] = json!(at);
         }
     }
-    new
+    (new, missing)
 }
 
 fn agent_json(a: &AgentDef) -> Value {
@@ -1503,6 +1549,7 @@ mod tests {
         let mut file: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
         assert_eq!(file["agents"].as_array_mut().unwrap().pop().unwrap()["name"], "MTPLX");
         assert_eq!(file.as_object_mut().unwrap().remove("offered"), Some(json!(["MTPLX"])));
+        assert_eq!(file.as_object_mut().unwrap().remove("earlier_order"), Some(json!(["Mine", "Claude Code", "oMLX"])));
         assert_eq!(file, old);
         assert_eq!(names(&Settings::load_from(&p)), ["Mine", "Claude Code", "oMLX", "MTPLX"]);
 
@@ -1645,6 +1692,29 @@ mod tests {
         b.width = 450.0;
         b.save_to(&p);
         assert_eq!(Settings::load_from(&p).width, 450.0);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn a_change_that_isnt_stored_is_said() {
+        let p = settings_file("not-stored", r#"{"agents":[{"name":"My box","kind":"local","url":"http://10.0.0.5:9/v1"},{"name":"oMLX","kind":"local"}]}"#);
+        let mut s = Settings::load_from(&p);
+        crate::lock_file(&p, true);
+        s.auto_edits = true;
+        s.save_to(&p);
+        let said = s.trouble.clone();
+        crate::lock_file(&p, false);
+        assert!(said.contains("can't save") && said.contains(&*p.to_string_lossy()), "{said}");
+        s.save_to(&p);
+        assert_eq!(s.trouble, "");
+        assert!(Settings::load_from(&p).auto_edits);
+        // Renamed by hand meanwhile.
+        let by_hand = std::fs::read_to_string(&p).unwrap().replace("My box", "My other box");
+        std::fs::write(&p, &by_hand).unwrap();
+        s.agents[0].url = "http://10.0.0.6:9/v1".into();
+        s.save_to(&p);
+        assert!(s.trouble.contains("My box") && s.trouble.contains("Restart"), "{}", s.trouble);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), by_hand);
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 

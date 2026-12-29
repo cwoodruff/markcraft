@@ -129,7 +129,13 @@
     {
       "name": "assistant settings file that can't be used",
       "group": "assistant",
-      "value": "left as it is; the panel names it, and earlier conversations wait for a choice of assistant",
+      "value": "left as it is; the panel names it, and earlier conversations wait for a choice of assistant or the repair",
+      "estimated": true
+    },
+    {
+      "name": "assistant conversations file that can't be used",
+      "group": "assistant",
+      "value": "left as it is; the panel names it, and conversations aren't saved until it's moved away or repaired",
       "estimated": true
     },
     {

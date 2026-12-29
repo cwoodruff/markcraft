@@ -118,8 +118,11 @@ The newest release is always on the
 - Assistant: the settings file `agents.json` can be edited by hand, also while
   MarkCraft runs: your edits are kept, and show after a restart. If MarkCraft
   can't use the file, it leaves it as it is, and the panel names the file and
-  says what's wrong. If a conversation's assistant can't be found, nothing is
-  sent until you choose one.
+  says what's wrong. A change of yours that can't be saved is said there too. If
+  a conversation's assistant can't be found, nothing is sent until you choose
+  one; that includes conversations from earlier versions.
+- Assistant: a damaged file with your conversations (`agent-sessions.json`) is
+  left as it is too, and the panel says so.
 
 ### 1.2.6
 - Assistant: closing or quitting MarkCraft now says so when the assistant has
