@@ -79,8 +79,8 @@ jobs:
       #   MACOS_CERT_P12       your "Developer ID Application" certificate (.p12), base64-encoded
       #   MACOS_CERT_PASSWORD  the password you gave the .p12 when exporting it
       #   APPLE_ID, APPLE_TEAM_ID, APPLE_APP_PASSWORD   for notarization
-      # Without MACOS_CERT_P12 the installer is built unsigned (first-open
-      # warning). With it, all five are needed: the build stops if one is missing.
+      # With none of them the installer is built unsigned (first-open warning).
+      # With only some, the build stops and names the missing ones.
       - name: Load signing certificate (optional)
         env:
           MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
@@ -89,12 +89,12 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: |
+          # Stops here, before the build, if only some of the five are set...
+          bash packaging/macos/build-dmg.sh --check-secrets
           if [ -z "$MACOS_CERT_P12" ]; then
-            echo "No MACOS_CERT_P12 secret: building without a Developer ID."
+            echo "No signing secrets: building without a Developer ID."
             exit 0
           fi
-          # Stops here, before the build, if one of the five is missing...
-          bash packaging/macos/build-dmg.sh --check-signing --secrets
           KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
           KEYCHAIN_PASSWORD="$(uuidgen)"
           security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
