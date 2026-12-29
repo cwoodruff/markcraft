@@ -3,9 +3,9 @@
 # "Apple could not verify…" / "unidentified developer" warning.
 #
 # Use it on your own Macs when MarkCraft isn't signed with an Apple Developer
-# ID. It removes the "downloaded from the internet" mark (quarantine) that macOS
-# puts on files copied by browser, AirDrop, Mail or Messages. It changes
-# nothing else.
+# ID (1.2.6 isn't), and again for each new version you download. It removes the
+# "downloaded from the internet" mark (quarantine) that macOS puts on files
+# copied by browser, AirDrop, Mail or Messages. It changes nothing else.
 #
 #   bash trust-on-this-mac.sh                       # /Applications/MarkCraft.app
 #   bash trust-on-this-mac.sh ~/Downloads/MarkCraft-1.2.6-macOS.dmg

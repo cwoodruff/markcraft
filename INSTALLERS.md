@@ -25,7 +25,7 @@ also build them yourself: the Mac one on a Mac (part 1 below; it ends up in the
 2. Double-click the `.dmg`. A window opens showing MarkCraft and your
    Applications folder.
 3. Drag **MarkCraft** onto **Applications**. You can then eject the disk image.
-4. Open MarkCraft from Applications or Launchpad.
+4. Open MarkCraft from Applications.
 
 **The first time you open each new version**, macOS may say *"Apple could not
 verify MarkCraft is free of malware"*. See **5. The first-open warning** below
@@ -35,9 +35,14 @@ this version opens normally.
 
 ### Make a new Mac installer yourself (after changes)
 
+You need Rust 1.95 or later (from https://rustup.rs). For an installer that works
+on both kinds of Mac, run this once first:
+`rustup target add aarch64-apple-darwin x86_64-apple-darwin`. Without the Intel
+part (`x86_64`) it's only for Apple Silicon.
+
 1. Open **Terminal** (in Applications → Utilities).
-2. Type `cd ` (with a space), drag the `app` folder onto the Terminal window,
-   and press Return.
+2. Type `cd ` (with a space), drag the `markcraft` folder onto the Terminal
+   window, and press Return.
 3. Paste this and press Return:
 
    ```
@@ -56,8 +61,8 @@ You do this once; after that, new installers are one click away.
 
 1. Make a free account at **github.com**.
 2. Install **GitHub Desktop** from **desktop.github.com** and sign in.
-3. In GitHub Desktop choose **File → Add Local Repository…**, pick the `app`
-   folder, and when it says it isn't a repository yet click
+3. In GitHub Desktop choose **File → Add Local Repository…**, pick the
+   `markcraft` folder, and if it says it isn't a repository yet click
    **create a repository**, then **Create Repository**.
 4. Click **Publish repository**. Leave **Keep this code private** ticked if
    you don't want others to see it, and click **Publish**.
@@ -70,8 +75,8 @@ You do this once; after that, new installers are one click away.
 3. Click **Build installers** on the left, then **Run workflow** →
    **Run workflow**.
 4. Wait until every job has a green tick. GitHub runs MarkCraft's tests first,
-   then builds the installers, which takes about 15 minutes more. Click the run
-   and scroll to **Artifacts** at the bottom:
+   then builds the installers, which takes about half an hour more. Click the
+   run and scroll to **Artifacts** at the bottom:
    - **MarkCraft-Windows**: the Windows setup program
    - **MarkCraft-Linux**: the `.deb` and the `.tar.gz`
    - **MarkCraft-macOS**: the same kind of `.dmg` as in part 1
@@ -79,8 +84,8 @@ You do this once; after that, new installers are one click away.
    Each one downloads as a `.zip`; double-click it to get the installer out.
 
 > Private repositories get 2,000 free build minutes a month. One full build
-> uses about 150 of them, because Mac minutes count ten times. The tests use
-> more on top, and they also run each time you send changes to GitHub.
+> uses about 250 to 350 of them, because Mac minutes count about ten times. The
+> tests use more on top, and they also run each time you send changes to GitHub.
 
 ### Install on Windows
 
@@ -142,33 +147,36 @@ What that does, and the manual way, on each system:
 
 ## 4. Making a new version
 
-1. In `Cargo.toml` change `version = "1.0.0"` to the new number, e.g. `"1.1.0"`. Everything else (the About box, every installer and its file name) picks it up from there.
-2. Send the changes to GitHub. Open **Terminal** and paste:
+1. In `Cargo.toml` change `version = "1.2.6"` to the new number, e.g. `"1.2.7"`. The About box, every installer and its file name pick it up from there. Then run `cargo check` once in the same folder: it puts the new number in `Cargo.lock` too. Without that the tests on GitHub stop.
+2. Send the changes to GitHub. With the `main` branch checked out, open
+   **Terminal** and paste:
 
    ```
-   bash "/Users/cwoodruff/Documents/Craft Anything/typora/app/tools/update-github.sh"
+   bash ~/Git/markcraft/tools/update-github.sh
    ```
 
-   It copies the latest code into `~/Git/markcraft`, saves it as a commit and
-   pushes it. Add a description in quotes at the end if you like, e.g.
+   It saves everything you changed in `~/Git/markcraft` as a commit and pushes
+   it. (Run from a copy of the code elsewhere, it copies that there first.) Add a
+   description in quotes at the end if you like, e.g.
    `… update-github.sh "Added Save All"`.
 3. To publish the installers for the new version on a download page, run it
    with `--release` at the end:
 
    ```
-   bash "/Users/cwoodruff/Documents/Craft Anything/typora/app/tools/update-github.sh" --release
+   bash ~/Git/markcraft/tools/update-github.sh --release
    ```
 
    GitHub first runs MarkCraft's tests on Mac, Windows and Linux. If they all
    pass, it builds the installers and attaches them to a Release named after
-   the version (e.g. `v1.1.0`), about 15 minutes after the tests finish.
+   the version (e.g. `v1.2.7`), about half an hour after the tests finish.
    (Or run **Build installers** by hand, as in part 2.)
 
    On each system the test that times 20 equations runs by itself, after all the
    others: beside them it would measure how busy the machine is, not the math.
    It must pass too, with one exception: for 1.2.6, on Windows and Linux, it only
-   leaves a warning on the run when it's too slow. (`cargo test` on your own
-   computer runs everything together.)
+   leaves a warning on the run when it's too slow. From the next version number
+   on it has to pass on all three. (`cargo test` on your own computer runs
+   everything together.)
 
    **If a test fails, nothing is built or published**, apart from that exception.
    Open the **Actions** tab and click the run with the red cross to see which test
@@ -180,7 +188,8 @@ What that does, and the manual way, on each system:
 
 macOS shows this for any app that isn't **signed with an Apple Developer ID and
 notarized** (checked by Apple). MarkCraft isn't malware; macOS just can't tell
-who made it. There are two ways to stop the warning.
+who made it. The installers on the Releases page, 1.2.6 included, aren't signed
+this way. There are two ways to stop the warning.
 
 ### Option A — for everyone, permanently: sign and notarize (needs Apple membership)
 
@@ -255,7 +264,8 @@ yourself with `build-dmg.sh` on a Mac never gets the warning on that Mac.)
 
 ## Good to know
 
-- **Settings** (your open folder, theme, title style) are kept per computer in:
+- **Settings** (your open folder, theme, title style), recovery drafts and
+  assistant sessions are kept per computer in:
   Mac `~/Library/Application Support/MarkCraft`, Windows
   `%APPDATA%\MarkCraft`, Linux `~/.config/markcraft`.
 - **PDF export** uses the computer's Arial and Courier New fonts. Windows has

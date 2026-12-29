@@ -2,8 +2,6 @@
 
 **An AI-enhanced Markdown editor that formats as you write.**
 
-![MarkCraft 1.2.3: an equation typeset in the page, Find highlighting every match, and line numbers in a code block](marketing/markcraft-1.2.3-featured.png)
-
 MarkCraft is a calm, fast Markdown editor for Mac, Windows and Linux. You write
 in a clean formatted view where headings, lists, tables and code blocks look
 finished as you type, and the Markdown underneath stays plain text you own. When
@@ -15,7 +13,8 @@ previews, tables wrap neatly however wide they are, Mermaid diagrams (C4
 included) draw right in the page, and you can export to PDF, Word and HTML or
 print. An optional AI assistant sits beside your document and works with the
 agents you already use (Claude Code, GitHub Copilot, and local models in Ollama
-or oMLX), and it asks before it changes anything.
+or oMLX). Unless you turn on automatic edits, each change waits for your Accept
+or Reject.
 
 MarkCraft is written in Rust with [eframe/egui](https://github.com/emilk/egui).
 It's free and needs no account; the app never stores an AI key.
@@ -61,7 +60,8 @@ including the "Open Anyway" step macOS asks for with each new version.
 - **Git built in.** When the open folder is a git repository, the title bar
   shows the branch, changed files are marked in the sidebar, Compare with Last
   Commit shows what you've changed, and the Changes tab commits the files you
-  tick, pulls, pushes and discards (after asking). File History shows and
+  tick, pulls, pushes and discards (after asking; new files go to the Trash on
+  the Mac, but are deleted for good on Windows and Linux). File History shows and
   restores older versions, the branch menu switches or creates branches, and you
   can turn a folder into a repository or clone one from GitHub. The assistant can
   write the commit message for you.
@@ -74,25 +74,30 @@ including the "Open Anyway" step macOS asks for with each new version.
 - **Pictures** by drag-and-drop or paste (screenshots too): they're copied into a
   "<name>.assets" folder beside the document and linked for you.
 - **Auto Save and drafts.** File ▸ Auto Save saves as you go; unsaved work is
-  kept as drafts you can recover after a crash. A save that's interrupted leaves
-  the old file whole (with a few exceptions, see 1.2.4 below).
+  kept as drafts you can recover after a crash. A save or export that's
+  interrupted leaves the old file whole (with a few exceptions, see 1.2.4 and
+  1.2.6 below).
 - **Math.** `$E=mc^2$` and `$$` blocks are typeset by MathJax, the engine
   Typora uses, right in the page and in every export.
 - **Tables of contents** (`[toc]`), YAML front matter, and optional line
   numbers in code blocks.
-- **Capitalize Title** in APA, AP, Chicago, MLA, AMA, Bluebook or New York Times style.
+- **Capitalize Title** in APA, AP, Chicago, MLA, AMA, Bluebook or New York Times
+  style, or in sentence case (Wikipedia).
 - **Focus and typewriter modes**, System, Light, Paper and Dark app themes, and
   separate editor themes for the formatted and source views (nine built in, or
   your own as a small .json file).
 - **Export and print.** PDF, Word (.docx), HTML, EPUB, LaTeX, RTF and image
-  export, with diagrams included; File ▸ Print uses the system print dialog.
+  export, with diagrams included. File ▸ Print uses the system print dialog on
+  the Mac; on Windows and Linux it opens the pages in your PDF viewer, to print
+  from there.
 - **AI assistant (optional).** A panel on the right (⌘J) for Claude Code and
   GitHub Copilot (through the Agent Client Protocol) and local models in Ollama
   and oMLX. Send it your selection, the current section or the whole document.
   Two switches decide how much it can do alone, both off at first:
   *auto-accept document edits* (otherwise each change is a before-and-after card
-  with Accept and Reject) and *auto-accept commands*. Keep several sessions, name
-  them, and pick up where you left off.
+  with Accept and Reject) and *auto-accept commands*. If a change is already in
+  your file and still waits when you close MarkCraft, it asks which version to
+  keep. Keep several sessions, name them, and pick up where you left off.
 
 ## Releases
 
@@ -136,8 +141,9 @@ Known issues:
 - On Windows, signing out, restarting or shutting down with unsaved text closes
   MarkCraft without asking and without saving, also with Auto Save on. Your text
   is kept in the recovery drafts and offered at the next start, now with what
-  you typed in the last few seconds too. A few limits are left, so it's still
-  safest to save before you sign out:
+  you typed in the last few seconds too. We tried this with the messages Windows
+  sends, not with a real sign-out. A few limits are left, so it's still safest to
+  save before you sign out:
   - If Windows ends MarkCraft while your last keys are still coming in, the
     recovered text can be slightly off there. What you did last with Backspace,
     Delete, Tab or a shortcut such as Paste can be missing, and letters typed
@@ -187,6 +193,8 @@ Known issues:
 - On Windows, Git's own window can still open for a moment when you commit, pull,
   push, clone, discard changes or switch branches, because Git may ask for a
   password there. Wait until it's gone before you type.
+- On Windows and Linux, **Discard** deletes new files for good, although its
+  question says they go to the Trash. Only the Mac moves them there.
 
 ### 1.2.5
 - Windows: closing MarkCraft while it's minimized, with unsaved text to ask
@@ -356,7 +364,8 @@ Known issues:
   (⌥⌘D) shows the document's changes as a before-and-after.
 - Git, everyday actions: a Changes tab in the sidebar lists changed files with
   tick boxes, then Commit (with ✨ Write Message, where the assistant drafts the
-  message), Pull, Push and Discard (always asks first; new files go to the Trash).
+  message), Pull, Push and Discard (always asks first; new files go to the Trash
+  on the Mac, but are deleted for good on Windows and Linux).
 - Git, history and branches: File History (⌥⌘H) lists a document's commits, shows
   any older version or what changed since, and restores it (after asking; undo
   with ⌘Z). The Changes tab's branch menu switches branches or makes a new one,
@@ -394,8 +403,8 @@ Known issues:
   default; edits otherwise wait as before-and-after cards with Accept and Reject.
 - Assistant sessions: start new ones, switch between them, rename and delete
   them; they're kept between launches.
-- Printing with File ▸ Print (⌘P) through the system print dialog, on the paper
-  your printer uses.
+- Printing with File ▸ Print (⌘P): on the Mac through the system print dialog, on
+  the paper your printer uses; on Windows and Linux from your PDF viewer.
 - Tables now span the page with shaded alternate rows and roomier cells.
 - Diagrams follow the theme (a dark diagram theme in the Dark theme) and use
   cleaner spacing.
@@ -433,6 +442,9 @@ You need Rust 1.95 or later (from https://rustup.rs). Then, in this folder:
 cargo run --release
 ```
 
+On Linux, first install the packages listed under "System libraries" in
+`.github/workflows/test.yml`.
+
 `cargo test` runs the self-checks. To build the installers yourself, see
 [INSTALLERS.md](INSTALLERS.md).
 
@@ -451,7 +463,7 @@ signs itself in; MarkCraft never sees a key.
 | `src/diagram.rs` | Mermaid diagrams (C4 too), drawn with the merman library |
 | `src/agent.rs`, `src/agent_panel.rs` | The AI assistant panel: Claude Code and Copilot over ACP, Ollama and oMLX over their local servers |
 | `src/git.rs` | Git: branch, changed files, a file's history and older versions, commit, pull, push, discard, branches, init and clone |
-| `src/print.rs` | File ▸ Print through the system print dialog |
+| `src/print.rs` | File ▸ Print: the system print dialog on the Mac, the PDF viewer on Windows and Linux |
 | `src/edit.rs` | Text changes behind the Paragraph and Format menus |
 | `src/menu.rs` | The commands and the native macOS menu bar |
 | `src/find.rs`, `src/extras.rs` | Find and Replace, folder search, Open Quickly, Open Recent, Auto Save and drafts, pictures by drop or paste |
@@ -463,7 +475,7 @@ signs itself in; MarkCraft never sees a key.
 | `src/math.rs`, `vendor/mathjax` | Math, typeset by MathJax 4 running in the Boa JavaScript engine |
 | `src/files.rs` | The sidebar's folder / article list |
 | `src/paste.rs` | Paste that keeps formatting (HTML / rich text to Markdown) |
-| `src/titlecase.rs` | Capitalize Title in APA, AP, Chicago, MLA, AMA, Bluebook, NYT |
+| `src/titlecase.rs` | Capitalize Title in APA, AP, Chicago, MLA, AMA, Bluebook, NYT and sentence case |
 | `src/docmodel.rs`, `src/pdf_export.rs`, `src/docx_export.rs`, `src/export.rs`, `src/export_more.rs` | Export to PDF, Word, HTML, EPUB, LaTeX, RTF and PNG |
 | `src/instance.rs` | One MarkCraft at a time on Windows and Linux: files opened while it runs join its window |
 | `src/macos_open.rs`, `src/default_app.rs` | Opening files from Finder; "Make MarkCraft the Default for Markdown" |
@@ -472,6 +484,7 @@ signs itself in; MarkCraft never sees a key.
 | `assets/` | The app icon in every size (`cargo run --example make_icon` redraws it) |
 | `marketing/` | Release images, e.g. the 1200 × 630 featured image (`cargo run --release --example feature_image -- SCREENSHOT.png OUT.png "Headline" "Subtitle" "Footer" "Tagline"` makes one from a `--screenshot` picture) |
 | `packaging/` | Mac, Windows and Linux installer files |
+| `.github/workflows/test.yml`, `.github/workflows/installers.yml` | The tests on macOS, Windows and Linux, and the installers and release built once they pass |
 | `tools/copy-source.sh` | Copies this source code to another folder |
 | `tools/update-github.sh` | Copies it to `~/Git/markcraft`, commits and pushes to GitHub (`--release` also publishes installers) |
 | `tools/trust-on-this-mac.sh` | Stops the first-open warning on your own Macs (see INSTALLERS.md section 5) |
