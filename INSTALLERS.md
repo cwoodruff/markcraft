@@ -223,9 +223,9 @@ and variables → Actions → New repository secret**):
 | `APPLE_TEAM_ID` | Your Team ID |
 | `APPLE_APP_PASSWORD` | The app-specific password from step 3 |
 
-Add all five. Without `MACOS_CERT_P12`, GitHub builds the installer unsigned.
-With it, the build stops if another one is missing or the certificate isn't a
-**Developer ID Application** one, and its log says which.
+Add all five. With none of them, GitHub builds the installer unsigned. With
+only some, the build stops and its log names the missing ones. It also stops if
+the certificate isn't a **Developer ID Application** one.
 
 ### Option B — just your own Macs, free: trust it on each Mac
 

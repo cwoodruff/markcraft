@@ -83,6 +83,16 @@ impl Keys {
     }
 }
 
+#[cfg(test)]
+thread_local!(static BOXES: Cell<Option<usize>> = const { Cell::new(None) });
+
+/// From now on this test's boxes are only counted, and answer Cancel. How
+/// many there were since the last call.
+#[cfg(test)]
+pub fn count_boxes() -> usize {
+    BOXES.replace(Some(0)).unwrap_or(0)
+}
+
 pub trait ShowBox {
     /// Shows the box and waits for the answer.
     fn show_box(self) -> rfd::MessageDialogResult;
@@ -90,6 +100,11 @@ pub trait ShowBox {
 
 impl ShowBox for rfd::MessageDialog {
     fn show_box(self) -> rfd::MessageDialogResult {
+        #[cfg(test)]
+        if let Some(n) = BOXES.get() {
+            BOXES.set(Some(n + 1));
+            return rfd::MessageDialogResult::Cancel;
+        }
         #[cfg(windows)]
         return win::show(self);
         #[cfg(not(windows))]
@@ -140,9 +155,20 @@ mod win {
     const SW_SHOWNOACTIVATE: i32 = 4;
     const SW_SHOWMINNOACTIVE: i32 = 7;
     const RDW_INTERNALPAINT: u32 = 2;
+    const WPF_RESTORETOMAXIMIZED: u32 = 2;
     const GWLP_WNDPROC: i32 = -4;
     const GA_ROOT: u32 = 2;
     const WH_GETMESSAGE: i32 = 3;
+
+    #[repr(C)]
+    struct Placement {
+        length: u32,
+        flags: u32,
+        show: u32,
+        min: [i32; 2],
+        max: [i32; 2],
+        normal: [i32; 4],
+    }
 
     #[link(name = "user32")]
     unsafe extern "system" {
@@ -152,12 +178,14 @@ mod win {
         fn DispatchMessageW(msg: *const Msg) -> isize;
         fn GetAncestor(hwnd: Hwnd, what: u32) -> Hwnd;
         fn GetClassNameW(hwnd: Hwnd, name: *mut u16, len: i32) -> i32;
+        fn GetWindowPlacement(hwnd: Hwnd, placement: *mut Placement) -> i32;
         fn IsIconic(hwnd: Hwnd) -> i32;
         fn IsWindowVisible(hwnd: Hwnd) -> i32;
         fn PeekMessageW(msg: *mut Msg, hwnd: Hwnd, first: u32, last: u32, how: u32) -> i32;
         fn PostQuitMessage(code: i32);
         fn RedrawWindow(hwnd: Hwnd, rect: *const c_void, region: *mut c_void, how: u32) -> i32;
         fn SetWindowLongPtrW(hwnd: Hwnd, what: i32, value: isize) -> isize;
+        fn SetWindowPlacement(hwnd: Hwnd, placement: *const Placement) -> i32;
         fn SetWindowsHookExW(what: i32, hook: unsafe extern "system" fn(i32, usize, isize) -> isize, module: *mut c_void, thread: u32) -> *mut c_void;
         fn ShowWindow(hwnd: Hwnd, how: i32) -> i32;
         fn TranslateMessage(msg: *const Msg) -> i32;
@@ -287,9 +315,16 @@ mod win {
             frames();
             // A minimized window takes nothing in.
             if WAITING.get() && IsIconic(hwnd) != 0 {
+                let mut before: Placement = std::mem::zeroed();
+                before.length = size_of::<Placement>() as u32;
+                let known = GetWindowPlacement(hwnd, &mut before) != 0;
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                 frames();
                 ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+                // That forgets that it was maximized before.
+                if known && before.flags & WPF_RESTORETOMAXIMIZED != 0 {
+                    SetWindowPlacement(hwnd, &before);
+                }
             }
         }
         TAKING_IN.set(false);

@@ -9,34 +9,37 @@ VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
 mkdir -p dist
 
 # GitHub's build passes on its signing secrets (see INSTALLERS.md, section 5).
-# With a certificate there, a build that couldn't be signed and notarized stops
-# here, before anything is built. It names what's missing, never a value.
-# Without one, nothing is asked for.
+# With all five, the build is signed and notarized. With none, nothing is asked
+# for. With only some, it stops here, before anything is built, and names what's
+# missing, never a value.
 developer_id() {
     security find-identity -v -p codesigning 2>/dev/null \
         | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -1
 }
-check_signing() {
-    [ -n "${MACOS_CERT_P12:-}" ] || return 0
-    local name missing=""
-    for name in MACOS_CERT_PASSWORD APPLE_ID APPLE_TEAM_ID APPLE_APP_PASSWORD; do
-        [ -n "${!name:-}" ] || missing="$missing $name"
+check_secrets() {
+    local name missing="" set=0
+    for name in MACOS_CERT_P12 MACOS_CERT_PASSWORD APPLE_ID APPLE_TEAM_ID APPLE_APP_PASSWORD; do
+        if [ -n "${!name:-}" ]; then set=$((set + 1)); else missing="$missing $name"; fi
     done
-    if [ -n "$missing" ]; then
-        echo "Can't sign: MACOS_CERT_P12 is set, but these secrets are missing:$missing (see INSTALLERS.md, section 5)" >&2
+    if [ "$set" -gt 0 ] && [ -n "$missing" ]; then
+        echo "Can't sign: only some of the five signing secrets are set. Missing:$missing (see INSTALLERS.md, section 5)" >&2
         return 1
     fi
-    # (Without the certificate loaded, only the secrets are looked at.)
-    [ "${1:-}" != --secrets ] || return 0
+}
+check_signing() {
+    # Not in `check_secrets`: GitHub's build step has no certificate (it's
+    # loaded already), and a build on your own Mac may have only some of these.
+    [ -n "${MACOS_CERT_P12:-}" ] || return 0
+    check_secrets || return 1
     if [ -z "$(developer_id)" ]; then
         echo "Can't sign: MACOS_CERT_P12 is set, but it has no usable \"Developer ID Application\" certificate (see INSTALLERS.md, section 5)" >&2
         return 1
     fi
 }
-if [ "${1:-}" = --check-signing ]; then
-    check_signing "${2:-}"
-    exit
-fi
+case "${1:-}" in
+    --check-secrets) check_secrets; exit ;;
+    --check-signing) check_signing; exit ;;
+esac
 check_signing
 
 echo "==> Building for Apple Silicon"
