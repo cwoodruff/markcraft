@@ -3269,13 +3269,16 @@ mod tests {
                 take_out(agents, "My box");
                 for _ in 0..2 {
                     let mut app = started();
-                    assert_eq!(with(&app.agent), ["My box", "Claude Code"], "locked: {locked}");
+                    // (The names are in the conversations' file only if the
+                    // settings file couldn't be written.)
+                    let (want, name) = if locked { (["My box", "Claude Code"], "My box".into()) } else { (["no assistant chosen"; 2], serde_json::Value::Null) };
+                    assert_eq!(with(&app.agent), want, "locked: {locked}");
                     assert!(app.agent.lost.is_some());
                     app.agent_say(&egui::Context::default(), "for my own computer");
                     assert!(app.agent.conn.is_none() && !app.agent.busy, "it doesn't go to Claude Code");
                     app.agent.save_sessions();
                     let saved = read_value(sessions);
-                    assert_eq!((&saved["sessions"][0]["agent"], &saved["sessions"][0]["agent_name"]), (&0.into(), &"My box".into()));
+                    assert_eq!((&saved["sessions"][0]["agent"], &saved["sessions"][0]["agent_name"]), (&0.into(), &name));
                 }
                 // Once the person chooses, that's what is saved.
                 let mut p = Panel::default();
@@ -3284,6 +3287,37 @@ mod tests {
                 assert_eq!(with(&Panel::default())[0], "Claude Code");
                 assert!(Panel::default().lost.is_none());
             }
+        });
+    }
+
+    #[test]
+    fn a_position_saved_after_going_back_to_an_earlier_version_isnt_taken_for_another_assistant() {
+        in_own_home("a_position_saved_after_going_back_to_an_earlier_version_isnt_taken_for_another_assistant", |agents, sessions| {
+            let list = r#"{"agents":[{"name":"Claude Code","command":"markcraft-no-such-program"},{"name":"GitHub Copilot","command":"markcraft-no-such-program"},{"name":"Ollama","kind":"local","url":"http://127.0.0.1:9/v1"},{"name":"oMLX","kind":"local","url":"http://127.0.0.1:9/v1"}]}"#;
+            let talk = |at: usize| format!(r#"{{"active":0,"sessions":[{{"name":"A","agent":{at},"items":[{{"role":"user","text":"hi"}}]}}]}}"#);
+            std::fs::write(agents, list).unwrap();
+            std::fs::write(sessions, talk(2)).unwrap();
+            assert_eq!(with(&Panel::default()), ["Ollama"]);
+            // The list is edited, and 1.2.6 saves the conversation with Ollama
+            // by its position in the list as it is now.
+            take_out(agents, "Claude Code");
+            std::fs::write(sessions, talk(1)).unwrap();
+            for _ in 0..2 {
+                let mut app = started();
+                assert_eq!(app.agent.settings.agents[1].name, "Ollama");
+                assert_eq!(with(&app.agent), ["no assistant chosen"]);
+                app.agent_say(&egui::Context::default(), "for my own computer");
+                assert!(app.agent.conn.is_none() && !app.agent.busy, "it doesn't go to GitHub Copilot");
+                app.agent.save_sessions();
+                let saved = read_value(sessions);
+                assert_eq!((&saved["sessions"][0]["agent"], &saved["sessions"][0]["agent_name"]), (&1.into(), &serde_json::Value::Null));
+            }
+            // Asked once: what the person chooses is kept.
+            let mut p = Panel::default();
+            p.choose(1);
+            p.save_sessions();
+            let p = Panel::default();
+            assert!(p.lost.is_none() && with(&p) == ["Ollama"]);
         });
     }
 
@@ -3387,13 +3421,13 @@ mod tests {
                 p.save_sessions();
                 assert_eq!(read_value(sessions)["sessions"].as_array().unwrap().len(), 1);
             }
-            // Repaired after the list was edited, each still has its own.
+            // Repaired after the list was edited, each waits for a choice.
             std::fs::write(agents, LIST_126).unwrap();
             std::fs::write(sessions, "{").unwrap();
             drop(Panel::default());
             take_out(agents, "My box");
             std::fs::write(sessions, TALKS_126).unwrap();
-            assert_eq!(with(&Panel::default()), ["My box", "Claude Code"]);
+            assert_eq!(with(&Panel::default()), ["no assistant chosen"; 2]);
         });
     }
 
@@ -3415,11 +3449,11 @@ mod tests {
             let before = std::fs::read(sessions).unwrap();
             drop(Panel::default());
             assert_eq!(std::fs::read(sessions).unwrap(), before);
-            // The early window knows only positions. They mean the same as before.
+            // The early window knows only positions. The list was edited since.
             early.save_sessions();
             take_out(agents, "My box");
             let p = Panel::default();
-            assert_eq!(with(&p), ["My box", "Claude Code"]);
+            assert_eq!(with(&p), ["no assistant chosen"; 2]);
             assert!(p.lost.is_some());
         });
     }

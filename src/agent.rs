@@ -281,8 +281,11 @@ impl Settings {
     /// Otherwise the name it had, if that's known, and the person has to choose:
     /// a guess could send text meant for this computer to a cloud service.
     pub fn whose(&self, at: usize, name: Option<&str>) -> Result<usize, Option<String>> {
-        // (An earlier version kept only the position.)
-        let name = name.or_else(|| self.earlier_order.get(at).map(String::as_str));
+        // (An earlier version kept only the position. It may have run before the
+        // list was edited or, after going back to it, since then: only a name
+        // that's there in both lists is certain.)
+        let now = self.agents.get(at).map(|a| a.name.as_str());
+        let name = name.or_else(|| self.earlier_order.get(at).map(String::as_str).filter(|n| now == Some(*n)));
         let found = match name {
             Some(n) if self.unreadable.is_none() => match self.agents.get(at) {
                 Some(a) if a.name == n => Some(at),
