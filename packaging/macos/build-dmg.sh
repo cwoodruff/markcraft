@@ -8,6 +8,37 @@ cd "$(dirname "$0")/../.."
 VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
 mkdir -p dist
 
+# GitHub's build passes on its signing secrets (see INSTALLERS.md, section 5).
+# With a certificate there, a build that couldn't be signed and notarized stops
+# here, before anything is built. It names what's missing, never a value.
+# Without one, nothing is asked for.
+developer_id() {
+    security find-identity -v -p codesigning 2>/dev/null \
+        | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -1
+}
+check_signing() {
+    [ -n "${MACOS_CERT_P12:-}" ] || return 0
+    local name missing=""
+    for name in MACOS_CERT_PASSWORD APPLE_ID APPLE_TEAM_ID APPLE_APP_PASSWORD; do
+        [ -n "${!name:-}" ] || missing="$missing $name"
+    done
+    if [ -n "$missing" ]; then
+        echo "Can't sign: MACOS_CERT_P12 is set, but these secrets are missing:$missing (see INSTALLERS.md, section 5)" >&2
+        return 1
+    fi
+    # (Without the certificate loaded, only the secrets are looked at.)
+    [ "${1:-}" != --secrets ] || return 0
+    if [ -z "$(developer_id)" ]; then
+        echo "Can't sign: MACOS_CERT_P12 is set, but it has no usable \"Developer ID Application\" certificate (see INSTALLERS.md, section 5)" >&2
+        return 1
+    fi
+}
+if [ "${1:-}" = --check-signing ]; then
+    check_signing "${2:-}"
+    exit
+fi
+check_signing
+
 echo "==> Building for Apple Silicon"
 cargo build --release --target aarch64-apple-darwin
 BINS=("target/aarch64-apple-darwin/release/MarkCraft")
@@ -52,8 +83,7 @@ iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/MarkCraft.icns"
 #   MARKCRAFT_SIGN_ID   the certificate to use; found automatically if unset
 SIGN_ID="${MARKCRAFT_SIGN_ID:-}"
 if [ -z "$SIGN_ID" ]; then
-    SIGN_ID=$(security find-identity -v -p codesigning 2>/dev/null \
-        | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -1)
+    SIGN_ID=$(developer_id)
 fi
 if [ -n "$SIGN_ID" ]; then
     echo "==> Signing with: $SIGN_ID"
@@ -99,6 +129,11 @@ if [ -n "$SIGN_ID" ]; then
         xcrun notarytool submit "$DMG" "${NOTARY_ARGS[@]}" --wait
         xcrun stapler staple "$DMG"
         xcrun stapler staple "$APP"
+        echo "==> Checking them the way another Mac does"
+        xcrun stapler validate "$DMG"
+        xcrun stapler validate "$APP"
+        spctl --assess --type open --context context:primary-signature --verbose=2 "$DMG"
+        spctl --assess --type execute --verbose=2 "$APP"
         NOTARIZED=1
     else
         echo "(Signed but not notarized: set MARKCRAFT_NOTARY_PROFILE to notarize; see INSTALLERS.md)"
