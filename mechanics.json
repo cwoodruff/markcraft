@@ -127,6 +127,12 @@
       "estimated": true
     },
     {
+      "name": "assistant settings file that can't be used",
+      "group": "assistant",
+      "value": "left as it is; the panel names it, and earlier conversations wait for a choice of assistant",
+      "estimated": true
+    },
+    {
       "name": "assistant panel shortcut",
       "group": "assistant",
       "value": "Cmd+J",

@@ -115,6 +115,11 @@ The newest release is always on the
   MTPLX both start at port 8000: to run them together, start one of them on
   another port and change its address here. If the wrong one answers and says
   what it is, MarkCraft tells you.
+- Assistant: the settings file `agents.json` can be edited by hand, also while
+  MarkCraft runs: your edits are kept, and show after a restart. If MarkCraft
+  can't use the file, it leaves it as it is, and the panel names the file and
+  says what's wrong. If a conversation's assistant can't be found, nothing is
+  sent until you choose one.
 
 ### 1.2.6
 - Assistant: closing or quitting MarkCraft now says so when the assistant has

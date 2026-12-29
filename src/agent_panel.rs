@@ -36,6 +36,9 @@ pub struct Panel {
     address_no: Option<(usize, String)>,
     /// Try connecting again then (after starting Ollama).
     retry_at: Option<Instant>,
+    /// The shown session's agent isn't known (see [`agent::Settings::whose`]):
+    /// nothing is sent until the person chooses one. The name it had, or "".
+    lost: Option<String>,
     /// The session shown (its fields are the ones above) and its name.
     name: String,
     active: usize,
@@ -287,6 +290,7 @@ struct Session {
     name: String,
     /// Which agent (index into the settings' agents).
     agent: usize,
+    lost: Option<String>,
     conn: Option<agent::Conn>,
     connected: bool,
     status: String,
@@ -307,6 +311,7 @@ impl Panel {
         Session {
             name: std::mem::take(&mut self.name),
             agent: self.settings.selected,
+            lost: self.lost.take(),
             conn: self.conn.take(),
             connected: std::mem::take(&mut self.connected),
             status: std::mem::take(&mut self.status),
@@ -324,6 +329,7 @@ impl Panel {
     fn show(&mut self, s: Session) {
         self.name = s.name;
         self.settings.selected = s.agent.min(self.settings.agents.len().saturating_sub(1));
+        self.lost = s.lost;
         self.conn = s.conn;
         self.connected = s.connected;
         self.status = s.status;
@@ -396,6 +402,12 @@ impl Panel {
         self.show(next);
     }
 
+    /// The person chose an agent for the shown session.
+    pub(crate) fn choose(&mut self, k: usize) {
+        self.settings.selected = k;
+        self.lost = None;
+    }
+
     /// Takes a typed server address for agent `k`. True if it's a new one;
     /// one that can't be used stays in the box, with the reason.
     fn set_address(&mut self, k: usize, typed: &str) -> bool {
@@ -436,35 +448,44 @@ impl Panel {
 
     /// Starts a new, empty session with the current agent and shows it.
     fn new_session(&mut self) {
-        let agent = self.settings.selected;
-        self.sessions.push(Session { name: NEW_SESSION.into(), agent, ..Default::default() });
+        let (agent, lost) = (self.settings.selected, self.lost.clone());
+        self.sessions.push(Session { name: NEW_SESSION.into(), agent, lost, ..Default::default() });
         self.switch_to(self.sessions.len() - 1);
     }
 
     /// Deletes the shown session (stopping its agent) and shows a neighbour.
     fn delete_session(&mut self) {
         let gone = self.take_shown();
+        let lost = gone.lost.clone();
         drop(gone); // ends its agent program
         self.sessions.remove(self.active);
         if self.sessions.is_empty() {
-            self.sessions.push(Session { name: NEW_SESSION.into(), agent: self.settings.selected, ..Default::default() });
+            self.sessions.push(Session { name: NEW_SESSION.into(), agent: self.settings.selected, lost, ..Default::default() });
         }
         self.active = self.active.min(self.sessions.len() - 1);
         let next = std::mem::take(&mut self.sessions[self.active]);
         self.show(next);
     }
 
+    fn agent_name(&self, k: usize) -> String {
+        self.settings.agents.get(k).map(|a| a.name.clone()).unwrap_or_default()
+    }
+
     /// Each session's name and agent, and whether it's working.
     fn session_list(&self) -> Vec<(String, String, bool)> {
-        let agent_name = |k: usize| self.settings.agents.get(k).map(|a| a.name.clone()).unwrap_or_default();
+        let agent_name = |k: usize, lost: &Option<String>| match lost {
+            Some(n) if n.is_empty() => "no assistant chosen".into(),
+            Some(n) => n.clone(),
+            None => self.agent_name(k),
+        };
         self.sessions
             .iter()
             .enumerate()
             .map(|(k, s)| {
                 if k == self.active {
-                    (self.name.clone(), agent_name(self.settings.selected), self.busy)
+                    (self.name.clone(), agent_name(self.settings.selected, &self.lost), self.busy)
                 } else {
-                    (s.name.clone(), agent_name(s.agent), s.busy)
+                    (s.name.clone(), agent_name(s.agent, &s.lost), s.busy)
                 }
             })
             .collect()
@@ -495,8 +516,10 @@ impl Panel {
             .iter()
             .enumerate()
             .map(|(k, s)| {
-                let (name, agent, items) = if k == self.active { (&self.name, self.settings.selected, &self.items) } else { (&s.name, s.agent, &s.items) };
-                serde_json::json!({ "name": name, "agent": agent, "items": items.iter().filter_map(item_json).collect::<Vec<_>>() })
+                let (name, agent, lost, items) = if k == self.active { (&self.name, self.settings.selected, &self.lost, &self.items) } else { (&s.name, s.agent, &s.lost, &s.items) };
+                // (The name too: the list may be another one next time.)
+                let agent_name = lost.clone().unwrap_or_else(|| self.agent_name(agent));
+                serde_json::json!({ "name": name, "agent": agent, "agent_name": agent_name, "items": items.iter().filter_map(item_json).collect::<Vec<_>>() })
             })
             .collect();
         let v = serde_json::json!({ "active": self.active, "sessions": list });
@@ -534,9 +557,11 @@ impl Panel {
                         if !items.is_empty() && !matches!(items.last(), Some(Item::Note(n)) if n == RESUMED) {
                             items.push(Item::Note(RESUMED.into()));
                         }
+                        let whose = self.settings.whose(s["agent"].as_u64().unwrap_or(0) as usize, s["agent_name"].as_str());
                         Session {
                             name: s["name"].as_str().unwrap_or(NEW_SESSION).to_string(),
-                            agent: s["agent"].as_u64().unwrap_or(0) as usize,
+                            agent: *whose.as_ref().unwrap_or(&0),
+                            lost: whose.err(),
                             items,
                             ..Default::default()
                         }
@@ -545,7 +570,8 @@ impl Panel {
             })
             .unwrap_or_default();
         if list.is_empty() {
-            list.push(Session { name: NEW_SESSION.into(), agent: self.settings.selected, ..Default::default() });
+            let lost = self.settings.unreadable.as_ref().map(|_| String::new());
+            list.push(Session { name: NEW_SESSION.into(), agent: self.settings.selected, lost, ..Default::default() });
         }
         let active = saved.as_ref().and_then(|v| v["active"].as_u64()).unwrap_or(0) as usize;
         self.sessions = list;
@@ -694,6 +720,7 @@ impl Default for Panel {
             edit_line: None,
             address_no: None,
             retry_at: None,
+            lost: None,
             name: NEW_SESSION.into(),
             active: 0,
             sessions: Vec::new(),
@@ -855,6 +882,9 @@ impl App {
 
     /// Starts (or restarts) the connection the panel needs right now.
     fn agent_connect(&mut self, ctx: &egui::Context) {
+        if self.agent.lost.is_some() {
+            return;
+        }
         let Some(def) = self.agent.settings.agents.get(self.agent.settings.selected).cloned() else { return };
         let cwd = self.agent_cwd();
         let fresh = match &self.agent.conn {
@@ -934,6 +964,10 @@ impl App {
             self.agent.settings.open = true;
             self.agent.settings.save();
         }
+        if self.agent.lost.is_some() {
+            self.flash(ctx, "Choose an assistant in the panel first");
+            return;
+        }
         self.agent.prompt_once = Some(format!(
             "Write a git commit message for the changes below. Reply with only the message, nothing else: \
 a summary line of at most 60 characters in the imperative mood (\"Add…\", \"Fix…\"), then, if it helps, a blank line \
@@ -968,7 +1002,7 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
 
     fn agent_send(&mut self, ctx: &egui::Context) {
         let msg = self.agent.input.trim().to_string();
-        if msg.is_empty() || self.agent.busy {
+        if msg.is_empty() || self.agent.busy || self.agent.lost.is_some() {
             return;
         }
         self.agent_connect(ctx);
@@ -1174,9 +1208,10 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
                 self.agent.status = note;
             }
             Ev::Models(m) => {
-                let def = &mut self.agent.settings.agents[self.agent.settings.selected];
-                if def.model.is_empty() || !m.contains(&def.model) {
-                    def.model = m.first().cloned().unwrap_or_default();
+                let k = self.agent.settings.selected;
+                let model = &self.agent.settings.agents[k].model;
+                if model.is_empty() || !m.contains(model) {
+                    self.agent.settings.use_model(k, m.first().cloned().unwrap_or_default());
                 }
                 self.agent.models = m;
             }
@@ -1894,14 +1929,16 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
                     self.agent.show_settings = !self.agent.show_settings;
                 }
                 let names: Vec<String> = self.agent.settings.agents.iter().map(|a| a.name.clone()).collect();
-                let mut sel = self.agent.settings.selected;
-                egui::ComboBox::from_id_salt("agent-pick").selected_text(names.get(sel).cloned().unwrap_or_default()).width(150.0).show_ui(ui, |ui| {
+                let now = self.agent.lost.is_none().then_some(self.agent.settings.selected);
+                let mut sel = now;
+                let shown = now.map_or("Choose…", |k| names.get(k).map_or("", String::as_str));
+                egui::ComboBox::from_id_salt("agent-pick").selected_text(shown).width(150.0).show_ui(ui, |ui| {
                     for (k, n) in names.iter().enumerate() {
-                        ui.selectable_value(&mut sel, k, n);
+                        ui.selectable_value(&mut sel, Some(k), n);
                     }
                 });
-                if sel != self.agent.settings.selected && !self.agent.busy {
-                    self.agent.settings.selected = sel;
+                if let Some(k) = sel.filter(|_| sel != now && !self.agent.busy) {
+                    self.agent.choose(k);
                     save = true;
                 }
             });
@@ -2000,8 +2037,11 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
             ui.painter().circle_filled(r.center(), 4.0, dot);
             ui.label(RichText::new(&self.agent.status).size(11.5).color(p.muted));
         });
-        if let Some(file) = &self.agent.settings.unreadable {
-            let text = format!("MarkCraft can't read its assistant settings, so it uses the usual ones and doesn't save changes to them. Repair or move this file, then restart MarkCraft: {}", file.display());
+        let choose = self.agent.lost.as_ref().map(|name| {
+            let was = if name.is_empty() { String::new() } else { format!(" This conversation was with {name}.") };
+            format!("Choose an assistant at the top of this panel. Nothing is sent before that.{was}")
+        });
+        for text in [Some(&self.agent.settings.trouble).filter(|t| !t.is_empty()), choose.as_ref()].into_iter().flatten() {
             ui.label(RichText::new(text).size(11.0).color(Color32::from_rgb(0xc2, 0x5b, 0x12)));
         }
         // Ollama installed but not running: offer to start it.
@@ -2153,7 +2193,7 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
                         egui::TextEdit::multiline(&mut self.agent.input)
                             .id(id)
                             .frame(egui::Frame::NONE)
-                            .hint_text(format!("Message {}…", self.agent.settings.agents[sel].name))
+                            .hint_text(if self.agent.lost.is_some() { "Choose an assistant first".into() } else { format!("Message {}…", self.agent.settings.agents[sel].name) })
                             .desired_rows(3)
                             .desired_width(f32::INFINITY),
                     );
@@ -2183,7 +2223,7 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
                         if ui.add(secondary("Stop", &p)).clicked() {
                             stop = true;
                         }
-                    } else if ui.add_enabled(!self.agent.input.trim().is_empty(), primary("Send", &p)).clicked() {
+                    } else if ui.add_enabled(!self.agent.input.trim().is_empty() && self.agent.lost.is_none(), primary("Send", &p)).clicked() {
                         send = true;
                     }
                 });
@@ -3073,6 +3113,105 @@ mod tests {
         assert!(p.set_address(4, &agent::default_url("MTPLX").unwrap()));
         assert_eq!(url(&p), "http://localhost:8000/v1");
         assert_eq!(p.settings.agents[3].url, "http://localhost:8000/v1");
+    }
+
+    #[test]
+    fn a_conversation_whose_assistant_isnt_known_waits_for_a_choice() {
+        // In a process of its own, whose settings folder is a temporary one.
+        const HOME: &str = "MARKCRAFT_TEST_LOST";
+        let Some(dir) = std::env::var_os(HOME).map(PathBuf::from) else {
+            let dir = std::env::temp_dir().join(format!("markcraft-lost-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "agent_panel::tests::a_conversation_whose_assistant_isnt_known_waits_for_a_choice"])
+                .envs([HOME, "HOME", "APPDATA", "XDG_CONFIG_HOME"].map(|v| (v, &dir)))
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        };
+        let mut app = App::for_test();
+        agent::NO_SAVE.store(false, std::sync::atomic::Ordering::Relaxed);
+        let sessions = sessions_path().unwrap();
+        let agents = sessions.with_file_name("agents.json");
+        assert!(agents.starts_with(&dir), "never the person's own folder");
+        std::fs::create_dir_all(agents.parent().unwrap()).unwrap();
+        let list = |second: &str| format!(r#"{{"offered":["MTPLX"],"agents":[{{"name":"Claude Code","command":"npx"}},{{"{second}":"My box","kind":"local","url":"http://10.0.0.5:9/v1"}},{{"name":"oMLX","kind":"local"}}]}}"#);
+        let write = |sessions_text: &str, agents_text: &str| {
+            std::fs::write(&sessions, sessions_text).unwrap();
+            std::fs::write(&agents, agents_text).unwrap();
+        };
+        let with = |p: &Panel| p.session_list().into_iter().map(|l| l.1).collect::<Vec<_>>();
+        // One is from an earlier version, which kept only the position.
+        let talks = r#"{"active":0,"sessions":[{"name":"A","agent":1,"agent_name":"My box","items":[{"role":"user","text":"hi"}]},{"name":"B","agent":1,"items":[]},{"name":"C","agent":2,"agent_name":"oMLX","items":[]}]}"#;
+
+        // Position 1 is GitHub Copilot in the usual list.
+        write(talks, &list("nme"));
+        app.agent = Panel::default();
+        assert_eq!(with(&app.agent), ["My box", "no assistant chosen", "oMLX"]);
+        let ctx = egui::Context::default();
+        crate::setup_fonts(&ctx, None, None, None);
+        for k in 0..3 {
+            app.agent.switch_to(k);
+            let before = app.agent.items.len();
+            app.agent_say(&ctx, "for my own computer");
+            assert!(app.agent.conn.is_none() && !app.agent.busy && app.agent.items.len() == before);
+            assert_eq!(app.agent.input, "for my own computer", "the words stay");
+        }
+        app.agent.switch_to(0);
+        app.agent.new_session();
+        app.agent_draft_commit(&ctx, "a diff", 1);
+        assert!(app.agent.conn.is_none() && app.agent.input.is_empty() && app.agent.prompt_once.is_none());
+        app.agent.delete_session();
+        app.agent.switch_to(0);
+        // The panel says so, and names the settings file.
+        fn words(s: &egui::Shape, all: &mut String) {
+            match s {
+                egui::Shape::Text(t) => *all += &format!("{}\n", t.galley.text()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| words(s, all)),
+                _ => {}
+            }
+        }
+        let mut out = ctx.run_ui(Default::default(), |ui| app.agent_panel_ui(ui));
+        out.textures_delta.clear();
+        let mut all = String::new();
+        out.shapes.iter().for_each(|s| words(&s.shape, &mut all));
+        for say in ["Choose…", "Nothing is sent before that. This conversation was with My box.", "assistant number 2 in its list has no \"name\"", &*agents.to_string_lossy()] {
+            assert!(all.contains(say), "{say}: {all}");
+        }
+        assert!(app.agent.conn.is_none(), "drawing it starts no assistant");
+        app.agent.settings.save();
+        assert_eq!(std::fs::read_to_string(&agents).unwrap(), list("nme"));
+
+        // Repaired, each has its own again. (B's was never known.)
+        app.agent.save_sessions();
+        std::fs::write(&agents, list("name")).unwrap();
+        app.agent = Panel::default();
+        assert_eq!(with(&app.agent), ["My box", "no assistant chosen", "oMLX"]);
+        assert!(app.agent.lost.is_none() && app.agent.settings.selected == 1);
+        // A list that's fine is enough for the earlier version's.
+        write(talks, &list("name"));
+        assert_eq!(with(&Panel::default()), ["My box", "My box", "oMLX"]);
+        // With one taken out by hand, the others keep theirs.
+        write(talks, r#"{"agents":[{"name":"oMLX","kind":"local"},{"name":"Claude Code","command":"npx"}]}"#);
+        let p = Panel::default();
+        assert_eq!((p.sessions[2].agent, &p.sessions[2].lost), (0, &None));
+        assert_eq!(p.lost.as_deref(), Some("My box"));
+        // A file that's gone doesn't say whose the earlier version's was.
+        std::fs::remove_file(&agents).unwrap();
+        assert_eq!(Panel::default().sessions[1].lost.as_deref(), Some(""));
+
+        // Once the person chooses, it's sent. (To a program that isn't there.)
+        app.agent = Panel::default();
+        app.agent.settings.agents[0].command = "markcraft-no-such-program".into();
+        app.agent.choose(0);
+        app.agent_say(&ctx, "go");
+        assert!(app.agent.conn.is_some() && app.agent.input.is_empty());
+        assert!(matches!(app.agent.items.last(), Some(Item::User(t)) if t == "go"));
+        assert_eq!(with(&app.agent)[0], "Claude Code");
     }
 
     #[test]

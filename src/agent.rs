@@ -143,13 +143,21 @@ pub struct Settings {
     /// Agents added to a saved list since it was made, so that each is added
     /// once and stays away if it's taken out.
     offered: Vec<String>,
-    /// agents.json is there but can't be read: it's left as it is.
+    /// agents.json is there but can't be used: the usual agents are shown
+    /// instead, and it's left as it is.
     pub unreadable: Option<PathBuf>,
+    /// The list came from the file, so a position in it means something.
+    from_file: bool,
+    /// Why changes aren't saved, for the panel ("" = they are).
+    pub trouble: String,
+    /// The settings as they were last read from the file or written to it:
+    /// only what's different since then is written.
+    saved: Value,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings {
+        let mut s = Settings {
             agents: default_agents(),
             selected: 0,
             auto_edits: false,
@@ -159,7 +167,12 @@ impl Default for Settings {
             width: 380.0,
             offered: vec![MTPLX.into()],
             unreadable: None,
-        }
+            from_file: false,
+            trouble: String::new(),
+            saved: Value::Null,
+        };
+        s.saved = s.json();
+        s
     }
 }
 
@@ -180,14 +193,17 @@ impl Settings {
 
     fn load_from(path: &Path) -> Settings {
         let mut s = Settings::default();
-        let unreadable = || Settings { unreadable: Some(path.into()), ..Settings::default() };
-        let mut v = match std::fs::read_to_string(path) {
-            Ok(t) => match serde_json::from_str::<Value>(&t) {
-                Ok(v) if v.is_object() && v.get("agents").is_none_or(Value::is_array) => v,
-                _ => return unreadable(),
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return s,
-            Err(_) => return unreadable(),
+        let mut v = match read_settings(path) {
+            Ok(Some(v)) => v,
+            Ok(None) => return s,
+            Err(why) => {
+                s.trouble = format!(
+                    "MarkCraft can't use its assistant settings file: {why}. The usual assistants are shown instead, and changes to these settings aren't saved. Repair this file or move it away, then restart MarkCraft: {}",
+                    path.display()
+                );
+                s.unreadable = Some(path.into());
+                return s;
+            }
         };
         let b = |k: &str, d: bool| v.get(k).and_then(Value::as_bool).unwrap_or(d);
         s.auto_edits = b("auto_edits", false);
@@ -203,11 +219,10 @@ impl Settings {
         if let Some(list) = v.get("agents").and_then(Value::as_array) {
             let parsed: Vec<AgentDef> = list
                 .iter()
-                .filter_map(|a| {
+                .map(|a| {
                     let st = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-                    let name = st("name");
-                    (!name.is_empty()).then(|| AgentDef {
-                        name,
+                    AgentDef {
+                        name: st("name"),
                         kind: if st("kind") == "local" { Kind::Local } else { Kind::Acp },
                         command: st("command"),
                         args: a
@@ -217,19 +232,17 @@ impl Settings {
                             .unwrap_or_default(),
                         url: st("url"),
                         model: st("model"),
-                    })
+                    }
                 })
                 .collect();
-            if parsed.is_empty() && !list.is_empty() {
-                return unreadable();
-            }
             if !parsed.is_empty() {
                 s.agents = parsed;
+                s.from_file = true;
                 let offered = v.get("offered").and_then(Value::as_array);
                 s.offered = offered.map(|o| o.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
                 if !s.offered.iter().any(|o| o == MTPLX) {
                     s.offered.push(MTPLX.into());
-                    // At the end: conversations know their agent by its position.
+                    // At the end: older conversations know their agent by its position.
                     let new = default_agents().into_iter().find(|a| a.name == MTPLX);
                     if let Some(new) = new.filter(|_| !s.agents.iter().any(|a| a.name.to_lowercase().contains("mtplx"))) {
                         if let Some(list) = v["agents"].as_array_mut() {
@@ -244,35 +257,159 @@ impl Settings {
             }
         }
         s.selected = s.selected.min(s.agents.len().saturating_sub(1));
+        s.saved = s.json();
         s
     }
 
-    pub fn save(&self) {
+    /// The agent a conversation was with, from its saved position and name.
+    /// Otherwise the name it had ("" = not known), and the person has to choose:
+    /// a guess could send text meant for this computer to a cloud service.
+    pub fn whose(&self, at: usize, name: Option<&str>) -> Result<usize, String> {
+        let there = self.agents.get(at);
+        let found = match name {
+            _ if self.unreadable.is_some() => None,
+            // Saved by an earlier version, which kept only the position.
+            None => there.filter(|_| self.from_file).map(|_| at),
+            Some(n) if there.is_some_and(|a| a.name == n) => Some(at),
+            Some(n) => only(self.agents.iter().map(|a| a.name.as_str()), n),
+        };
+        found.ok_or_else(|| name.unwrap_or("").to_string())
+    }
+
+    /// The app picked a model itself. That's no change of the person's to save.
+    pub fn use_model(&mut self, k: usize, model: String) {
+        if let Some(a) = self.saved["agents"].get_mut(k) {
+            a["model"] = json!(model);
+        }
+        self.agents[k].model = model;
+    }
+
+    pub fn save(&mut self) {
         if let Some(p) = settings_path() {
             self.save_to(&p);
         }
     }
 
-    fn save_to(&self, p: &Path) {
-        if self.unreadable.is_some() && p.exists() {
-            return;
+    /// Puts what the person changed here into the file as it is now, which may
+    /// be edited by hand or by another MarkCraft window meanwhile. A file that
+    /// can't be understood is left alone.
+    fn save_to(&mut self, p: &Path) {
+        let now = self.json();
+        let file = match read_settings(p) {
+            Ok(None) => now.clone(),
+            _ if self.unreadable.is_some() => return,
+            Ok(Some(there)) => {
+                let new = with_changes(&there, &self.saved, &now);
+                if new == there {
+                    self.saved = now;
+                    self.trouble.clear();
+                    return;
+                }
+                new
+            }
+            Err(why) => {
+                self.trouble = format!(
+                    "MarkCraft can't save its assistant settings: the file was changed, and {why}. It's left as it is. Repair it or move it away; what you changed here is then saved with your next change. The file: {}",
+                    p.display()
+                );
+                return;
+            }
+        };
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d);
         }
-        let agents: Vec<Value> = self.agents.iter().map(agent_json).collect();
-        let v = json!({
+        if crate::safe_write::write_if_changed(p, serde_json::to_string_pretty(&file).unwrap_or_default()).is_ok() {
+            self.saved = now;
+            self.unreadable = None;
+            self.trouble.clear();
+        }
+    }
+
+    fn json(&self) -> Value {
+        json!({
             "auto_edits": self.auto_edits,
             "auto_commands": self.auto_commands,
             "open": self.open,
             "selected": self.selected,
             "width": self.width,
             "scope": match self.scope { Scope::Selection => "selection", Scope::Section => "section", Scope::Document => "document" },
-            "agents": agents,
+            "agents": self.agents.iter().map(agent_json).collect::<Vec<_>>(),
             "offered": self.offered,
-        });
-        if let Some(d) = p.parent() {
-            let _ = std::fs::create_dir_all(d);
-        }
-        let _ = crate::safe_write::write_if_changed(p, serde_json::to_string_pretty(&v).unwrap_or_default());
+        })
     }
+}
+
+/// agents.json, if it's there and all of it can be used. Otherwise why not: one
+/// entry left out would move the others up, and be gone with the next save.
+fn read_settings(p: &Path) -> Result<Option<Value>, String> {
+    let text = match std::fs::read_to_string(p) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => return Err("it isn't plain text".into()),
+        Err(e) => return Err(format!("it can't be read ({e})")),
+    };
+    let v: Value = serde_json::from_str(&text).map_err(|e| format!("it has a mistake at line {}, column {}", e.line(), e.column()))?;
+    if !v.is_object() {
+        return Err("it isn't a list of settings in { }".into());
+    }
+    let list = |k: &str| match v.get(k) {
+        None => Ok(&[][..]),
+        Some(Value::Array(a)) => Ok(&a[..]),
+        Some(_) => Err(format!("\"{k}\" isn't a list in [ ]")),
+    };
+    if let Some(k) = list("agents")?.iter().position(|a| a["name"].as_str().is_none_or(str::is_empty)) {
+        return Err(format!("assistant number {} in its list has no \"name\"", k + 1));
+    }
+    if !list("offered")?.iter().all(Value::is_string) {
+        return Err("\"offered\" has something other than names in it".into());
+    }
+    Ok(Some(v))
+}
+
+/// Where `name` is in `names`, if it's there once.
+fn only<'a>(names: impl Iterator<Item = &'a str>, name: &str) -> Option<usize> {
+    let mut at = names.enumerate().filter(|(_, n)| *n == name).map(|(k, _)| k);
+    at.next().filter(|_| at.next().is_none())
+}
+
+/// The settings file `there` with what changed from `was` to `now`. The rest of
+/// it stays, also what MarkCraft doesn't know.
+fn with_changes(there: &Value, was: &Value, now: &Value) -> Value {
+    fn names(v: &Value) -> Vec<&str> {
+        v["agents"].as_array().map(|l| l.iter().map(|a| a["name"].as_str().unwrap_or("")).collect()).unwrap_or_default()
+    }
+    let mut new = there.clone();
+    for k in ["auto_edits", "auto_commands", "open", "width", "scope", "offered"] {
+        if now[k] != was[k] {
+            new[k] = now[k].clone();
+        }
+    }
+    let mine = names(now);
+    let whole = names(there).is_empty() || (names(was) != mine && names(was) == names(there));
+    if whole && now["agents"] != was["agents"] {
+        new["agents"] = now["agents"].clone();
+        new["offered"] = now["offered"].clone();
+    }
+    // Agents may have been added, moved or taken out in the file: one that's no
+    // longer there (or not clearly the same) doesn't come back.
+    let file = new.clone();
+    let place = |k: usize| match names(&file) == mine {
+        true => Some(k),
+        false => only(mine.iter().copied(), mine[k]).and_then(|_| only(names(&file).into_iter(), mine[k])),
+    };
+    for k in 0..mine.len() {
+        for f in ["command", "args", "url", "model"] {
+            if let Some(at) = place(k).filter(|_| names(was) == mine && now["agents"][k][f] != was["agents"][k][f]) {
+                new["agents"][at][f] = now["agents"][k][f].clone();
+            }
+        }
+    }
+    if now["selected"] != was["selected"] {
+        if let Some(at) = now["selected"].as_u64().map(|k| k as usize).filter(|k| *k < mine.len()).and_then(place) {
+            new["selected"] = json!(at);
+        }
+    }
+    new
 }
 
 fn agent_json(a: &AgentDef) -> Value {
@@ -1373,7 +1510,7 @@ mod tests {
         let mut s = Settings::load_from(&p);
         s.agents.pop();
         s.save_to(&p);
-        let s = Settings::load_from(&p);
+        let mut s = Settings::load_from(&p);
         s.save_to(&p);
         assert_eq!(names(&Settings::load_from(&p)), ["Mine", "Claude Code", "oMLX"]);
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
@@ -1390,7 +1527,7 @@ mod tests {
     fn a_damaged_settings_file_is_left_alone() {
         for text in ["{\"agents\": [", "", "[]", "{\"agents\": {}}", "{\"agents\": [{\"nme\": \"x\"}]}"] {
             let p = settings_file("damaged", text);
-            let s = Settings::load_from(&p);
+            let mut s = Settings::load_from(&p);
             assert_eq!(s.unreadable.as_deref(), Some(&*p), "{text}");
             assert_eq!(s.agents, default_agents());
             s.save_to(&p);
@@ -1404,6 +1541,126 @@ mod tests {
         std::fs::write(&p, b"\xff\xfe").unwrap();
         Settings::load_from(&p).save_to(&p);
         assert_eq!(std::fs::read(&p).unwrap(), b"\xff\xfe");
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn one_entry_that_cant_be_used_leaves_the_whole_file_alone() {
+        let text = r#"{"agents":[{"name":"Claude Code","kind":"acp","command":"npx"},{"nme":"My box","kind":"local","url":"http://10.0.0.5:9/v1"},{"name":"oMLX","kind":"local"}]}"#;
+        for (text, why) in [(text, "number 2"), (r#"{"offered":"MTPLX","agents":[{"name":"oMLX"}]}"#, "offered")] {
+            let p = settings_file("one-bad", text);
+            let mut s = Settings::load_from(&p);
+            s.open = true;
+            s.save_to(&p);
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), text);
+            assert_eq!(s.agents, default_agents());
+            // It says which file, what's wrong with it and what to do.
+            for say in [&*p.to_string_lossy(), why, "Repair"] {
+                assert!(s.trouble.contains(say), "{say}: {}", s.trouble);
+            }
+            let _ = std::fs::remove_dir_all(p.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn a_settings_file_damaged_while_markcraft_runs_is_left_alone() {
+        let p = settings_file("damaged-later", &json!({ "agents": [{ "name": "My box", "kind": "local", "url": "http://10.0.0.5:9/v1" }] }).to_string());
+        let good = std::fs::read_to_string(&p).unwrap();
+        for bad in ["{\"agents\": [{\"name\": \"My box\"", "", "{\"agents\": [{\"name\": \"My box\"}, {\"nme\": \"Other\"}]}"] {
+            std::fs::write(&p, &good).unwrap();
+            let mut s = Settings::load_from(&p);
+            std::fs::write(&p, bad).unwrap();
+            s.auto_edits = true;
+            s.save_to(&p);
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), bad);
+            assert!(s.trouble.contains(&*p.to_string_lossy()) && s.trouble.contains("Repair"), "{}", s.trouble);
+            // Repaired, it gets the change that waited with the next one.
+            std::fs::write(&p, &good).unwrap();
+            s.open = true;
+            s.save_to(&p);
+            assert_eq!(s.trouble, "");
+            let s = Settings::load_from(&p);
+            assert!(s.auto_edits && s.open && s.agents[0].name == "My box");
+        }
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn an_edit_by_hand_while_markcraft_runs_is_kept() {
+        let p = settings_file("by-hand", "");
+        std::fs::remove_file(&p).unwrap();
+        let mut s = Settings::load_from(&p);
+        s.save_to(&p);
+        // MTPLX and Claude Code are taken out, one is added, and notes are made.
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        let list = v["agents"].as_array_mut().unwrap();
+        list.pop();
+        list.remove(0);
+        list.insert(0, json!({ "name": "My box", "kind": "local", "url": "http://10.0.0.5:9/v1", "note": "mine" }));
+        v["note"] = json!("also mine");
+        let by_hand = v.to_string();
+        std::fs::write(&p, &by_hand).unwrap();
+        // With nothing changed here, the file isn't written at all.
+        s.save_to(&p);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), by_hand);
+        // What's changed here goes to the same assistant, wherever it is now.
+        s.open = true;
+        s.selected = 3;
+        s.agents[3].url = "http://localhost:8010/v1".into();
+        s.agents[4].url = "http://localhost:8011/v1".into(); // MTPLX: it stays out
+        s.save_to(&p);
+        v["open"] = json!(true);
+        v["selected"] = json!(3);
+        v["agents"][3]["url"] = json!("http://localhost:8010/v1");
+        assert_eq!(v["agents"][3]["name"], "oMLX");
+        assert_eq!(serde_json::from_str::<Value>(&std::fs::read_to_string(&p).unwrap()).unwrap(), v);
+        assert_eq!(names(&Settings::load_from(&p)), ["My box", "GitHub Copilot", "Ollama", "oMLX"]);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn two_windows_keep_each_others_settings() {
+        let p = settings_file("two-windows", "");
+        std::fs::remove_file(&p).unwrap();
+        let (mut a, mut b) = (Settings::load_from(&p), Settings::load_from(&p));
+        a.width = 500.0;
+        a.agents[2].url = "http://localhost:1/v1".into();
+        a.save_to(&p);
+        b.auto_edits = true;
+        b.agents[2].model = "q".into();
+        b.agents[3].url = "http://localhost:2/v1".into();
+        b.save_to(&p);
+        a.open = true;
+        a.save_to(&p);
+        b.scope = Scope::Section;
+        b.save_to(&p);
+        // Neither is held up, and both changes are there.
+        assert_eq!((&*a.trouble, &*b.trouble), ("", ""));
+        let s = Settings::load_from(&p);
+        assert!((s.width, s.auto_edits, s.open, s.scope) == (500.0, true, true, Scope::Section));
+        assert_eq!((&*s.agents[2].url, &*s.agents[2].model, &*s.agents[3].url), ("http://localhost:1/v1", "q", "http://localhost:2/v1"));
+        // Of the same setting, the last change counts.
+        a.width = 400.0;
+        a.save_to(&p);
+        b.width = 450.0;
+        b.save_to(&p);
+        assert_eq!(Settings::load_from(&p).width, 450.0);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn a_model_the_app_picked_doesnt_replace_one_set_by_hand() {
+        let p = settings_file("picked", r#"{"agents":[{"name":"MTPLX","kind":"local","model":""}]}"#);
+        let mut s = Settings::load_from(&p);
+        s.use_model(0, "first".into());
+        std::fs::write(&p, r#"{"agents":[{"name":"MTPLX","kind":"local","model":"mine"}]}"#).unwrap();
+        s.open = true;
+        s.save_to(&p);
+        assert_eq!(Settings::load_from(&p).agents[0].model, "mine");
+        // One the person picks is saved.
+        s.agents[0].model = "second".into();
+        s.save_to(&p);
+        assert_eq!(Settings::load_from(&p).agents[0].model, "second");
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 

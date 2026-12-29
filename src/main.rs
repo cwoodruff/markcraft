@@ -3465,7 +3465,7 @@ impl App {
             }
             if let Ok(name) = std::env::var("MW_AGENT") {
                 if let Some(k) = self.agent.settings.agents.iter().position(|a| a.name.eq_ignore_ascii_case(&name)) {
-                    self.agent.settings.selected = k;
+                    self.agent.choose(k);
                 }
             }
         }
