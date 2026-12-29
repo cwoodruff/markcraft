@@ -16,7 +16,15 @@ const edits = [
   // Making nodes, wrappers and stack items.
   ['core/Tree/Factory.js', 1,
     `return (this.node[kind] || this.node[this.defaultKind])(...args);`,
-    `const make = this.node[kind] || this.node[this.defaultKind];
+    `const KIND = this.nodeMap.get(kind);
+        if (KIND !== undefined) {
+            switch (args.length) {
+                case 0: return new KIND(this);
+                case 1: return new KIND(this, args[0]);
+                case 2: return new KIND(this, args[0], args[1]);
+            }
+        }
+        const make = this.node[kind] || this.node[this.defaultKind];
         switch (args.length) {
             case 0: return make();
             case 1: return make(args[0]);
@@ -137,7 +145,7 @@ const edits = [
             const names = Object.keys(def);
             for (let i = 0; i < names.length; i++) {
                 const value = def[names[i]];
-                node.attributes[names[i]] = typeof value === 'string' ? value : String(value);
+                attributes[names[i]] = typeof value === 'string' ? value : String(value);
             }
         }
         for (let i = 0; i < children.length; i++) {
@@ -154,7 +162,9 @@ const edits = [
         const names = Object.keys(attributes);
         let html = '<' + tag;
         for (let i = 0; i < names.length; i++) {
-            html += ' ' + names[i] + '="' + this.protectAttribute(attributes[names[i]], false) + '"';
+            const value = attributes[names[i]];
+            html += ' ' + names[i] + '="' + (typeof value === 'string' && !value.includes('&') && !value.includes('"')
+                ? value : this.protectAttribute(value, false)) + '"';
         }
         html += '>';
         if (this.constructor.SELF_CLOSING[tag]) {
@@ -188,7 +198,272 @@ const edits = [
   ['output/common.js', 1,
     `return m.toFixed(n).replace(/\\.?0+$/, '');`,
     `const digits = m.toFixed(n);
-        return digits.endsWith('0') ? digits.replace(/\\.?0+$/, '') : digits;`],
+        let end = digits.length;
+        if (digits.charCodeAt(end - 1) !== 48) return digits;
+        do end--; while (digits.charCodeAt(end - 1) === 48);
+        return digits.slice(0, digits.charCodeAt(end - 1) === 46 ? end - 1 : end);`],
+
+  // Objects made for every node. A constructor that sets a dozen fields looks
+  // through every parent class for each one; one object literal doesn't. A
+  // base class may return the object its subclasses go on to fill in.
+  ['core/Tree/Wrapper.js', 1,
+    `        this.factory = factory;
+        this.node = node;`,
+    `        const jax = factory.jax;
+        return {
+            __proto__: new.target.prototype, factory, node, jax, adaptor: jax.adaptor, parent: null, childNodes: null,
+            dom: null, removedStyles: null, styles: null, styleData: null, variant: '', bboxComputed: false,
+            _breakCount: -1, lineBBox: null, stretch: null, font: jax.font, bbox: null, dx: 0, utext: '',
+        };`],
+  ['output/common/Wrapper.js', 1,
+    `        this.parent = null;
+        this.dom = null;
+        this.removedStyles = null;
+        this.styles = null;
+        this.styleData = null;
+        this.variant = '';
+        this.bboxComputed = false;
+        this._breakCount = -1;
+        this.lineBBox = [];
+        this.stretch = NOSTRETCH;
+        this.font = null;
+        this.parent = parent;
+        this.font = factory.jax.font;`,
+    `        this.lineBBox = [];
+        this.stretch = NOSTRETCH;
+        this.parent = parent;`],
+  ['output/svg/Wrapper.js', 1, `        this.dx = 0;
+        this.utext = '';`, ``],
+  ['util/BBox.js', 1, `return new BBox({ h: 0, d: 0, w: 0 });`,
+    `return {
+            __proto__: BBox.prototype,
+            w: 0, h: 0, d: 0, L: 0, R: 0, ic: 0, oc: 0, sk: 0, dx: 0, scale: 1, rscale: 1, pwidth: '',
+        };`],
+  ['util/BBox.js', 1,
+    `        this.w = def.w || 0;
+        this.h = 'h' in def ? def.h : -BIGDIMEN;
+        this.d = 'd' in def ? def.d : -BIGDIMEN;
+        this.L = this.R = this.ic = this.oc = this.sk = this.dx = 0;
+        this.scale = this.rscale = 1;
+        this.pwidth = '';`,
+    `        return {
+            __proto__: new.target.prototype,
+            w: def.w || 0, h: 'h' in def ? def.h : -BIGDIMEN, d: 'd' in def ? def.d : -BIGDIMEN,
+            L: 0, R: 0, ic: 0, oc: 0, sk: 0, dx: 0, scale: 1, rscale: 1, pwidth: '',
+        };`],
+  ['core/Tree/Node.js', 1,
+    `        this.factory = factory;
+        this.parent = null;
+        this.properties = {};
+        this.childNodes = [];
+        for (const name of Object.keys(properties)) {
+            this.setProperty(name, properties[name]);
+        }
+        if (children.length) {
+            this.setChildren(children);
+        }`,
+    `        const node = {
+            __proto__: new.target.prototype, factory, parent: null, properties: {}, childNodes: [],
+            prevClass: null, prevLevel: null, texclass: null,
+        };
+        for (const name of Object.keys(properties)) {
+            node.setProperty(name, properties[name]);
+        }
+        if (children.length) {
+            node.setChildren(children);
+        }
+        return node;`],
+  ['core/MmlTree/MmlNode.js', 1,
+    `        this.prevClass = null;
+        this.prevLevel = null;
+        this.texclass = null;
+        if`, `        if`],
+  ['core/MmlTree/Attributes.js', 1,
+    `        this.global = global;
+        this.defaults = Object.create(global);
+        this.inherited = Object.create(this.defaults);
+        this.attributes = Object.create(this.inherited);
+        Object.assign(this.defaults, defaults);`,
+    `        const own = { __proto__: global, ...defaults };
+        const inherited = { __proto__: own };
+        return { __proto__: new.target.prototype, global, defaults: own, inherited, attributes: { __proto__: inherited } };`],
+  ['input/tex/StackItem.js', 1,
+    `        this._nodes = _nodes;
+        this.startStr = '';
+        this.startI = 0;
+        this.stopI = 0;`,
+    `        return {
+            __proto__: new.target.prototype, _nodes, startStr: '', startI: 0, stopI: 0,
+            factory: null, global: null, _properties: null,
+        };`],
+  ['adaptors/lite/Element.js', 1,
+    `        this.kind = kind;
+        this.attributes = attributes ? Object.assign({}, attributes) : {};
+        this.children = children ? children.slice() : [];
+        for (let i = 0; i < this.children.length; i++) {
+            this.children[i].parent = this;
+        }
+        this.styles = null;`,
+    `        const element = {
+            __proto__: new.target.prototype, kind,
+            attributes: attributes ? Object.assign({}, attributes) : {},
+            children: children ? children.slice() : [], styles: null, parent: undefined,
+        };
+        for (let i = 0; i < element.children.length; i++) {
+            element.children[i].parent = element;
+        }
+        return element;`],
+
+  // Lengths, numbers and long chains of small calls.
+  ['util/lengths.js', 1, `export function length2em(length, size`,
+    `// What each length says, once read: the same few come up all the time.
+const lengths = new Map();
+function readLength(length) {
+    let read = lengths.get(length);
+    if (read === undefined) {
+        const match = length.match(/^\\s*([-+]?(?:\\.\\d+|\\d+(?:\\.\\d*)?))?(pt|em|ex|mu|px|pc|in|mm|cm|%)?/);
+        read = !match || match[0] === '' ? null : { m: parseFloat(match[1] || '1'), unit: match[2] };
+        if (lengths.size >= 1000) lengths.clear();
+        lengths.set(length, read);
+    }
+    return read;
+}
+export function length2em(length, size`],
+  ['util/lengths.js', 1,
+    `    const match = length.match(/^\\s*([-+]?(?:\\.\\d+|\\d+(?:\\.\\d*)?))?(pt|em|ex|mu|px|pc|in|mm|cm|%)?/);
+    if (!match || match[0] === '') {
+        return size;
+    }
+    const m = parseFloat(match[1] || '1');
+    const unit = match[2];`,
+    `    const read = readLength(length);
+    if (!read) {
+        return size;
+    }
+    const m = read.m;
+    const unit = read.unit;`],
+  ['output/common/Wrapper.js', 1,
+    `const factor = lookup(length, { medium: 1, thin: 2 / 3, thick: 5 / 3 }, 0);`,
+    `const factor = length === 'medium' ? 1 : length === 'thin' ? 2 / 3 : length === 'thick' ? 5 / 3 : 0;`],
+  ['core/MmlTree/Attributes.js', 1,
+    `return this.hasExplicit(name) ? this.attributes[name] : undefined;`,
+    `const attributes = this.attributes;
+        return Object.hasOwn(attributes, name) ? attributes[name] : undefined;`],
+  ['output/svg/Wrapper.js', 1,
+    `return this.jax.svg(type, def, content);`,
+    `return this.adaptor.node(type, def, content, SVGNS);`],
+  ['output/svg/Wrapper.js', 1, `import { XLINKNS } from '../svg.js';`, `import { SVGNS, XLINKNS } from '../svg.js';`],
+  ['core/DOMAdaptor.js', 1, `const node = this.create(kind, ns);`,
+    `const node = this.create(kind, ns);
+        const attributes = node.attributes;`],
+  ['output/svg/Wrapper.js', 1,
+    `this.dom = parents.map((_parent) => this.svg('g', { 'data-mml-node': this.node.kind }));`,
+    `if (parents.length === 1) {
+            const g = this.adaptor.node('g', { 'data-mml-node': this.node.kind }, [], SVGNS);
+            this.dom = [g];
+            if (!this.node.attributes.get('href')) {
+                this.adaptor.append(parents[0], g);
+                return this.dom;
+            }
+        }
+        else {
+            this.dom = parents.map((_parent) => this.svg('g', { 'data-mml-node': this.node.kind }));
+        }`],
+  ['output/svg/Wrapper.js', 1, `const [, , w, data] = this.getVariantChar(variant, n);`,
+    `const char = this.getVariantChar(variant, n);
+        const w = char[2];
+        const data = char[3];`],
+  ['output/common/Wrappers/TextNode.js', 1, `const [h, d, w, data] = this.getVariantChar(variant, chars[i]);`,
+    `const char = this.getVariantChar(variant, chars[i]);
+                    const h = char[0];
+                    const d = char[1];
+                    const w = char[2];
+                    const data = char[3];`],
+  ['output/svg/Wrappers/TextNode.js', 1, `for (const n of chars) {`,
+    `for (let i = 0; i < chars.length; i++) {
+                        const n = chars[i];`],
+  ['output/common/Wrapper.js', 1,
+    `chars = chars.map((n) => {`,
+    `if (chars.length === 1) {
+                const found = map[chars[0]];
+                const smp = found && found[3] && found[3].smp;
+                return smp ? [smp] : chars;
+            }
+            chars = chars.map((n) => {`],
+  ['output/common/LineBBox.js', 1,
+    `        const nbox = new this();
+        Object.assign(nbox, bbox);
+        nbox.lineLeading = leading;`,
+    `        const nbox = { __proto__: this.prototype, indentData: null, isFirst: false, originalL: 0, ...bbox, lineLeading: leading };`],
+  ['input/tex/Stack.js', 1,
+    `NodeUtil.isNode(node)`, `(node instanceof AbstractMmlNode || node instanceof AbstractMmlEmptyNode)`],
+  ['input/tex/Stack.js', 1, `import NodeUtil from './NodeUtil.js';`,
+    `import { AbstractMmlNode, AbstractMmlEmptyNode } from '../../core/MmlTree/MmlNode.js';`],
+  ['core/MmlTree/MmlNode.js', 1,
+    `        const defaults = this.attributes.getAllDefaults();
+        for (const key of Object.keys(attributes)) {`,
+    `        const defaults = this.attributes.defaults;
+        const inherited = this.attributes.inherited;
+        const kind = this.kind;
+        const noInherit = AbstractMmlNode.noInherit;
+        const always = AbstractMmlNode.alwaysInherit;
+        const stop = AbstractMmlNode.stopInherit[kind];
+        for (const key of Object.keys(attributes)) {`],
+  ['core/MmlTree/MmlNode.js', 1, `Object.hasOwn(AbstractMmlNode.alwaysInherit, key)`, `Object.hasOwn(always, key)`],
+  ['core/MmlTree/MmlNode.js', 1,
+    `if (!((_b = (_a = AbstractMmlNode.noInherit[node]) === null || _a === void 0 ? void 0 : _a[this.kind]) === null || _b === void 0 ? void 0 : _b[key])) {
+                    this.attributes.setInherited(key, value);
+                }`,
+    `_a = noInherit[node];
+                _b = _a && _a[kind];
+                if (!(_b && _b[key])) {
+                    inherited[key] = value;
+                }`],
+  ['core/MmlTree/MmlNode.js', 1,
+    `if ((_c = AbstractMmlNode.stopInherit[this.kind]) === null || _c === void 0 ? void 0 : _c[key]) {`,
+    `if (stop && stop[key]) {`],
+
+  ['core/Tree/NodeFactory.js', 1, `return this.node[kind](properties, children);`,
+    `const KIND = this.nodeMap.get(kind);
+        return KIND === undefined ? this.node[kind](properties, children) : new KIND(this, properties, children);`],
+  ['adaptors/liteAdaptor.js', 1,
+    `name = ns.replace(/.*\\//, '') + ':' + name.replace(/^.*:/, '');`,
+    `name = (ns === XLINKNS ? 'xlink' : ns.replace(/.*\\//, '')) + ':' + (name.includes(':') ? name.replace(/^.*:/, '') : name);`],
+  ['adaptors/liteAdaptor.js', 1, `export class LiteBase extends`,
+    `const XLINKNS = 'http://www.w3.org/1999/xlink';
+export class LiteBase extends`],
+  ['input/tex/StackItem.js', 1, `this._nodes.push(...nodes);`,
+    `for (let i = 0; i < nodes.length; i++) {
+            this._nodes.push(nodes[i]);
+        }`],
+  ['input/tex/StackItem.js', 1, `return this.factory.configuration.nodeFactory.create(kind, ...rest);`,
+    `const factory = this.factory.configuration.nodeFactory;
+        return rest.length === 3 ? factory.create(kind, rest[0], rest[1], rest[2]) : factory.create(kind, ...rest);`],
+  ['input/tex/TexParser.js', 1, `const node = this.configuration.nodeFactory.create(kind, ...rest);`,
+    `const factory = this.configuration.nodeFactory;
+        const node = rest.length === 3 ? factory.create(kind, rest[0], rest[1], rest[2])
+            : rest.length === 2 ? factory.create(kind, rest[0], rest[1]) : factory.create(kind, ...rest);`],
+  ['input/tex/TexParser.js', 1, `return !!this.string.charAt(this.i).match(/\\s/);`,
+    `const c = this.string.charCodeAt(this.i);
+        return c < 128 ? c === 32 || (c >= 9 && c <= 13) : !!this.string.charAt(this.i).match(/\\s/);`],
+  ['input/tex/ParseOptions.js', 1,
+    `for (const node of list) {
+            if (this.inTree(node)) {`,
+    `for (let i = 0; i < list.length; i++) {
+            const node = list[i];
+            if (this.inTree(node)) {`],
+  ['core/Tree/Node.js', 1,
+    `for (const name of names) {
+            delete this.properties[name];
+        }`,
+    `for (let i = 0; i < names.length; i++) {
+            delete this.properties[names[i]];
+        }`],
+  ['input/tex/bussproofs/BussproofsUtil.js', 1, `x.match(prefix_pattern)`, `x.startsWith(property_prefix)`],
+  ['output/svg/Wrappers/mrow.js', 1,
+    `for (const dom of child.dom) {`,
+    `for (let j = 0; j < child.dom.length; j++) {
+                        const dom = child.dom[j];`],
 
   // Small functions called for every node.
   ['core/Tree/Node.js', 1,
@@ -256,7 +531,7 @@ const expected = {
   'loops': 71,
   'constructor()': 24,
   'constructor(...args)': 4,
-  'regexes made once': 205,
+  'regexes made once': 204,
   'one-character splits': 23,
   'sticky regexes': 0,
 };

@@ -100,3 +100,14 @@
 
 ### 2026-12-28: line-endings, quit held up by a waiting card
 - `endings_to_put_back` (asks before a quit) and `agent_settle_file` (does the putting back) must agree on what is put back: both now use `change_waits` in agent_panel.rs. A question that holds up a quit has to share its test with the code that settles it.
+
+
+### 2026-12-28: 1.2.6 items 1, 2, 5 and 7 (awaiting review; sign-out not yet run on Windows)
+- `cargo check --locked --target x86_64-pc-windows-msvc` works on this Mac (use a CARGO_TARGET_DIR of its own; outside the sandbox if a crate has to be downloaded). It type-checks the Windows code without a build server.
+- A frame runs `raw_input_hook`, `logic`, then `ui`: what `ui` takes in is in the drafts only after the next frame's `logic`.
+- `sessions()` always counts this process's own id as running. To test "the next start", rename the lock file to another id and change `owner=` in the draft's note.
+- Don't settle line endings before a session is deleted: the note would go into the session that's going.
+- Tests with app-wide quit flags must take the turn (`my_turn`) in macos_open.rs, or they answer another test's quit.
+
+- 2026-12-28, 1.2.6 drafts revision: a test for "Auto Save would write now" needs one drawn frame after the assistant's turn ended; without it the 3 s wait restarts in the closing frame and the test passes with the safeguard removed. Remove each safeguard once to find such tests.
+- An assistant that fails to start leaves its `watch` set with nobody at work (`agent_watches` true, `agent_works_on` false). A change it left may still be unnoticed.

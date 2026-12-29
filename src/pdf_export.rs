@@ -406,7 +406,7 @@ pub fn write_page(md: &str, title: &str, base: Option<&Path>, path: &Path, page:
             render_page(md, title, base, false, &mut out, page)?;
         }
     }
-    std::fs::write(path, out).map_err(|e| e.to_string())
+    crate::safe_write::write(path, out).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -526,5 +526,80 @@ mod tests {
         super::write(md, "t", None, &path).expect("writes");
         let bytes = std::fs::read(&path).unwrap();
         assert!(bytes.starts_with(b"%PDF"));
+    }
+
+    /// Exports PDF and Word over files that are there, where the saving fails
+    /// only once it has begun. (A read-only file would prove nothing: that
+    /// fails before anything is changed, however the export is written.)
+    #[test]
+    fn a_failed_export_leaves_the_old_file() {
+        use std::path::{Path, PathBuf};
+        type Export = fn(&str, &str, Option<&Path>, &Path) -> Result<(), String>;
+        const EXPORTS: [(&str, Export); 2] = [("old.pdf", super::write), ("old.docx", crate::docx_export::write)];
+        const OLD: &[u8] = b"the export from last week";
+        let md: String = (0..2000).map(|i| format!("Paragraph {i}, about {}.\n\n", i * 7919 % 10_007)).collect();
+        let names = |dir: &Path| {
+            let mut n: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            n.sort();
+            n
+        };
+
+        // Mac and Linux: a process of its own that can't write files over 4 KB,
+        // which is like a disk that fills up.
+        #[cfg(unix)]
+        const CHILD: &str = "MARKCRAFT_TEST_FAILED_EXPORT";
+        #[cfg(unix)]
+        if let Some(dir) = std::env::var_os(CHILD).map(PathBuf::from) {
+            assert!(std::fs::write(dir.join("too-long"), [b'x'; 10_000]).is_err(), "the limit works");
+            std::fs::remove_file(dir.join("too-long")).unwrap();
+            for (name, export) in EXPORTS {
+                assert!(export(&md, "t", None, &dir.join(name)).is_err(), "{name}");
+            }
+            return;
+        }
+
+        let dir: PathBuf = std::env::temp_dir().join(format!("markcraft-failed-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, export) in EXPORTS {
+            // Without the obstacle it works, and is too long for the limit.
+            let p = dir.join(name);
+            export(&md, "t", None, &p).unwrap();
+            assert!(std::fs::metadata(&p).unwrap().len() > 8192, "{name}");
+            std::fs::write(&p, OLD).unwrap();
+        }
+
+        #[cfg(unix)]
+        {
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-c", "trap '' XFSZ; ulimit -f 8; exec \"$0\" --exact pdf_export::tests::a_failed_export_leaves_the_old_file"])
+                .arg(std::env::current_exe().unwrap())
+                .env(CHILD, &dir)
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&out.stderr));
+        }
+        // Windows: another program has the file open and its contents locked. It
+        // can be opened for writing, but not written to or replaced.
+        #[cfg(windows)]
+        for (name, export) in EXPORTS {
+            use std::io::Write;
+            use std::os::windows::fs::OpenOptionsExt;
+            const SHARE_READ_AND_WRITE: u32 = 3;
+            let p = dir.join(name);
+            let open = || std::fs::OpenOptions::new().read(true).write(true).share_mode(SHARE_READ_AND_WRITE).open(&p).unwrap();
+            let holder = open();
+            holder.lock().unwrap();
+            assert!(open().write_all(b"x").is_err(), "the lock works");
+            assert!(export(&md, "t", None, &p).is_err(), "{name}");
+            holder.unlock().unwrap();
+        }
+
+        for (name, _) in EXPORTS {
+            assert_eq!(std::fs::read(dir.join(name)).unwrap(), OLD, "{name}");
+        }
+        assert_eq!(names(&dir), ["old.docx", "old.pdf"], "no temporary file is left");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

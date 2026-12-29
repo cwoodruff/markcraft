@@ -2,8 +2,8 @@
 #
 # It runs by itself for every push to a branch and every pull request. The
 # "Build installers" workflow also calls it, so installers are only built, and a
-# release only published, when the tests pass for that same commit (one exception:
-# see the timing test below).
+# release only published, when the tests pass for that same commit (one exception,
+# for 1.2.6 on Windows and Linux: see the timing test below).
 name: Tests
 
 on:
@@ -75,7 +75,7 @@ jobs:
       # The steps below also run when a test above failed, to see all the results.
       #
       # A timing test that's renamed, removed or ignored fails the job: Cargo is
-      # content to run no test at all, and the timing step itself only warns.
+      # content to run no test at all.
       - name: Check that the timing test exists
         if: ${{ !cancelled() && steps.others.outcome != 'skipped' }}
         # bash stops at the first failure here, also inside a pipe.
@@ -88,19 +88,27 @@ jobs:
             echo "::error::$TIMING_TEST wouldn't run. If it was renamed, change TIMING_TEST in .github/workflows/test.yml too."
             exit 1
           fi
-      # Too slow is only a warning: the times depend on which machine GitHub gives us
-      # (0.34 to 0.84 s on macOS for the same code). The user accepted that on
-      # 2026-12-28 for 1.2.4 and 1.2.5. Remove `continue-on-error` and the warning
-      # below when the next speedup is in.
+      # On Windows and Linux, too slow is only a warning for 1.2.6: the user decided
+      # that on 2026-12-29. On macOS it fails the job. The exception ends by itself
+      # with the next version number in Cargo.toml; the part from `version=` to its
+      # `fi` can then go. Any other failure still fails the job there too: it only
+      # warns when the test measured a time and then failed with exactly that time,
+      # which is what its limit does.
       - name: Run the timing test alone
-        id: timing
         if: ${{ !cancelled() && steps.others.outcome != 'skipped' }}
-        continue-on-error: true
-        shell: bash
-        run: cargo test --locked -- --exact "$TIMING_TEST" --show-output | tee "$RUNNER_TEMP/timing.txt"
-      - name: Warn that the timing test failed
-        if: ${{ !cancelled() && steps.timing.outcome == 'failure' }}
         shell: bash
         run: |
-          time=$(grep -o '20 more inline equations .*' "$RUNNER_TEMP/timing.txt" || echo "no time measured")
-          echo "::warning title=Timing test failed on $RUNNER_OS::$TIMING_TEST failed ($time). Accepted for 1.2.4 and 1.2.5, so it doesn't fail this job."
+          code=0
+          cargo test --locked -- --exact "$TIMING_TEST" --show-output | tee "$RUNNER_TEMP/timing.txt" || code=$?
+          if [ "$code" = 0 ]; then exit 0; fi
+          version=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)
+          if [[ "$RUNNER_OS" = Windows || "$RUNNER_OS" = Linux ]] && [ "$version" = 1.2.6 ]; then
+            out=$(tr -d '\r' < "$RUNNER_TEMP/timing.txt")
+            time=$(sed -n 's/^MathJax start .*, 20 more inline equations //p' <<< "$out")
+            if [ -n "$time" ] && grep -qFx -- "$time" <<< "$out" \
+              && grep -q '^test result: FAILED\. 0 passed; 1 failed;' <<< "$out"; then
+              echo "::warning title=Timing test too slow on $RUNNER_OS::$TIMING_TEST took $time, over its limit. Accepted for 1.2.6 on $RUNNER_OS, so it doesn't fail this job."
+              exit 0
+            fi
+          fi
+          exit "$code"
