@@ -1987,6 +1987,61 @@ mod tests {
         None
     }
 
+    #[test]
+    fn signing_out_keeps_the_text_as_a_draft_and_the_session_open() {
+        use crate::question::{SignOut, sign_out_for_test};
+        let Some(home) = in_own_home("signing_out_keeps_the_text_as_a_draft_and_the_session_open") else { return };
+        let file = home.join("a.md");
+        std::fs::write(&file, "one\n").unwrap();
+        let (mut app, _) = start();
+        app.auto_save = true;
+        app.spell_on = false;
+        app.agent.settings.open = false;
+        (app.path, app.saved_text, app.text) = (Some(file.clone()), "one\n".into(), "one\n".into());
+        let ctx = egui::Context::default();
+        crate::setup_fonts(&ctx, None, None, None);
+        let mut window = eframe::Frame::_new_kittest();
+        let mut frame = |app: &mut App, time: f64| {
+            let mut raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 800.0))), time: Some(time), ..Default::default() };
+            eframe::App::raw_input_hook(app, &ctx, &mut raw);
+            let mut out = ctx.run_ui(raw, |ui| {
+                eframe::App::logic(app, &ui.ctx().clone(), &mut window);
+                eframe::App::ui(app, ui, &mut window);
+            });
+            out.textures_delta.clear();
+        };
+        frame(&mut app, 1.0);
+        // Each time long after typing stopped: Auto Save would be due.
+        for (how, time) in [(SignOut::Asked, 100.0), (SignOut::Certain, 200.0)] {
+            sign_out_for_test(how);
+            app.text.push_str("typed\n");
+            app.cmds.push(crate::Cmd::Save);
+            frame(&mut app, time);
+            let draft = drafts_dir().unwrap().join(format!("{:016x}.md", app.draft_id));
+            assert_eq!(std::fs::read_to_string(draft).unwrap(), app.text, "{how:?}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\n", "{how:?}: the document isn't saved");
+            assert!(app.drafts.lock.as_ref().is_some_and(|(p, _)| p.exists()) && !app.allow_close, "{how:?}");
+        }
+        // Cancelled: what waited goes on.
+        sign_out_for_test(SignOut::No);
+        frame(&mut app, 201.0);
+        assert_eq!((std::fs::read_to_string(&file).unwrap(), app.cmds.len()), (app.text.clone(), 0));
+        // Or Windows ends it there: the next start (as another process) offers the text.
+        sign_out_for_test(SignOut::Certain);
+        app.text.push_str("more\n");
+        frame(&mut app, 300.0);
+        let (lock, held) = app.drafts.lock.take().unwrap();
+        drop(held);
+        std::fs::rename(&lock, lock.with_file_name("session-4000000001.lock")).unwrap();
+        let id = format!("{:016x}", app.draft_id);
+        let note = drafts_dir().unwrap().join(format!("{id}.info"));
+        let said = std::fs::read_to_string(&note).unwrap().replace(&format!("owner={}\n", std::process::id()), "owner=4000000001\n");
+        std::fs::write(&note, said).unwrap();
+        let (mut next, offered) = start();
+        assert_eq!(offered, [id]);
+        next.drafts_end();
+    }
+
     fn days_ago(n: u64) -> std::time::SystemTime {
         std::time::SystemTime::now() - std::time::Duration::from_secs(n * 86_400)
     }

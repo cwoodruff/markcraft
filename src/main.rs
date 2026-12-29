@@ -3578,6 +3578,15 @@ impl eframe::App for App {
                 ctx.request_repaint();
             }
         }
+        // Signing out of Windows: nothing is asked or saved, and the drafts have all of it.
+        question::set_waiting(self.last_input.1);
+        if question::sign_out() != question::SignOut::No {
+            self.agent_notice(ctx);
+            self.write_drafts();
+            if question::sign_out() == question::SignOut::Certain {
+                self.agent_closing();
+            }
+        }
         // Closing or quitting with unsaved changes: the window has to be seen to ask.
         let show = self.close_unseen(ctx);
         #[cfg(target_os = "macos")]
@@ -3618,8 +3627,13 @@ impl eframe::App for App {
         self.apply_theme(&ctx);
 
         // Run queued commands (menu clicks arrive here).
-        for _ in 0..self.cmds.len() {
+        // Not while signing out of Windows: one could open a dialog.
+        let signing_out = question::sign_out() != question::SignOut::No;
+        for _ in 0..if signing_out { 0 } else { self.cmds.len() } {
             let cmd = self.cmds.remove(0);
+            // It may show a dialog, and nothing can be written while that's open.
+            #[cfg(windows)]
+            self.write_drafts();
             // It may show a dialog, and a quit may arrive meanwhile.
             self.tell_quit(&ctx.input(|i| i.events.clone()));
             self.run(&ctx, cmd);
@@ -3632,7 +3646,9 @@ impl eframe::App for App {
             self.select_range(&ctx, a, b, true);
         }
         self.carry_cursor(&ctx);
-        self.drafts_tick(&ctx);
+        if !signing_out {
+            self.drafts_tick(&ctx); // (Auto Save, which may show an error)
+        }
         self.take_dropped(&ctx);
         if self.spell_on && spell::available() && self.shot.is_none() || std::env::var_os("MW_SPELL").is_some() {
             self.spell.update(&ctx, &self.text);
