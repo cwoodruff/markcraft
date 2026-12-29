@@ -2569,7 +2569,11 @@ mod tests {
     /// Two documents with files, A in front and B in the other tab, and the
     /// assistant asked about A. `acp`: an agent that writes A's file itself.
     fn asked_about_a(name: &str, acp: bool, auto: bool) -> (PathBuf, egui::Context, App) {
-        let dir = std::env::temp_dir().join(format!("markcraft-aim-{name}-{}", std::process::id()));
+        // A folder of its own each time: on Windows the last one can't be cleared
+        // while git, which MarkCraft runs in the background, is still in it.
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("markcraft-aim-{name}-{}-{call}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let doc = |f: &str, text: &str| {
@@ -3142,6 +3146,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         // Two changes to the file, accepted one after the other.
         let (dir, ctx, mut app) = asked_about_a("saved-since", true, false);
+        let a = dir.join("a.md");
         write_file(&ctx, &mut app, &a, "one\n");
         let first = last_change(&app);
         write_file(&ctx, &mut app, &a, "two\n");

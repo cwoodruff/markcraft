@@ -5961,9 +5961,10 @@ mod tests {
     /// Windows can end MarkCraft while a box is open, and nothing is written then.
     #[test]
     fn the_drafts_are_current_when_a_box_opens_that_no_command_asked_for() {
-        let dir = std::env::temp_dir().join(format!("markcraft-box-drafts-{}", std::process::id()));
+        let all = std::env::temp_dir().join(format!("markcraft-box-drafts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&all);
         for how in ["tab button", "auto save", "opening", "saving"] {
-            let _ = std::fs::remove_dir_all(&dir);
+            let dir = all.join(how); // (see `asked_about_a` in agent_panel.rs)
             std::fs::create_dir_all(&dir).unwrap();
             let (file, drafts) = (dir.join("a.md"), dir.join("Drafts"));
             std::fs::write(&file, "one\n").unwrap();
@@ -6010,17 +6011,18 @@ mod tests {
             }
             assert_eq!(drafts_in(&drafts), ["one\ntyped\n"], "{how}");
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&all);
     }
 
     /// Letters in the same frame as what opens a box: they're in their own
     /// document, and in its draft, when the box opens.
     #[test]
     fn letters_that_come_with_a_box_are_in_the_draft_before_it_opens() {
-        let dir = std::env::temp_dir().join(format!("markcraft-box-letters-{}", std::process::id()));
+        let all = std::env::temp_dir().join(format!("markcraft-box-letters-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&all);
         let mut wrong = Vec::new();
         for how in ["tab button", "other tab's button", "middle click", "press and release apart", "auto save", "handed over", "handed over, undrawn", "handed over behind a press"] {
-            let _ = std::fs::remove_dir_all(&dir);
+            let dir = all.join(how); // (see `asked_about_a` in agent_panel.rs)
             std::fs::create_dir_all(&dir).unwrap();
             let (file, drafts) = (dir.join("a.md"), dir.join("Drafts"));
             std::fs::write(&file, "one\n").unwrap();
@@ -6116,7 +6118,7 @@ mod tests {
                 wrong.push(format!("{how}: drafts {kept:?}, documents {texts:?}"));
             }
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&all);
         assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
     }
 
