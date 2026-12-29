@@ -976,7 +976,7 @@ impl App {
         self.switch_tab(ctx, original);
         self.rescan();
         if !errors.is_empty() {
-            let _ = rfd::MessageDialog::new()
+            let _ = self.message_box()
                 .set_level(rfd::MessageLevel::Error)
                 .set_title("Some documents couldn't be saved")
                 .set_description(errors.join("\n"))
@@ -1051,7 +1051,7 @@ impl App {
                 self.last_selection = None;
             }
             Err(e) => {
-                let _ = rfd::MessageDialog::new()
+                let _ = self.message_box()
                     .set_level(rfd::MessageLevel::Error)
                     .set_title("Couldn't open the file")
                     .set_description(format!("{}\n\n{e}", p.display()))
@@ -1095,7 +1095,7 @@ impl App {
                 if self.path.as_ref() == Some(&p) {
                     self.save_failed(self.active, &e);
                 }
-                let _ = rfd::MessageDialog::new()
+                let _ = self.message_box()
                     .set_level(rfd::MessageLevel::Error)
                     .set_title("Couldn't save the file")
                     .set_description(format!("{}\n\n{e}", p.display()))
@@ -1113,7 +1113,7 @@ impl App {
     }
 
     fn save_as(&mut self) -> bool {
-        let mut d = rfd::FileDialog::new().add_filter("Markdown", &["md", "markdown"]).set_file_name("Untitled.md");
+        let mut d = self.file_dialog().add_filter("Markdown", &["md", "markdown"]).set_file_name("Untitled.md");
         if let Some(dir) = self.path.as_ref().and_then(|p| p.parent()).or(self.folder.as_deref()) {
             d = d.set_directory(dir);
         }
@@ -1147,14 +1147,30 @@ impl App {
         (0..self.docs.len()).filter(|&i| self.agent_undecided(i)).map(|i| self.tab_info(i)).filter(|t| t.1).map(|t| t.0).collect()
     }
 
+    /// A message box to fill in and show, with the drafts brought up to date:
+    /// nothing can be written while it's open, and Windows may end MarkCraft
+    /// then (signing out). Every box and dialog that a queued command didn't
+    /// open starts here or in `file_dialog`; `ui` does the same before a command.
+    pub(crate) fn message_box(&mut self) -> rfd::MessageDialog {
+        self.write_drafts();
+        rfd::MessageDialog::new()
+    }
+
+    /// The same for a window that asks for a file or a folder.
+    fn file_dialog(&mut self) -> rfd::FileDialog {
+        self.write_drafts();
+        rfd::FileDialog::new()
+    }
+
     /// The "Save changes?" question; `save` is the label of its first button.
     fn ask_to_save(&mut self, question: String, save: &str) -> Answer {
+        let dialog = self.message_box();
         #[cfg(test)]
         if let Some(answer) = self.drafts.answer {
             self.drafts.asked.push(question);
             return answer;
         }
-        let r = rfd::MessageDialog::new()
+        let r = dialog
             .set_title("Save changes?")
             .set_description(question)
             .set_buttons(rfd::MessageButtons::YesNoCancelCustom(save.into(), "Don't Save".into(), "Cancel".into()))
@@ -2020,7 +2036,8 @@ impl App {
     /// protected folder (OneDrive, iCloud Drive, Documents…).
     fn allow_folder_access(&mut self) {
         let Some(dir) = self.folder.clone() else { return };
-        let picked = rfd::FileDialog::new()
+        let picked = self
+            .file_dialog()
             .set_title("Allow MarkCraft to show this folder")
             .set_directory(&dir)
             .pick_folder();
@@ -4604,13 +4621,16 @@ impl App {
                 });
                 ui.label(egui::RichText::new("Private repositories use the sign-in git already has on this computer.").size(11.0).color(p.faint));
             });
+        let (url, mut parent) = (c.url.clone(), c.parent.clone());
         if pick {
-            if let Some(dir) = rfd::FileDialog::new().set_title("Clone Into").set_directory(&c.parent).pick_folder() {
-                c.parent = dir;
+            if let Some(dir) = self.file_dialog().set_title("Clone Into").set_directory(&parent).pick_folder() {
+                parent = dir;
+                if let Some(c) = &mut self.git_ui.clone {
+                    c.parent = parent.clone();
+                }
             }
         }
         if go {
-            let (url, parent) = (c.url.clone(), c.parent.clone());
             self.git_ui.clone = None;
             self.sidebar = true;
             self.tab = Tab::Changes;
@@ -5709,6 +5729,79 @@ mod tests {
                 }
                 assert_eq!(drafts_in(&drafts), if answer == Answer::Cancel { &["mine\n"][..] } else { &[] }, "{what}");
             }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_window_that_isnt_drawn_looks_for_an_assistants_change_before_it_closes() {
+        let dir = std::env::temp_dir().join(format!("markcraft-undrawn-change-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.md");
+        std::fs::write(&file, "mine\n").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = ask_assistant(&ctx, &file);
+        app.drafts.dir = Some(dir.join("Drafts"));
+        std::fs::write(&file, "the assistant's\n").unwrap();
+        assert_eq!(app.unsaved_count(), 0, "nobody knows yet");
+        let sent = close_undrawn(&mut app, &ctx, 1.0, &[]);
+        assert!(sent.contains(&egui::ViewportCommand::CancelClose) && sent.contains(&egui::ViewportCommand::Minimized(false)), "{sent:?}");
+        assert_eq!((drafts_in(&dir.join("Drafts")), app.agent_undecided(0)), (vec!["mine\n".to_string()], true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Windows can end MarkCraft while a box is open, and nothing is written then.
+    #[test]
+    fn the_drafts_are_current_when_a_box_opens_that_no_command_asked_for() {
+        let dir = std::env::temp_dir().join(format!("markcraft-box-drafts-{}", std::process::id()));
+        for how in ["tab button", "auto save", "opening", "saving"] {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let (file, drafts) = (dir.join("a.md"), dir.join("Drafts"));
+            std::fs::write(&file, "one\n").unwrap();
+            let ctx = egui::Context::default();
+            setup_fonts(&ctx, None, None, None);
+            let mut app = App::for_test();
+            app.spell_on = false;
+            app.load(&file);
+            app.sidebar = false;
+            app.drafts.dir = Some(drafts.clone());
+            app.drafts.answer = Some(Answer::Cancel);
+            question::count_boxes();
+            // The drafts are written now, and next at 6 s.
+            draw_frame(&mut app, &ctx, 1.0, vec![], false);
+            app.text.push_str("typed\n");
+            draw_frame(&mut app, &ctx, 1.5, vec![], false);
+            assert!(drafts_in(&drafts).is_empty(), "{how}: not yet");
+            match how {
+                "tab button" => {
+                    // The × of the only tab, once the pointer is over it.
+                    let at = Pos2::new(22.0, 47.0);
+                    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+                    for (i, events) in [vec![egui::Event::PointerMoved(at)], vec![], vec![button(true)], vec![button(false)]].into_iter().enumerate() {
+                        draw_frame(&mut app, &ctx, 1.6 + i as f64 / 60.0, events, false);
+                    }
+                    assert_eq!(app.drafts.asked.len(), 1, "{how}");
+                }
+                "auto save" => {
+                    app.auto_save = true;
+                    // A folder in its place can't be written to, on any system.
+                    std::fs::remove_file(&file).unwrap();
+                    std::fs::create_dir(&file).unwrap();
+                    draw_frame(&mut app, &ctx, 5.0, vec![], false);
+                    assert_eq!(question::count_boxes(), 1, "{how}");
+                }
+                "opening" => {
+                    app.open_file(&ctx, &dir.join("gone.md"));
+                    assert_eq!(question::count_boxes(), 1, "{how}");
+                }
+                _ => {
+                    assert!(!app.save_to(dir.clone()));
+                    assert_eq!(question::count_boxes(), 1, "{how}");
+                }
+            }
+            assert_eq!(drafts_in(&drafts), ["one\ntyped\n"], "{how}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

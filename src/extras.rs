@@ -1335,7 +1335,8 @@ impl App {
         if self.auto_save && now - self.drafts.last_edit >= AUTO_SAVE_AFTER {
             let failed = self.auto_save_now();
             if !failed.is_empty() {
-                let _ = rfd::MessageDialog::new()
+                let _ = self
+                    .message_box()
                     .set_level(rfd::MessageLevel::Error)
                     .set_title("Auto Save couldn't save")
                     .set_description(format!("{}\n\nAuto Save tries again when the text changes. You can also save it yourself.", failed.join("\n\n")))
@@ -2136,10 +2137,13 @@ mod tests {
             assert_eq!(std::fs::read_to_string(draft).unwrap(), app.text, "{how:?}");
             assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\n", "{how:?}: the document isn't saved");
             assert!(app.drafts.lock.as_ref().is_some_and(|(p, _)| p.exists()) && !app.allow_close, "{how:?}");
+            // Nor once Auto Save would have waited long enough.
+            frame(&mut app, time + 10.0);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\n", "{how:?}: Auto Save waits too");
         }
         // Cancelled: what waited goes on.
         sign_out_for_test(SignOut::No);
-        frame(&mut app, 201.0);
+        frame(&mut app, 211.0);
         assert_eq!((std::fs::read_to_string(&file).unwrap(), app.cmds.len()), (app.text.clone(), 0));
         // Or Windows ends it there: the next start (as another process) offers the text.
         sign_out_for_test(SignOut::Certain);
@@ -2154,6 +2158,45 @@ mod tests {
         std::fs::write(&note, said).unwrap();
         let (mut next, offered) = start();
         assert_eq!(offered, [id]);
+        next.drafts_end();
+    }
+
+    #[test]
+    fn signing_out_while_an_assistants_change_waits_keeps_the_text_from_before() {
+        use crate::question::{SignOut, sign_out_for_test};
+        let Some(home) = in_own_home("signing_out_while_an_assistants_change_waits_keeps_the_text_from_before") else { return };
+        let file = home.join("a.md");
+        std::fs::write(&file, "mine\n").unwrap();
+        let (mut app, _) = start();
+        app.load(&file);
+        let s = &mut app.agent.settings;
+        (s.selected, s.auto_edits) = (0, false);
+        s.agents[0].kind = crate::agent::Kind::Acp;
+        s.agents[0].command = "markcraft-no-such-agent".into();
+        let ctx = egui::Context::default();
+        app.agent_say(&ctx, "Improve this");
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        std::fs::write(&file, "the assistant's\n").unwrap();
+        let mut window = eframe::Frame::_new_kittest();
+        for how in [SignOut::Asked, SignOut::Certain] {
+            sign_out_for_test(how);
+            let _ = ctx.run_logic(&Default::default(), |ctx| eframe::App::logic(&mut app, ctx, &mut window));
+            assert!(app.agent_undecided(app.active) && !app.allow_close, "{how:?}");
+            assert!(app.drafts.lock.as_ref().is_some_and(|(p, _)| p.exists()), "{how:?}: the session stays open");
+        }
+        // Windows ends it. The next start is another process.
+        let (lock, held) = app.drafts.lock.take().unwrap();
+        drop(held);
+        std::fs::rename(&lock, lock.with_file_name("session-4000000001.lock")).unwrap();
+        let note = drafts_dir().unwrap().join(format!("{:016x}.info", app.draft_id));
+        let said = std::fs::read_to_string(&note).unwrap();
+        assert!(said.ends_with("\nassistant=1\n"), "{said}");
+        std::fs::write(&note, said.replace(&format!("owner={}\n", std::process::id()), "owner=4000000001\n")).unwrap();
+        sign_out_for_test(SignOut::No);
+        let (mut next, offered) = start();
+        assert_eq!(offered, [format!("{:016x}", app.draft_id)]);
+        assert_eq!(std::fs::read_to_string(note.with_extension("md")).unwrap(), "mine\n");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "the assistant's\n");
         next.drafts_end();
     }
 
