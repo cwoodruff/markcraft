@@ -12,9 +12,10 @@ path = "src/main.rs"
 [dependencies]
 ab_glyph = "0.2.32"
 arboard = "3.7.0"
-# TeX math: MathJax 4 (vendor/mathjax) runs in the Boa JavaScript engine (src/math.rs).
-# annex-b adds String.substr and friends, which \ce (mhchem) uses.
-boa_engine = { version = "0.21.1", features = ["annex-b"] }
+# TeX math: MathJax 4 (vendor/mathjax) runs in the QuickJS JavaScript engine
+# (src/math.rs). It's C, built with the program: it typesets in about a quarter
+# of the time the Rust engine Boa took, and uses a fifth of the memory.
+rquickjs = "0.15.0"
 # Use the upstream zip 9 security fix until it is published on crates.io.
 docx-rs = { git = "https://github.com/bokuweb/docx-rs", rev = "3b959fa73e6ea78a3c96ab50416407b2c3b8fa7a", default-features = false }
 eframe = "0.37.0"

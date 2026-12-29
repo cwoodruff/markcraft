@@ -1,9 +1,10 @@
-// Makes MathJax quicker in Boa, the JavaScript engine src/math.rs runs it in,
-// without changing what it draws.
+// Makes MathJax quicker in QuickJS, the JavaScript engine src/math.rs runs it
+// in, without changing what it draws.
 //
-// Boa interprets, so some JavaScript that browsers make free costs a lot here:
-// a regex literal is compiled again every time it's reached, and every
-// for-of, [a, b] = c and f(...args) builds an iterator plus an object per step.
+// QuickJS interprets, so some JavaScript that browsers make free costs a lot
+// here, such as making a regex each time its literal is reached, and for-of,
+// [a, b] = c and f(...args), which go through an iterator. (These edits were
+// chosen for Boa, the engine until 1.2.6. In QuickJS they save about a third.)
 // MathJax does thousands of those per equation. build.mjs rewrites them, as it
 // bundles, into plain loops, indexes and calls that do the same thing.
 //

@@ -134,6 +134,10 @@ The newest release is always on the
   one; that includes conversations from earlier versions.
 - Assistant: a damaged file with your conversations (`agent-sessions.json`) is
   left as it is too, and the panel says so.
+- Equations are drawn about four times as fast, and the first one in a document
+  appears sooner, measured on one Mac. They look the same. Deeply nested ones
+  that used to fail are drawn now. A message about a mistake in an equation no
+  longer ends in "(unknown at ...)".
 
 ### 1.2.6
 - Assistant: closing or quitting MarkCraft now says so when the assistant has
@@ -512,7 +516,7 @@ settings.
 | `src/question.rs` | Question and error boxes, and what Windows needs to show them |
 | `src/themes.rs` | Editor themes: built-in ones, custom .json themes and finding their fonts |
 | `src/spell.rs` | Spell checking with the Mac's spell checker |
-| `src/math.rs`, `vendor/mathjax` | Math, typeset by MathJax 4 running in the Boa JavaScript engine |
+| `src/math.rs`, `vendor/mathjax` | Math, typeset by MathJax 4 running in the QuickJS JavaScript engine |
 | `src/files.rs` | The sidebar's folder / article list |
 | `src/paste.rs` | Paste that keeps formatting (HTML / rich text to Markdown) |
 | `src/titlecase.rs` | Capitalize Title in APA, AP, Chicago, MLA, AMA, Bluebook, NYT and sentence case |

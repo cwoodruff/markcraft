@@ -3,7 +3,7 @@
 //   cd vendor/mathjax/build && npm ci && node build.mjs && rm -rf node_modules
 //
 // mathjax.js.gz: entry.js and MathJax bundled into one plain script (with
-// faster.mjs's edits, which make it quicker in Boa), gzipped.
+// faster.mjs's edits, which make it quicker in QuickJS), gzipped.
 // fonts.bin: the MathJax New Computer Modern font's on-demand glyph files
 // (\mathbb, \mathcal, arrows, ...), turned into plain scripts that call
 // globalThis.__mc_font.dynamicSetup, each one gzipped. Layout, repeated:
