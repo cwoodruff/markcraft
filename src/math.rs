@@ -940,7 +940,8 @@ mod tests {
         });
     }
 
-    /// Kinds of nesting, about as deep as MathJax can lay them out.
+    /// Kinds of nesting, about as deep as MathJax can lay them out on a Mac.
+    /// Elsewhere JavaScript may need more stack for each level, and stop sooner.
     const NESTED: &[(&str, &str, usize)] = &[
         ("{", "}", 470),
         (r"\sqrt{", "}", 150),
@@ -967,29 +968,80 @@ mod tests {
         (r"\vcenter{", "}", 150),
     ];
 
+    /// The deepest of this nesting that's drawn, from `n` down. What's too
+    /// deep must be an error; a crash ends the test.
+    fn deepest(open: &str, close: &str, n: usize) -> String {
+        let mut depth = n;
+        loop {
+            let tex = format!("{}x{}", open.repeat(depth), close.repeat(depth));
+            eprintln!("{depth} of {open}"); // the last one is the one that crashed
+            match render(&tex, true, 2.0, [0, 0, 0]) {
+                Ok(_) => return tex,
+                Err(e) => assert_eq!(e, TOO_BIG, "{depth} of {open}"),
+            }
+            depth = depth * 3 / 4;
+            assert!(depth > n / 4, "{open} is only drawn when it's less deep");
+        }
+    }
+
     /// The program's main thread has 1 MB on Windows, and some of it is in use
     /// by the time an export draws: these get half.
+    const SMALL: usize = 512 << 10;
+
     #[test]
     fn deep_nesting_fits_on_a_small_stack() {
         alone("deep_nesting_fits_on_a_small_stack", || {
-            let small = std::thread::Builder::new().stack_size(512 << 10).spawn(|| {
+            let small = std::thread::Builder::new().stack_size(SMALL).spawn(|| {
                 for (open, close, n) in NESTED {
-                    eprintln!("{n} of {open}"); // the last one is the one that crashed
-                    let drawn = render(&format!("{}x{}", open.repeat(*n), close.repeat(*n)), true, 2.0, [0, 0, 0]);
-                    assert!(drawn.is_ok(), "{n} of {open}: {:?}", drawn.err());
+                    deepest(open, close, *n);
                 }
             });
             small.unwrap().join().unwrap();
         });
     }
 
+    /// As many elements inside each other as the SVG reader takes, whatever MathJax makes.
+    fn deepest_svg(n: usize) -> String {
+        let (open, close) = (r#"<g opacity="0.9" transform="translate(1 0)">"#.repeat(n), "</g>".repeat(n));
+        format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="1ex" height="1ex" viewBox="0 -500 900 900">{open}<path d="M0 0H99V99Z"/>{close}</svg>"#)
+    }
+
+    #[test]
+    fn the_deepest_svg_fits_on_a_small_stack() {
+        alone("the_deepest_svg_fits_on_a_small_stack", || {
+            let small = std::thread::Builder::new().stack_size(SMALL).spawn(|| {
+                assert!(draw(&deepest_svg(1_020), 2.0, [0, 0, 0]).is_ok());
+                assert!(draw(&deepest_svg(1_030), 2.0, [0, 0, 0]).is_err());
+                assert!(draw(&deepest_svg(100_000), 2.0, [0, 0, 0]).is_err());
+            });
+            small.unwrap().join().unwrap();
+        });
+    }
+
+    /// The test above means something: the same SVG overflows that stack when
+    /// it's drawn right there. (On Windows only, since elsewhere each crash may
+    /// leave a crash report on the computer.)
+    #[cfg(windows)]
+    #[test]
+    fn the_deepest_svg_overflows_a_small_stack() {
+        if std::env::var_os("MW_MATH_TEST").is_some() {
+            let small = std::thread::Builder::new().stack_size(SMALL).spawn(|| draw_here(&deepest_svg(1_020), 2.0, [0, 0, 0]).is_ok());
+            println!("drawn: {:?}", small.unwrap().join());
+            return;
+        }
+        let test = ["--exact", "math::tests::the_deepest_svg_overflows_a_small_stack", "--nocapture"];
+        let out = std::process::Command::new(std::env::current_exe().unwrap()).args(test).env("MW_MATH_TEST", "1").output().unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(!out.status.success() && text.contains("overflowed its stack"), "{}:\n{text}", out.status);
+    }
+
     #[test]
     fn deep_nesting_can_be_exported() {
         alone("deep_nesting_can_be_exported", || {
             let small = std::thread::Builder::new().stack_size(1 << 20).spawn(|| {
-                let over = format!("$$\n{}x{}\n$$\n", r"\overline{".repeat(950), "}".repeat(950));
+                let over = format!("$$\n{}\n$$\n", deepest(r"\overline{", "}", 950));
                 assert_eq!(into_pictures(&over).matches("@2x.png>)").count(), 1);
-                let md = format!("$$\n{}x{}\n$$\n", r"\cancel{".repeat(380), "}".repeat(380));
+                let md = format!("$$\n{}\n$$\n", deepest(r"\cancel{", "}", 380));
                 assert!(crate::export::to_html(&md, "M").contains("math-block\"><svg"));
                 let to = std::env::temp_dir().join(format!("markcraft-deep-{}", std::process::id()));
                 std::fs::create_dir_all(&to).unwrap();
