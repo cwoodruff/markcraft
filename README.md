@@ -134,10 +134,15 @@ The newest release is always on the
 
 Known issues:
 - On Windows, signing out, restarting or shutting down with unsaved text closes
-  MarkCraft without asking, and the last few seconds of typing can be lost, also
-  with Auto Save on. Earlier text is kept in the recovery drafts and offered at
-  the next start. This version contains a fix, but its last check on Windows
-  isn't done yet, so save before you sign out. Two smaller limits:
+  MarkCraft without asking and without saving, also with Auto Save on. Your text
+  is kept in the recovery drafts and offered at the next start, now with what
+  you typed in the last few seconds too. A few limits are left, so it's still
+  safest to save before you sign out:
+  - If Windows ends MarkCraft while your last keys are still coming in, the
+    recovered text can be slightly off there: a last Backspace or Tab can be
+    missing, and letters typed right after a click can be in the old place.
+    Letters typed right after an arrow key, Delete, a shortcut or an input
+    method's key can be missing.
   - Letters can still be lost if you switch between typing and clicking many
     times while MarkCraft is responding very slowly.
   - If one of MarkCraft's question or file windows is open and the assistant is
@@ -175,6 +180,9 @@ Known issues:
 - Letters typed in the same instant as your first click into the text can be
   lost, most likely in a large document. Letters typed while you hold a mouse
   button down can be lost too.
+- A click on a tab's × can miss if it comes in the same instant as the mouse
+  reaches the tab: nothing happens, or the tab only comes to the front. No text
+  is lost; click again.
 - On Windows, Git's own window can still open for a moment when you commit, pull,
   push, clone, discard changes or switch branches, because Git may ask for a
   password there. Wait until it's gone before you type.
