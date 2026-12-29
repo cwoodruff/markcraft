@@ -914,6 +914,8 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
             }
             Watch { modified: std::fs::metadata(&path).and_then(|m| m.modified()).ok(), path: path.clone(), doc, text, checked: Instant::now(), trusted: false }
         });
+        // The agent may write the file from here on: the text as it is now is kept.
+        self.write_drafts();
         if let Some(c) = &self.agent.conn {
             if c.tx.send(agent::Cmd::Prompt(prompt)).is_ok() {
                 self.agent.busy = true;
@@ -1385,6 +1387,50 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
         let before = self.agent.due_at(&path).map_or_else(|| before.clone(), |d| d.with_endings(&before));
         self.agent.aim.edits.insert(self.agent.items.len(), Made { doc: id, base, drops, passage: false, saved_since: false });
         self.agent.items.push(Item::Edit(Edit { lines, text: now, state: EditState::Waiting, reply: None, disk_before: Some((path, before)) }));
+        self.write_drafts();
+    }
+
+    /// Looks at the files of all sessions' agents now, without waiting for the
+    /// next check. For when leaving has to know what they changed.
+    pub(crate) fn agent_notice(&mut self, ctx: &egui::Context) {
+        let shown = self.agent.active;
+        for k in (0..self.agent.sessions.len()).filter(|&k| k != shown).chain([shown]) {
+            // (The shown session's slot is empty.)
+            if k != shown && self.agent.sessions[k].watch.is_none() {
+                continue;
+            }
+            self.agent.switch_to(k);
+            if let Some(w) = self.agent.watch.as_mut() {
+                w.modified = None; // two writes can have the same time
+            }
+            self.agent_watch_now(ctx);
+            self.agent.switch_to(shown);
+        }
+    }
+
+    /// Whether an assistant's change to the file of tab `i` still waits for an
+    /// answer, and the file hasn't been saved over since.
+    pub(crate) fn agent_undecided(&self, i: usize) -> bool {
+        let Some(path) = self.agent_file(i) else { return false };
+        let a = &self.agent;
+        a.sessions.iter().map(|s| (&s.items, &s.aim)).chain([(&a.items, &a.aim)]).any(|(items, aim)| change_waits(items, aim, path))
+    }
+
+    /// Whether an assistant is at work on the file of tab `i`, and may write it.
+    pub(crate) fn agent_at_file(&self, i: usize) -> bool {
+        let Some(path) = self.agent_file(i) else { return false };
+        let a = &self.agent;
+        let shown = (&a.conn, a.connected, &a.status, &a.watch);
+        a.sessions
+            .iter()
+            .map(|s| (&s.conn, s.connected, &s.status, &s.watch))
+            .chain([shown])
+            .any(|(conn, connected, status, watch)| at_work(conn, connected, status) && watch.as_ref().is_some_and(|w| agent::same_file(&w.path, path)))
+    }
+
+    /// The file of tab `i`.
+    fn agent_file(&self, i: usize) -> Option<&Path> {
+        if i == self.active { self.path.as_deref() } else { self.docs.get(i)?.path.as_deref() }
     }
 
     /// Whether Auto Save leaves the file of tab `i` alone for now: an agent is
@@ -4652,6 +4698,34 @@ read -r l; printf '%s\n' '{{"id":101,"method":"fs/write_text_file","params":{{"p
                     let _ = std::fs::remove_dir_all(&dir);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn leaving_knows_of_a_change_just_made_in_any_session() {
+        for background in [false, true] {
+            let (dir, ctx, mut app) = asked_about("notice", "a\nb\n", false);
+            let a = dir.join("a.md");
+            if background {
+                app.agent.new_session();
+            }
+            let shown = app.agent.active;
+            assert_eq!([0, 1].map(|i| app.agent_at_file(i)), [true, false]);
+            std::fs::write(&a, "a\nbetter\n").unwrap();
+            assert!(!app.agent_undecided(0));
+            app.agent_notice(&ctx);
+            app.agent_notice(&ctx);
+            assert_eq!(app.agent.active, shown);
+            assert_eq!([0, 1].map(|i| app.agent_undecided(i)), [true, false]);
+            assert_eq!((app.text.as_str(), app.unsaved_count()), ("a\nb\n", 1));
+            app.agent.switch_to(0);
+            assert_eq!(app.agent.items.iter().filter(|i| matches!(i, Item::Edit(_))).count(), 1, "one card");
+            done(&ctx, &mut app);
+            assert!(app.agent_undecided(0) && !app.agent_at_file(0), "it still waits after the turn");
+            // Saved over: the file no longer has it.
+            assert!(app.save());
+            assert!(!app.agent_undecided(0));
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
