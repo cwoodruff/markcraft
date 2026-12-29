@@ -4,10 +4,10 @@ MarkCraft comes as a normal installer for each kind of computer:
 
 | Computer | Installer file | What it does |
 | --- | --- | --- |
-| Mac (Apple Silicon or Intel) | `MarkCraft-1.2.6-macOS.dmg` | A disk image: drag MarkCraft into Applications |
-| Windows 10 / 11 | `MarkCraft-1.2.6-Windows-Setup.exe` | A setup wizard with Start Menu and Desktop shortcuts and an uninstaller |
-| Linux (Ubuntu, Debian, Mint, Pop!_OS…) | `markcraft_1.2.6-1_amd64.deb` | A package you open with the Software app |
-| Linux (any other) | `MarkCraft-1.2.6-Linux-x86_64.tar.gz` | A folder with an `install.sh` that installs it for you |
+| Mac (Apple Silicon or Intel) | `MarkCraft-1.2.7-macOS.dmg` | A disk image: drag MarkCraft into Applications |
+| Windows 10 / 11 | `MarkCraft-1.2.7-Windows-Setup.exe` | A setup wizard with Start Menu and Desktop shortcuts and an uninstaller |
+| Linux (Ubuntu, Debian, Mint, Pop!_OS…) | `markcraft_1.2.7-1_amd64.deb` | A package you open with the Software app |
+| Linux (any other) | `MarkCraft-1.2.7-Linux-x86_64.tar.gz` | A folder with an `install.sh` that installs it for you |
 
 Download the installers from the
 [Releases page](https://github.com/cwoodruff/markcraft/releases/latest). You can
@@ -20,7 +20,7 @@ also build them yourself: the Mac one on a Mac (part 1 below; it ends up in the
 
 ### Install
 
-1. Copy `MarkCraft-1.2.6-macOS.dmg` to the Mac (AirDrop, a USB stick or a shared
+1. Copy `MarkCraft-1.2.7-macOS.dmg` to the Mac (AirDrop, a USB stick or a shared
    folder all work).
 2. Double-click the `.dmg`. A window opens showing MarkCraft and your
    Applications folder.
@@ -35,8 +35,9 @@ this version opens normally.
 
 ### Make a new Mac installer yourself (after changes)
 
-You need Rust 1.95 or later (from https://rustup.rs). For an installer that works
-on both kinds of Mac, run this once first:
+You need Rust 1.95 or later (from https://rustup.rs) and a C compiler, which comes
+with Apple's Command Line Tools (`xcode-select --install`). For an installer that
+works on both kinds of Mac, run this once first:
 `rustup target add aarch64-apple-darwin x86_64-apple-darwin`. Without the Intel
 part (`x86_64`) it's only for Apple Silicon.
 
@@ -56,6 +57,9 @@ part (`x86_64`) it's only for Apple Silicon.
 ## 2. Windows and Linux (built by GitHub)
 
 You do this once; after that, new installers are one click away.
+GitHub's computers already have the Rust and C compilers it takes. (To build on
+your own Windows or Linux computer, see "Build it yourself" in
+[README.md](README.md).)
 
 ### Put MarkCraft on GitHub
 
@@ -91,7 +95,7 @@ You do this once; after that, new installers are one click away.
 
 ### Install on Windows
 
-1. Copy `MarkCraft-1.2.6-Windows-Setup.exe` to the laptop and double-click it.
+1. Copy `MarkCraft-1.2.7-Windows-Setup.exe` to the laptop and double-click it.
 2. If you see **"Windows protected your PC"**, click **More info**, then
    **Run anyway** (the installer isn't signed with a paid certificate).
 3. Click **Next**, **Install**, **Finish**. MarkCraft is in the Start Menu and
@@ -105,13 +109,13 @@ No administrator password is needed: it installs just for you.
 ### Install on Linux
 
 **Ubuntu, Debian, Mint, Pop!_OS and similar:** double-click
-`markcraft_1.2.6-1_amd64.deb` and click **Install**, or in a terminal:
+`markcraft_1.2.7-1_amd64.deb` and click **Install**, or in a terminal:
 
 ```
-sudo apt install ./markcraft_1.2.6-1_amd64.deb
+sudo apt install ./markcraft_1.2.7-1_amd64.deb
 ```
 
-**Other Linux:** unpack `MarkCraft-1.2.6-Linux-x86_64.tar.gz`, open the folder
+**Other Linux:** unpack `MarkCraft-1.2.7-Linux-x86_64.tar.gz`, open the folder
 in a terminal and run:
 
 ```
@@ -149,7 +153,7 @@ What that does, and the manual way, on each system:
 
 ## 4. Making a new version
 
-1. In `Cargo.toml` change `version = "1.2.6"` to the new number, e.g. `"1.2.7"`. The About box, every installer and its file name pick it up from there. Then run `cargo check` once in the same folder: it puts the new number in `Cargo.lock` too. Without that the tests on GitHub stop.
+1. In `Cargo.toml` change `version = "1.2.7"` to the new number, e.g. `"1.2.8"`. The About box, every installer and its file name pick it up from there. Then run `cargo check` once in the same folder: it puts the new number in `Cargo.lock` too. Without that the tests on GitHub stop.
 2. Send the changes to GitHub. With the `main` branch checked out, open
    **Terminal** and paste:
 
@@ -170,19 +174,17 @@ What that does, and the manual way, on each system:
 
    GitHub first runs MarkCraft's tests on Mac, Windows and Linux. If they all
    pass, it builds the installers and attaches them to a Release named after
-   the version (e.g. `v1.2.7`), about half an hour after the tests finish.
+   the version (e.g. `v1.2.8`), about half an hour after the tests finish.
    (Or run **Build installers** by hand, as in part 2.)
 
    On each system the test that times 20 equations runs by itself, after all the
    others: beside them it would measure how busy the machine is, not the math.
-   It must pass too, with one exception: for 1.2.6, on Windows and Linux, it only
-   leaves a warning on the run when it's too slow. From the next version number
-   on it has to pass on all three. (`cargo test` on your own computer runs
+   It must pass too, on all three. (`cargo test` on your own computer runs
    everything together.)
 
-   **If a test fails, nothing is built or published**, apart from that exception.
-   Open the **Actions** tab and click the run with the red cross to see which test
-   failed. Fix it, then release again with a new version number.
+   **If a test fails, nothing is built or published.** Open the **Actions** tab
+   and click the run with the red cross to see which test failed. Fix it, then
+   release again with a new version number.
 
 ---
 
@@ -190,7 +192,7 @@ What that does, and the manual way, on each system:
 
 macOS shows this for any app that isn't **signed with an Apple Developer ID and
 notarized** (checked by Apple). MarkCraft isn't malware; macOS just can't tell
-who made it. The installers on the Releases page, 1.2.6 included, aren't signed
+who made it. The installers on the Releases page, 1.2.7 included, aren't signed
 this way. There are two ways to stop the warning.
 
 ### Option A — for everyone, permanently: sign and notarize (needs Apple membership)
