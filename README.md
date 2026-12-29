@@ -78,7 +78,9 @@ including the "Open Anyway" step macOS asks for with each new version.
   interrupted leaves the old file whole (with a few exceptions, see 1.2.4 and
   1.2.6 below).
 - **Math.** `$E=mc^2$` and `$$` blocks are typeset by MathJax, the engine
-  Typora uses, right in the page and in every export.
+  Typora uses, right in the page and in exports. Two exceptions: PDFs and
+  printed pages show an equation inside a line of text as its TeX code, and
+  LaTeX files keep the TeX.
 - **Tables of contents** (`[toc]`), YAML front matter, and optional line
   numbers in code blocks.
 - **Capitalize Title** in APA, AP, Chicago, MLA, AMA, Bluebook or New York Times
@@ -87,9 +89,9 @@ including the "Open Anyway" step macOS asks for with each new version.
   separate editor themes for the formatted and source views (nine built in, or
   your own as a small .json file).
 - **Export and print.** PDF, Word (.docx), HTML, EPUB, LaTeX, RTF and image
-  export, with diagrams included. File ▸ Print uses the system print dialog on
-  the Mac; on Windows and Linux it opens the pages in your PDF viewer, to print
-  from there.
+  export. Diagrams go in as pictures, except in LaTeX, which gets their Mermaid
+  text. File ▸ Print uses the system print dialog on the Mac; on Windows and
+  Linux it opens the pages in your PDF viewer, to print from there.
 - **AI assistant (optional).** A panel on the right (⌘J) for Claude Code and
   GitHub Copilot (through the Agent Client Protocol) and local models in Ollama
   and oMLX. Send it your selection, the current section or the whole document.
@@ -194,7 +196,9 @@ Known issues:
   push, clone, discard changes or switch branches, because Git may ask for a
   password there. Wait until it's gone before you type.
 - On Windows and Linux, **Discard** deletes new files for good, although its
-  question says they go to the Trash. Only the Mac moves them there.
+  question says they go to the Trash. Only the Mac moves them there. A renamed
+  file counts as new: its renamed copy is deleted, and the old one comes back as
+  it was in the last commit.
 
 ### 1.2.5
 - Windows: closing MarkCraft while it's minimized, with unsaved text to ask
@@ -379,6 +383,7 @@ Known issues:
   beside the document.
 - Auto Save (File menu) and Recover Unsaved Drafts after a crash.
 - Math: `$…$` and `$$` blocks typeset by MathJax (as in Typora), in the page and in exports.
+  PDFs and printed pages show math inside a line as its TeX code; LaTeX keeps the TeX.
 - `[toc]` tables of contents, YAML front matter, and line numbers in code blocks.
 - Export as EPUB, LaTeX, RTF and Image.
 - Every menu shortcut now works on Windows and Linux too (Image is Ctrl+Shift+I

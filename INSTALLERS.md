@@ -83,9 +83,11 @@ You do this once; after that, new installers are one click away.
 
    Each one downloads as a `.zip`; double-click it to get the installer out.
 
-> Private repositories get 2,000 free build minutes a month. One full build
-> uses about 250 to 350 of them, because Mac minutes count about ten times. The
-> tests use more on top, and they also run each time you send changes to GitHub.
+> Builds are free in a public repository, like MarkCraft's own. For private
+> ones, a free GitHub account includes $12 of build time a month (December
+> 2026). Our estimate from recent builds: one full build uses about $1.60 to
+> $2.25 of it, mostly for the Mac. The tests use more on top, and they also run
+> each time you send changes to GitHub.
 
 ### Install on Windows
 
