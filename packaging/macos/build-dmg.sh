@@ -42,6 +42,10 @@ case "${1:-}" in
 esac
 check_signing
 
+# The oldest macOS the app runs on, as in Info.plist. Without it, the C code
+# (QuickJS) is compiled for the macOS of the computer that builds it.
+export MACOSX_DEPLOYMENT_TARGET=11.0
+
 echo "==> Building for Apple Silicon"
 cargo build --release --target aarch64-apple-darwin
 BINS=("target/aarch64-apple-darwin/release/MarkCraft")
