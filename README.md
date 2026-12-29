@@ -33,8 +33,8 @@ Each release has:
 | Debian, Ubuntu and similar (x86_64) | `markcraft_<version>-1_amd64.deb` |
 | Other Linux (x86_64) | `MarkCraft-<version>-Linux-x86_64.tar.gz` |
 
-[INSTALLERS.md](INSTALLERS.md) walks through installing on each system, including
-the one-time "Open Anyway" step macOS asks for.
+[INSTALLERS.md](INSTALLERS.md) walks through installing on each system,
+including the "Open Anyway" step macOS asks for with each new version.
 
 ## What it does
 
@@ -100,31 +100,37 @@ The newest release is always on the
 [Releases page](https://github.com/cwoodruff/markcraft/releases/latest).
 
 ### 1.2.6
-- Assistant: closing or quitting MarkCraft while a change of the assistant's to
-  your file still waits for Accept or Reject now says so. **Save** puts your text
-  back in the file, **Don't Save** keeps the assistant's version. This also works
-  for a change made just before you close, and for a document whose tab you
-  closed while the assistant was working: it opens again for the question. Auto
-  Save no longer writes over such a change while MarkCraft is closing.
-- After a crash while the assistant was working, or while its change was still
-  waiting, the next start offers your text from before the change.
+- Assistant: closing or quitting MarkCraft now says so when the assistant has
+  changed your file and you haven't chosen Accept or Reject yet. **Save** puts
+  your text back in the file, **Don't Save** keeps the assistant's version. This
+  also works for a change made just before you close, and for a document whose
+  tab you closed while the assistant was working: it opens again for the
+  question. (If its file was changed once more since, your text opens as an
+  untitled document, and Save asks where to put it.) Auto Save no longer writes
+  over such a change while MarkCraft is closing; if you cancel closing, it can
+  do so again afterwards. A change that's only proposed, and not in the file
+  yet, isn't asked about: it's dropped, and your file stays as it is.
+- After a crash, the next start offers your text from before the assistant's
+  change, if that change was still waiting for Accept or Reject. A change that
+  was already accepted, by you or automatically, isn't covered.
 - Assistant: MarkCraft now notices when a short word you added is dropped, even
   if the same word is elsewhere in the document. The change then waits for you.
   (One rare case is left, see below.)
 - Line endings the assistant changed are now also put back when MarkCraft closes
   without having been able to ask, and when you delete an assistant session just
-  after its last change.
+  after its last change. On the Mac, quitting while a file window is open can
+  still leave them changed.
 - If an export fails, for example because the disk is full, or is interrupted by
-  a crash or power cut, the file that was there stays as it was. The exception is
-  a file MarkCraft has to write into directly, for example in a folder where you
-  can't add files or when the file belongs to someone else: a crash or a disk
-  error can still damage that one. An interrupted export can leave a temporary
-  file in the folder. It's hidden on Mac and Linux; on Windows its name starts
-  with ~markcraft.
+  a crash or power cut, the file that was there stays as it was. The exception
+  is a file MarkCraft has to write into directly, for example in a folder where
+  you can't add files, when the file belongs to someone else, or on Windows when
+  another program has it open: a crash or a disk error can still damage that
+  one. An interrupted export can leave a temporary file in the folder. It's
+  hidden on Mac and Linux; on Windows its name starts with ~markcraft.
 - Recovery drafts: text you chose not to keep with **Don't Save** is no longer
   offered at the next start, and quitting right after saving no longer leaves an
   older draft behind.
-- Equations are typeset about 12% faster, measured on one Mac.
+- Typesetting equations takes about 12% less time, measured on one Mac.
 
 Known issues:
 - On Windows, signing out, restarting or shutting down with unsaved text closes
@@ -135,32 +141,37 @@ Known issues:
   - Letters can still be lost if you switch between typing and clicking many
     times while MarkCraft is responding very slowly.
   - If one of MarkCraft's question or file windows is open and the assistant is
-    in the middle of a change, the file can keep the assistant's line endings.
-- The assistant can still replace something you typed without asking. This mostly
-  matters with **Auto-accept document edits** on, but the first two cases can
+    still working, or its change still waits for you, the file can keep the
+    assistant's line endings.
+- The assistant can still replace something you typed without asking. This
+  mostly matters with **Auto-accept document edits** on, but all three cases can
   also happen after you allow a single edit:
   - It works from an older version of the text, from the file on disk or
     remembered from earlier in the conversation, even though MarkCraft gave it
     the newer one. Then whole sentences can go.
   - Rarely: it rewrites the place where you added a word, and its own sentence
-    has the same word next to the same neighbor. If you made "is safe" into "is
-    not safe" and it writes "is not wet" there, MarkCraft takes your "not" as
-    kept.
-  - Rarely, with that setting on: while it works, you save its document under
-    another name, open the first file again, add words and save. The assistant
-    can then write over that file without asking, and your words are gone from
-    it.
+    has the same word next to the same neighbor. If you made "it is here" into
+    "it is not here" and it writes "it is not there. it is here", your "not" is
+    gone from your sentence, but MarkCraft takes the assistant's "not" for
+    yours.
+  - Rarely: while it works, you save its document under another name, open the
+    first file again, add words and save. The assistant can then write over that
+    file without asking, and your words are gone from it. Its version also
+    replaces the text in the document with the new name.
 
   Until it's fixed: turn that setting off, save before you ask, and wait until
-  the assistant finishes before you type. In an open document, Undo brings your
-  text back until you leave its tab.
-- After **Save As**, choosing Accept for a change to the old file puts it in the
-  new document and replaces the words you typed there. Undo brings them back
-  until you leave the document's tab.
+  the assistant finishes before you type. In the first two cases, Undo brings
+  your text back in an open document until you leave its tab.
+- After **Save As**, accepting a change to the old file puts it in the new
+  document. It replaces words you typed there before the change arrived; the
+  button then says **Accept and Replace**. Undo brings them back until you leave
+  the document's tab.
 - If another program changes a file while the assistant is working on it, or
   after the assistant stopped unexpectedly, MarkCraft takes that for the
   assistant's change, also for a document you've closed. Your own older text can
-  then replace it if you choose Save, or by Auto Save if you cancel closing.
+  then replace it if you save, or by Auto Save, usually once the assistant has
+  finished. For a document you've closed, it can happen if you choose Save when
+  MarkCraft closes, or by Auto Save if you cancel closing.
 - Letters typed in the same instant as your first click into the text can be
   lost, most likely in a large document. Letters typed while you hold a mouse
   button down can be lost too.
