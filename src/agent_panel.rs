@@ -363,17 +363,21 @@ impl Panel {
         if let Some(d) = self.due_at(path) {
             (d.start, d.last) = (raw.into(), raw.into());
         }
-        let shown = (&mut self.watch, &self.items, &mut self.aim);
-        for (watch, items, aim) in self.sessions.iter_mut().map(|s| (&mut s.watch, &s.items, &mut s.aim)).chain([shown]) {
-            if let Some(w) = watch.as_mut().filter(|w| agent::same_file(&w.path, path)) {
-                w.text = raw.to_string();
-                w.modified = None; // look again: the agent may write right after
-            }
+        self.wrote(path, raw);
+        for (items, aim) in self.sessions.iter_mut().map(|s| (&s.items, &mut s.aim)).chain([(&self.items, &mut self.aim)]) {
             for (k, m) in &mut aim.edits {
                 if matches!(items.get(*k), Some(Item::Edit(Edit { disk_before: Some((p, _)), .. })) if agent::same_file(p, path)) {
                     m.saved_since = true;
                 }
             }
+        }
+    }
+
+    /// MarkCraft wrote `raw` to `path`, which is no change of an agent's.
+    fn wrote(&mut self, path: &Path, raw: &str) {
+        for w in self.sessions.iter_mut().map(|s| &mut s.watch).chain([&mut self.watch]).flatten().filter(|w| agent::same_file(&w.path, path)) {
+            w.text = raw.to_string();
+            w.modified = None; // look again: the agent may write right after
         }
     }
 
@@ -1509,7 +1513,8 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
             }
             return true;
         }
-        self.agent.saved(&d.path, &bytes);
+        // (Not `saved`: it still has the assistant's text, and a change that waits goes on waiting.)
+        self.agent.wrote(&d.path, &bytes);
         if self.endings.get(&d.doc) == Some(&kept) {
             self.endings_saved(d.doc, &bytes);
         }
@@ -5048,6 +5053,36 @@ read -r l; printf '%s\n' '{{"id":101,"method":"fs/write_text_file","params":{{"p
                 assert_eq!(drafts.iter().map(|d| plain(&has(&d.file)).into_owned()).collect::<Vec<_>>(), ["a\nb\nmine\n"]);
                 let _ = std::fs::remove_dir_all(&dir);
             }
+        }
+    }
+
+    #[test]
+    fn a_change_can_still_be_decided_after_its_line_endings_were_put_back_unasked() {
+        for how in ["accept", "reject", "delete the session"] {
+            let (dir, ctx, mut app) = asked_about("unasked-decide", "a\r\nb\r\n", false);
+            let a = dir.join("a.md");
+            write_file(&ctx, &mut app, &a, "a\nbetter\n");
+            done(&ctx, &mut app);
+            app.agent_closing_unasked();
+            assert_eq!(has(&a), "a\r\nbetter\r\n", "{how}");
+            let k = last_change(&app);
+            assert!(app.agent_undecided(0) && !app.agent.endings_to_put_back(), "{how}");
+            match how {
+                "accept" => app.agent_edit_decide(&ctx, k, true),
+                "reject" => app.agent_edit_decide(&ctx, k, false),
+                _ => {
+                    assert!(app.agent_delete_leaves().contains("keeps the assistant's version"));
+                    assert!(app.agent_delete_session(&ctx));
+                }
+            }
+            let (text, file) = match how {
+                "accept" => ("a\nbetter\n", "a\r\nbetter\r\n"),
+                "reject" => ("a\nb\n", "a\r\nb\r\n"),
+                _ => ("a\nb\n", "a\r\nbetter\r\n"),
+            };
+            assert_eq!((app.text.as_str(), has(&a).as_str()), (text, file), "{how}");
+            assert!(!app.agent_undecided(0) && errors(&app) == 0, "{how}");
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 

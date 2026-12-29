@@ -6507,6 +6507,55 @@ mod tests {
     }
 
     #[test]
+    fn a_change_still_waits_after_its_line_endings_were_put_back_unasked() {
+        use question::{SignOut, sign_out_for_test};
+        let mut wrong = Vec::new();
+        for end in ["signing out", "forced quit"] {
+            if end == "forced quit" && !cfg!(target_os = "macos") {
+                continue;
+            }
+            for how in ["open", "tab", "folder", "sidebar", "save as"] {
+                let what = format!("{end}, {how}");
+                let (dir, ctx, mut app) = asked_beside_b("unasked", "mine\r\n");
+                let (file, drafts) = (dir.join("a.md"), dir.join("Drafts"));
+                app.drafts.answer = Some(Answer::Cancel);
+                match how {
+                    "open" => {}
+                    "save as" => assert!(app.save_to(dir.join("c.md"))),
+                    _ => leave(&mut app, &ctx, &dir, how),
+                }
+                std::fs::write(&file, "the assistant's\n").unwrap();
+                app.turn_done(&ctx);
+                if end == "signing out" {
+                    sign_out_for_test(SignOut::Asked);
+                    draw_frame(&mut app, &ctx, 1.0, vec![], false);
+                    assert_eq!(std::fs::read_to_string(&file).unwrap(), "the assistant's\n", "{what}: not certain yet");
+                    sign_out_for_test(SignOut::Certain);
+                } else {
+                    #[cfg(target_os = "macos")]
+                    {
+                        macos_open::forced_for_test();
+                        app.quit_asked(&ctx);
+                    }
+                }
+                for time in [10.0, 20.0, 30.0] {
+                    draw_frame(&mut app, &ctx, time, vec![], false);
+                    assert_eq!(std::fs::read_to_string(&file).unwrap(), "the assistant's\r\n", "{what}: put back");
+                    let marked: Vec<_> = extras::list_drafts(&drafts).iter().map(|d| std::fs::read_to_string(d.file.with_extension("info")).unwrap().ends_with("\nassistant=1\n")).collect();
+                    let got = (app.agent_change_waits(&file), drafts_in(&drafts), marked);
+                    if got != (true, vec!["mine\r\n".to_string()], vec![true]) {
+                        wrong.push(format!("{what} at {time}: waits, drafts, assistant=1: {got:?}"));
+                    }
+                }
+                sign_out_for_test(SignOut::No);
+                assert!(app.drafts.asked.is_empty(), "{what}");
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    #[test]
     fn a_closed_document_never_goes_over_what_someone_else_wrote_in_its_file() {
         for now in [Some("someone else's\n"), None] {
             for (answer, to) in [(Answer::Cancel, None), (Answer::Save, None), (Answer::Save, Some("mine.md")), (Answer::DontSave, None)] {
