@@ -940,48 +940,46 @@ mod tests {
         });
     }
 
-    /// Kinds of nesting, about as deep as MathJax can lay them out on a Mac.
-    /// Elsewhere JavaScript may need more stack for each level, and stop sooner.
-    const NESTED: &[(&str, &str, usize)] = &[
-        ("{", "}", 470),
-        (r"\sqrt{", "}", 150),
-        (r"\frac{1}{", "}", 400),
-        ("x^{", "}", 350),
-        (r"\left(", r"\right)", 180),
-        (r"\text{a $", "$}", 180),
-        (r"\mbox{$", "$}", 500),
-        (r"\color{red}{", "}", 250),
-        (r"\href{a}{", "}", 600),
-        (r"\class{a}{", "}", 600),
-        (r"\style{opacity:.9}{", "}", 600),
-        (r"\href{a}{\style{opacity:.9}{", "}}", 300),
-        (r"\overline{", "}", 950),
-        (r"\underline{", "}", 700),
-        (r"\overbrace{", "}", 350),
-        (r"\begin{matrix}", r"\end{matrix}", 250),
-        (r"\phantom{", "}", 250),
-        (r"\cancel{", "}", 380),
-        (r"\enclose{circle}{", "}", 350),
-        (r"\bbox[border:1px solid red]{", "}", 150), // these two get slow deeper down
-        (r"\boxed{", "}", 180),
-        (r"\mathord{", "}", 500),
-        (r"\vcenter{", "}", 150),
+    /// Kinds of nesting, how deep MarkCraft 1.2.6 drew each, and how deep it has
+    /// to be drawn now: on Windows, and on a Mac or Linux. Measured on 2026-12-29
+    /// on GitHub's runners (windows-latest, macos-15, ubuntu-22.04), one level at
+    /// a time. 1.2.6 (the tag v1.2.6) drew the same depth on all three. The other
+    /// two are about nine tenths of the deepest that QuickJS drew there, the lower
+    /// of Mac and Linux; a level takes it more stack on Windows.
+    /// Don't lower one because the test fails: equations got less deep.
+    const NESTED: &[(&str, &str, usize, usize, usize)] = &[
+        ("{", "}", 26, 150, 630),
+        (r"\sqrt{", "}", 26, 150, 455),
+        (r"\frac{1}{", "}", 44, 285, 910),
+        ("x^{", "}", 16, 96, 410),
+        (r"\left(", r"\right)", 58, 330, 910),
+        (r"\text{a $", "$}", 18, 103, 430),
+        (r"\mbox{$", "$}", 24, 148, 630),
+        (r"\color{red}{", "}", 13, 76, 325),
+        (r"\href{a}{", "}", 40, 260, 1_080),
+        (r"\class{a}{", "}", 40, 260, 1_080),
+        (r"\style{opacity:.9}{", "}", 40, 260, 1_080),
+        (r"\href{a}{\style{opacity:.9}{", "}}", 18, 130, 560),
+        (r"\overline{", "}", 37, 230, 950),
+        (r"\underline{", "}", 35, 230, 910),
+        (r"\overbrace{", "}", 15, 90, 385),
+        (r"\begin{matrix}", r"\end{matrix}", 11, 72, 300),
+        (r"\phantom{", "}", 9, 76, 325),
+        (r"\cancel{", "}", 16, 150, 455),
+        (r"\enclose{circle}{", "}", 13, 150, 455),
+        (r"\bbox[border:1px solid red]{", "}", 11, 158, 390),
+        (r"\boxed{", "}", 2, 49, 210),
+        (r"\mathord{", "}", 3, 150, 630),
+        (r"\vcenter{", "}", 0, 150, 400),
     ];
 
-    /// The deepest of this nesting that's drawn, from `n` down. What's too
-    /// deep must be an error; a crash ends the test.
-    fn deepest(open: &str, close: &str, n: usize) -> String {
-        let mut depth = n;
-        loop {
-            let tex = format!("{}x{}", open.repeat(depth), close.repeat(depth));
-            eprintln!("{depth} of {open}"); // the last one is the one that crashed
-            match render(&tex, true, 2.0, [0, 0, 0]) {
-                Ok(_) => return tex,
-                Err(e) => assert_eq!(e, TOO_BIG, "{depth} of {open}"),
-            }
-            depth = depth * 3 / 4;
-            assert!(depth > n / 4, "{open} is only drawn when it's less deep");
-        }
+    /// One of `NESTED`, as deep as it has to be drawn on this system, or `most`.
+    fn nested(open: &str, most: usize) -> String {
+        let (_, close, before, windows, others) = NESTED.iter().find(|n| n.0 == open).unwrap();
+        let n = most.min(if cfg!(windows) { *windows } else { *others });
+        assert!(n >= *before, "{open} was drawn {before} deep in 1.2.6");
+        eprintln!("{n} of {open}"); // the last one is the one that crashed
+        format!("{}x{}", open.repeat(n), close.repeat(n))
     }
 
     /// The program's main thread has 1 MB on Windows, and some of it is in use
@@ -991,12 +989,21 @@ mod tests {
     #[test]
     fn deep_nesting_fits_on_a_small_stack() {
         alone("deep_nesting_fits_on_a_small_stack", || {
-            let small = std::thread::Builder::new().stack_size(SMALL).spawn(|| {
-                for (open, close, n) in NESTED {
-                    deepest(open, close, *n);
+            // Four at a time, each with its own MathJax: the last few are slow this deep.
+            let left = Mutex::new(NESTED.to_vec());
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    let small = std::thread::Builder::new().stack_size(SMALL).spawn_scoped(scope, || {
+                        let mut mathjax = MathJax::new(MEMORY, MOST_MEMORY);
+                        loop {
+                            let Some((open, ..)) = left.lock().unwrap().pop() else { return };
+                            let picture = mathjax.typeset(&nested(open, usize::MAX), true).and_then(|svg| draw(&svg, 2.0, [0, 0, 0]));
+                            assert!(picture.is_ok(), "{open}: {:?}", picture.err());
+                        }
+                    });
+                    small.unwrap();
                 }
             });
-            small.unwrap().join().unwrap();
         });
     }
 
@@ -1039,9 +1046,10 @@ mod tests {
     fn deep_nesting_can_be_exported() {
         alone("deep_nesting_can_be_exported", || {
             let small = std::thread::Builder::new().stack_size(1 << 20).spawn(|| {
-                let over = format!("$$\n{}\n$$\n", deepest(r"\overline{", "}", 950));
+                let over = format!("$$\n{}\n$$\n", nested(r"\overline{", usize::MAX));
                 assert_eq!(into_pictures(&over).matches("@2x.png>)").count(), 1);
-                let md = format!("$$\n{}\n$$\n", deepest(r"\cancel{", "}", 380));
+                // Its picture grows with each level: past 407 it's over MAX_PX at this size, as in 1.2.6.
+                let md = format!("$$\n{}\n$$\n", nested(r"\cancel{", 380));
                 assert!(crate::export::to_html(&md, "M").contains("math-block\"><svg"));
                 let to = std::env::temp_dir().join(format!("markcraft-deep-{}", std::process::id()));
                 std::fs::create_dir_all(&to).unwrap();
