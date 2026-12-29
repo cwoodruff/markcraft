@@ -1335,12 +1335,9 @@ impl App {
         if self.auto_save && now - self.drafts.last_edit >= AUTO_SAVE_AFTER {
             let failed = self.auto_save_now();
             if !failed.is_empty() {
-                let _ = self
-                    .message_box()
-                    .set_level(rfd::MessageLevel::Error)
-                    .set_title("Auto Save couldn't save")
-                    .set_description(format!("{}\n\nAuto Save tries again when the text changes. You can also save it yourself.", failed.join("\n\n")))
-                    .show_box();
+                // This frame's letters aren't in the document yet: see `after_typing`.
+                let what = format!("{}\n\nAuto Save tries again when the text changes. You can also save it yourself.", failed.join("\n\n"));
+                self.later.push(crate::Later::AutoSaveFailed(what));
             }
         } else if self.auto_save && self.dirty() && self.path.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64((AUTO_SAVE_AFTER - (now - self.drafts.last_edit)).max(0.0) + 0.05));
@@ -1852,7 +1849,7 @@ impl App {
                 self.recent.note_folder(&f);
                 self.save_state();
             } else if f.is_file() {
-                self.open_file(ctx, &f);
+                self.open_when_typed(ctx, &f);
             }
         }
         // A hint while a picture is dragged over the window.

@@ -193,6 +193,26 @@ impl Doc {
     }
 }
 
+/// Something that may open a box, waiting until all that was typed before it is
+/// in its document (see `App::after_typing`).
+enum Later {
+    /// The tab whose document has this `draft_id`.
+    CloseTab(u64),
+    Open(PathBuf),
+    AllowFolderAccess,
+    PickCloneFolder,
+    /// What Auto Save couldn't save, and why.
+    AutoSaveFailed(String),
+}
+
+/// Input from a mouse press on that came after typing, for the next frame.
+#[derive(Default)]
+struct Held {
+    events: Vec<egui::Event>,
+    /// How many events that no frame has drawn yet come before them.
+    after: usize,
+}
+
 /// Settings kept between launches (last folder, theme, bars).
 /// macOS: ~/Library/Application Support/MarkCraft, Windows: %APPDATA%\MarkCraft,
 /// Linux: $XDG_CONFIG_HOME/markcraft (or ~/.config/markcraft).
@@ -267,6 +287,8 @@ struct App {
     /// The time of the input eframe has just handed over, and whether any of it
     /// still has to go into the document (see `close_unseen`).
     last_input: (Option<f64>, bool),
+    held: Held,
+    later: Vec<Later>,
     reset_editors: bool,
     restore_cursor: usize,
     /// Selection (editor, start, end) from the last frame the editor had focus.
@@ -463,6 +485,8 @@ impl App {
             allow_close: false,
             close_waits: None,
             last_input: (None, false),
+            held: Held::default(),
+            later: Vec::new(),
             reset_editors: false,
             restore_cursor: 0,
             last_selection: None,
@@ -907,12 +931,79 @@ impl App {
     /// Whether some input isn't in the document yet: of `events`, which the
     /// editor hasn't had, or queued for the next frame.
     fn input_waiting(&self, events: &[egui::Event]) -> bool {
-        use egui::Event as E;
-        !self.cmds.is_empty()
-            || !self.raw_events.is_empty()
-            || events.iter().any(|e| {
-                matches!(e, E::Text(_) | E::Paste(_) | E::PasteImage(_) | E::Cut | E::Key { pressed: true, .. } | E::Ime(egui::ImeEvent::Commit(_)))
-            })
+        !self.cmds.is_empty() || !self.raw_events.is_empty() || !self.held.events.is_empty() || events.iter().any(is_typing)
+    }
+
+    /// Puts the input held back before where it belongs, and holds back a mouse
+    /// press that comes after typing, with all that follows it. A press takes
+    /// the keyboard from the editor before the editor has seen that frame's
+    /// letters, so in one frame they'd be lost.
+    fn hold_presses(&mut self, events: &mut Vec<egui::Event>) {
+        // (What wasn't drawn comes again, in front of what's new.)
+        let at = self.held.after.min(events.len());
+        events.splice(at..at, self.held.events.drain(..));
+        let mut typed = false;
+        let press = events.iter().position(|e| {
+            typed |= is_typing(e);
+            typed && matches!(e, egui::Event::PointerButton { pressed: true, .. })
+        });
+        if let Some(i) = press {
+            self.held = Held { events: events.split_off(i), after: i };
+        }
+    }
+
+    /// Does what may open a box, once all that was typed before is in its own
+    /// document: nothing goes in while a box is open, and Windows may end
+    /// MarkCraft then. Like `closing`, this comes after the editor in `ui`, and
+    /// waits for input that needs another frame. Not while signing out.
+    fn after_typing(&mut self, ctx: &egui::Context) {
+        if self.later.is_empty() || question::sign_out() != question::SignOut::No {
+            return;
+        }
+        ctx.request_repaint();
+        if self.input_waiting(&[]) {
+            return;
+        }
+        for what in std::mem::take(&mut self.later) {
+            match what {
+                Later::CloseTab(id) => {
+                    if let Some(i) = self.agent_tab(id) {
+                        self.close_tab(ctx, i);
+                    }
+                }
+                Later::Open(p) => self.open_file(ctx, &p),
+                Later::AllowFolderAccess => self.allow_folder_access(),
+                Later::PickCloneFolder => self.pick_clone_folder(),
+                Later::AutoSaveFailed(what) => {
+                    let _ = self
+                        .message_box()
+                        .set_level(rfd::MessageLevel::Error)
+                        .set_title("Auto Save couldn't save")
+                        .set_description(what)
+                        .show_box();
+                }
+            }
+        }
+    }
+
+    /// Closes tab `i` after all that was typed before is in its document.
+    fn close_tab_later(&mut self, i: usize) {
+        let id = if i == self.active { &mut self.draft_id } else { &mut self.docs[i].draft_id };
+        if *id == 0 {
+            *id = extras::new_draft_id();
+        }
+        self.later.push(Later::CloseTab(*id));
+    }
+
+    /// Opens a file that came from outside: straight away, unless some typing
+    /// still has to go into the document in front.
+    pub(crate) fn open_when_typed(&mut self, ctx: &egui::Context, p: &Path) {
+        if self.last_input.1 || !self.later.is_empty() {
+            self.later.push(Later::Open(p.to_path_buf()));
+            ctx.request_repaint();
+        } else {
+            self.open_file(ctx, p);
+        }
     }
 
     /// Tells a quit on the Mac whether it can go ahead.
@@ -1984,7 +2075,7 @@ impl App {
                         .corner_radius(CornerRadius::same(5))
                         .min_size(Vec2::new(120.0, 26.0));
                     if ui.add(allow).clicked() {
-                        self.allow_folder_access();
+                        self.later.push(Later::AllowFolderAccess);
                     }
                     #[cfg(target_os = "macos")]
                     {
@@ -2320,7 +2411,7 @@ impl App {
         }
         let ctx = ui.ctx().clone();
         if let Some(i) = close {
-            self.close_tab(&ctx, i);
+            self.close_tab_later(i);
         } else if let Some(i) = switch {
             self.switch_tab(&ctx, i);
         }
@@ -3593,6 +3684,12 @@ fn undecided_question(names: &[String], save: &str) -> String {
     }
 }
 
+/// Whether this input can put something into the document (or take it out).
+fn is_typing(e: &egui::Event) -> bool {
+    use egui::Event as E;
+    matches!(e, E::Text(_) | E::Paste(_) | E::PasteImage(_) | E::Cut | E::Key { pressed: true, .. } | E::Ime(egui::ImeEvent::Commit(_)))
+}
+
 /// What the person chose when asked to save.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Answer {
@@ -3619,7 +3716,7 @@ impl eframe::App for App {
         let handed: Vec<PathBuf> = self.handed_over.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
         if !handed.is_empty() {
             for p in handed {
-                self.open_file(ctx, &p);
+                self.open_when_typed(ctx, &p);
                 #[cfg(target_os = "macos")]
                 macos_open::debug_log(&format!("handed over {}: tabs now {}", p.display(), self.docs.len()));
             }
@@ -3635,7 +3732,7 @@ impl eframe::App for App {
             if !files.is_empty() {
                 for p in files {
                     macos_open::debug_log(&format!("opening {}", p.display()));
-                    self.open_file(ctx, &p);
+                    self.open_when_typed(ctx, &p);
                     macos_open::debug_log(&format!("tabs now: {} (front: {:?})", self.docs.len(), self.path));
                 }
                 // Bring the window back and to the front.
@@ -3681,6 +3778,7 @@ impl eframe::App for App {
             }
         }
         raw.events.append(&mut self.raw_events);
+        self.hold_presses(&mut raw.events);
         self.last_input = (raw.time, self.input_waiting(&raw.events));
         self.tell_quit(&raw.events);
     }
@@ -3850,7 +3948,12 @@ impl eframe::App for App {
             self.format_bar(&ctx, page);
         }
 
+        self.held.after = 0;
+        self.after_typing(&ctx);
         self.closing(&ctx);
+        if !self.held.events.is_empty() {
+            ctx.request_repaint();
+        }
         self.screenshot_tick(&ctx);
         self.tell_quit(&[]);
     }
@@ -4621,14 +4724,9 @@ impl App {
                 });
                 ui.label(egui::RichText::new("Private repositories use the sign-in git already has on this computer.").size(11.0).color(p.faint));
             });
-        let (url, mut parent) = (c.url.clone(), c.parent.clone());
+        let (url, parent) = (c.url.clone(), c.parent.clone());
         if pick {
-            if let Some(dir) = self.file_dialog().set_title("Clone Into").set_directory(&parent).pick_folder() {
-                parent = dir;
-                if let Some(c) = &mut self.git_ui.clone {
-                    c.parent = parent.clone();
-                }
-            }
+            self.later.push(Later::PickCloneFolder);
         }
         if go {
             self.git_ui.clone = None;
@@ -4637,6 +4735,15 @@ impl App {
             self.git_start(ctx, "Cloning…", GitJob::Clone, move || git::clone(&url, &parent).map(|d| d.to_string_lossy().to_string()));
         } else if !open || cancel {
             self.git_ui.clone = None;
+        }
+    }
+
+    /// Asks where to put a clone, while its window is open.
+    fn pick_clone_folder(&mut self) {
+        let Some(parent) = self.git_ui.clone.as_ref().map(|c| c.parent.clone()) else { return };
+        let picked = self.file_dialog().set_title("Clone Into").set_directory(&parent).pick_folder();
+        if let (Some(dir), Some(c)) = (picked, &mut self.git_ui.clone) {
+            c.parent = dir;
         }
     }
 
@@ -5804,6 +5911,206 @@ mod tests {
             assert_eq!(drafts_in(&drafts), ["one\ntyped\n"], "{how}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Letters in the same frame as what opens a box: they're in their own
+    /// document, and in its draft, when the box opens.
+    #[test]
+    fn letters_that_come_with_a_box_are_in_the_draft_before_it_opens() {
+        let dir = std::env::temp_dir().join(format!("markcraft-box-letters-{}", std::process::id()));
+        let mut wrong = Vec::new();
+        for how in ["tab button", "other tab's button", "middle click", "press and release apart", "auto save", "handed over", "handed over, undrawn"] {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let (file, drafts) = (dir.join("a.md"), dir.join("Drafts"));
+            std::fs::write(&file, "one\n").unwrap();
+            let ctx = egui::Context::default();
+            setup_fonts(&ctx, None, None, None);
+            let mut app = App::for_test();
+            app.spell_on = false;
+            app.load(&file);
+            app.sidebar = false;
+            app.drafts.dir = Some(drafts.clone());
+            app.drafts.answer = Some(Answer::Cancel);
+            if how == "other tab's button" {
+                app.docs.push(Doc { text: "other".into(), ..Default::default() });
+            }
+            question::count_boxes();
+            // The editor has the keyboard. The drafts are written now, and next at 6 s.
+            for i in 0..3 {
+                app.select_range(&ctx, 4, 4, true);
+                draw_frame(&mut app, &ctx, 1.0 + f64::from(i) / 60.0, vec![], false);
+            }
+            let letters = || ["Q", "R"].map(|t| egui::Event::Text(t.into())).to_vec();
+            // (The × only takes the main button; the rest of the tab takes the middle one.)
+            let at = Pos2::new(match how { "other tab's button" => 602.0, "middle click" => 200.0, _ => 22.0 }, 47.0);
+            let button = |button, pressed| egui::Event::PointerButton { pos: at, button, pressed, modifiers: Modifiers::NONE };
+            use egui::PointerButton::{Middle, Primary};
+            for i in 0..2 {
+                draw_frame(&mut app, &ctx, 1.1 + f64::from(i) / 60.0, vec![egui::Event::PointerMoved(at)], false);
+            }
+            let mut frames = vec![letters()];
+            let (tx, rx) = channel();
+            app.handed_over = Some(rx);
+            let mut time = 1.2;
+            match how {
+                "middle click" => frames[0].extend([button(Middle, true), button(Middle, false)]),
+                "press and release apart" => {
+                    frames[0].push(button(Primary, true));
+                    frames.push(vec![button(Primary, false)]);
+                }
+                "auto save" => {
+                    // Text from before, and a folder where the file was.
+                    app.text.push_str("two\n");
+                    app.auto_save = true;
+                    std::fs::remove_file(&file).unwrap();
+                    std::fs::create_dir(&file).unwrap();
+                    draw_frame(&mut app, &ctx, time, vec![], false);
+                    assert_eq!(question::count_boxes(), 0, "{how}: not yet");
+                    time = 5.0;
+                }
+                "handed over" | "handed over, undrawn" => tx.send(dir.join("gone.md")).unwrap(),
+                _ => frames[0].extend([button(Primary, true), button(Primary, false)]),
+            }
+            if how == "handed over, undrawn" {
+                // eframe keeps what `logic` alone had for the next frame that's drawn.
+                let mut frame = eframe::Frame::_new_kittest();
+                let mut raw = egui::RawInput { time: Some(time), events: frames.remove(0), ..Default::default() };
+                eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
+                let out = ctx.run_logic(&raw, |ctx| eframe::App::logic(&mut app, ctx, &mut frame));
+                let shown = &out.viewport_commands[&egui::ViewportId::ROOT];
+                assert!(shown.contains(&egui::ViewportCommand::Minimized(false)), "{how}: the window comes to take it in");
+                frames.push(raw.events);
+            }
+            let mut opened = 0;
+            let mut frames = frames.into_iter();
+            for i in 0..6 {
+                draw_frame(&mut app, &ctx, time + f64::from(i) / 60.0, frames.next().unwrap_or_default(), false);
+                opened = question::count_boxes() + app.drafts.asked.len();
+                if opened > 0 {
+                    break;
+                }
+            }
+            assert_eq!(opened, 1, "{how}: one box");
+            let want = if how == "auto save" { "one\nQRtwo\n" } else { "one\nQR" };
+            let kept = drafts_in(&drafts);
+            let texts: Vec<_> = (0..app.docs.len()).map(|i| if i == app.active { app.text.clone() } else { app.docs[i].text.clone() }).collect();
+            let expect = match how {
+                "other tab's button" => vec![want, "other"],
+                "handed over" | "handed over, undrawn" => vec![want, ""],
+                _ => vec![want],
+            };
+            if !kept.iter().any(|t| t == want) || texts != expect {
+                wrong.push(format!("{how}: drafts {kept:?}, documents {texts:?}"));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    /// The buttons that open a system window, which tests can't answer: here
+    /// someone signs out of Windows in that frame, so nothing opens yet.
+    #[test]
+    fn a_button_that_opens_a_box_waits_for_the_letters_and_for_signing_out() {
+        use question::{SignOut, sign_out_for_test};
+        let dir = std::env::temp_dir().join(format!("markcraft-button-letters-{}", std::process::id()));
+        for how in ["×", "Allow Access…", "Choose…"] {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let (file, drafts) = (dir.join("a.md"), dir.join("Drafts"));
+            std::fs::write(&file, "one\n").unwrap();
+            let ctx = egui::Context::default();
+            setup_fonts(&ctx, None, None, None);
+            let mut app = App::for_test();
+            app.spell_on = false;
+            app.load(&file);
+            app.sidebar = how == "Allow Access…";
+            app.drafts.dir = Some(drafts.clone());
+            app.drafts.answer = Some(Answer::Cancel);
+            match how {
+                "Allow Access…" => {
+                    app.tab = Tab::Files;
+                    app.folder = Some(dir.clone());
+                    app.tree = Some(files::Folder { name: String::new(), articles: Vec::new(), blocked: true });
+                    app.blocked_retry = f64::MAX; // (Looking again would find that it isn't.)
+                }
+                "Choose…" => app.git_ui.clone = Some(CloneUi { url: String::new(), parent: dir.clone() }),
+                _ => app.docs.push(Doc::default()),
+            }
+            let mut frame = |app: &mut App, i: u32, events: Vec<egui::Event>| {
+                let mut window = eframe::Frame::_new_kittest();
+                let mut raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 900.0))),
+                    time: Some(1.0 + f64::from(i) / 60.0),
+                    events,
+                    focused: true,
+                    ..Default::default()
+                };
+                eframe::App::raw_input_hook(app, &ctx, &mut raw);
+                let mut out = ctx.run_ui(raw, |ui| {
+                    eframe::App::logic(app, &ui.ctx().clone(), &mut window);
+                    eframe::App::ui(app, ui, &mut window);
+                });
+                out.textures_delta.clear();
+                out.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == how => Some(t.visual_bounding_rect().center()),
+                    _ => None,
+                })
+            };
+            let mut at = None;
+            for i in 0..4 {
+                app.select_range(&ctx, 4, 4, true);
+                at = frame(&mut app, i, vec![]);
+            }
+            let at = at.unwrap_or_else(|| panic!("no {how}"));
+            for i in 4..6 {
+                frame(&mut app, i, vec![egui::Event::PointerMoved(at)]);
+            }
+            let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            sign_out_for_test(SignOut::Asked);
+            frame(&mut app, 6, vec![egui::Event::Text("Q".into()), press(true), press(false)]);
+            assert!(app.later.is_empty(), "{how}: the letter goes first");
+            frame(&mut app, 7, vec![]);
+            assert_eq!((app.text.as_str(), drafts_in(&drafts)), ("one\nQ", vec!["one\nQ".to_string()]), "{how}");
+            frame(&mut app, 8, vec![]);
+            assert!(app.drafts.asked.is_empty(), "{how}: nothing is asked while signing out");
+            match (how, app.later.as_slice()) {
+                ("Allow Access…", [Later::AllowFolderAccess]) | ("Choose…", [Later::PickCloneFolder]) => app.later.clear(),
+                ("×", [Later::CloseTab(_)]) => {}
+                _ => panic!("{how}: {} waiting", app.later.len()),
+            }
+            // Cancelled: the tab button's question comes now.
+            sign_out_for_test(SignOut::No);
+            frame(&mut app, 9, vec![]);
+            assert_eq!((app.drafts.asked.len(), app.later.len()), (usize::from(how == "×"), 0), "{how}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Input that's held back keeps its place, also while the window isn't drawn.
+    #[test]
+    fn a_press_after_typing_waits_a_frame_and_keeps_its_place() {
+        let press = |pressed| egui::Event::PointerButton { pos: Pos2::ZERO, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let text = |t: &str| egui::Event::Text(t.into());
+        let mut app = App::for_test();
+        // Without typing before it, nothing waits.
+        let mut events = vec![press(true), press(false), text("a")];
+        app.hold_presses(&mut events);
+        assert_eq!((events.len(), app.held.events.len()), (3, 0));
+        // Twice not drawn: eframe hands over the same events again, with new ones.
+        let mut events = vec![text("a"), press(true), press(false), text("b")];
+        app.hold_presses(&mut events);
+        assert_eq!(events, [text("a")]);
+        assert!(app.input_waiting(&[]));
+        events.push(text("c"));
+        app.hold_presses(&mut events);
+        assert_eq!(events, [text("a")]);
+        // Drawn: the rest follows in order.
+        app.held.after = 0;
+        let mut events = vec![text("d")];
+        app.hold_presses(&mut events);
+        assert_eq!(events, [press(true), press(false), text("b"), text("c"), text("d")]);
+        assert!(!app.input_waiting(&[]));
     }
 
     /// In a process of its own, for its own Drafts folder.
