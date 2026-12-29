@@ -1106,7 +1106,7 @@ fn local_network_hint(url: &str) -> &'static str {
         Some(url::Host::Ipv6(ip)) => ip.segments()[0] & 0xfe00 == 0xfc00 || ip.segments()[0] & 0xffc0 == 0xfe80,
         None => false,
     };
-    if cfg!(target_os = "macos") && near { " If it is running, allow MarkCraft in System Settings > Privacy & Security > Local Network, then try again." } else { "" }
+    if cfg!(target_os = "macos") && near { " If it is running and this Mac has macOS 15 or later, allow MarkCraft in System Settings > Privacy & Security > Local Network, then try again." } else { "" }
 }
 
 fn connected_note(name: &str, model: &str, other: &Option<String>) -> String {
@@ -1275,26 +1275,29 @@ fn local_turn(url: &str, model: &str, history: &mut Vec<Value>, tools_ok: &mut b
             history.push(json!({ "role": "assistant", "content": content }));
             return Ok(if finish == "length" { "max_tokens" } else { "end_turn" }.into());
         }
+        let read: Vec<Result<Value, String>> = calls.iter().map(|(_, name, args)| tool_arguments(name, args)).collect();
         let tool_calls: Vec<Value> = calls
             .iter()
             .enumerate()
             .map(|(k, (id, name, args))| {
                 let id = if id.is_empty() { format!("call_{k}") } else { id.clone() };
+                // (Some servers refuse a history with arguments they can't read.)
+                let args = if read[k].is_ok() && !args.trim().is_empty() { args.as_str() } else { "{}" };
                 json!({ "id": id, "type": "function", "function": { "name": name, "arguments": args } })
             })
             .collect();
         history.push(json!({ "role": "assistant", "content": content, "tool_calls": tool_calls }));
-        for (k, (_, name, args)) in calls.iter().enumerate() {
+        for (k, (_, name, _)) in calls.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 return Ok("cancelled".into());
             }
             let id = tool_calls[k]["id"].as_str().unwrap_or("").to_string();
-            let a: Value = serde_json::from_str(args).unwrap_or(json!({}));
+            let title = tool_title(name, read[k].as_ref().unwrap_or(&Value::Null));
             let step = format!("t{}-{k}", history.len());
-            w.send(Ev::Step { id: step.clone(), title: tool_title(name, &a), status: "in_progress".into() });
-            let result = run_local_tool(name, &a, w);
+            w.send(Ev::Step { id: step.clone(), title: title.clone(), status: "in_progress".into() });
+            let result = read[k].clone().and_then(|a| run_local_tool(name, &a, w));
             let ok = result.is_ok();
-            w.send(Ev::Step { id: step, title: tool_title(name, &a), status: if ok { "completed".into() } else { "failed".into() } });
+            w.send(Ev::Step { id: step, title, status: if ok { "completed".into() } else { "failed".into() } });
             history.push(json!({ "role": "tool", "tool_call_id": id, "content": result.unwrap_or_else(|e| format!("Error: {e}")) }));
         }
     }
@@ -1325,7 +1328,7 @@ fn refusal(url: &str, code: Option<u16>, body: &str, earlier: usize, whole: usiz
     if new_session {
         format!("This conversation has grown too long for this model{numbers}. Start a new session with New at the top of the panel, and send your message again there.")
     } else {
-        format!("The document and conversation are too long for this model{numbers}. Send less: choose Selection or Section under the message box. Or use a model with a larger limit.")
+        format!("The document and conversation are too long for this model{numbers}. Select some text, then choose Selection under the message box, or choose Section there. Or use a model with a larger limit.")
     }
 }
 
@@ -1379,6 +1382,19 @@ fn thousands(n: u64) -> String {
     d.char_indices().map(|(i, c)| if i > 0 && (d.len() - i) % 3 == 0 { format!(",{c}") } else { c.to_string() }).collect()
 }
 
+/// The arguments of a local model's tool call, or what to tell the model when
+/// they can't be read: it may have broken off in the middle.
+fn tool_arguments(name: &str, args: &str) -> Result<Value, String> {
+    // (Some servers send nothing for a tool that takes nothing.)
+    let args = if args.trim().is_empty() { "{}" } else { args };
+    let why = match serde_json::from_str::<Value>(args) {
+        Ok(a) if a.is_object() => return Ok(a),
+        Ok(_) => "aren't a JSON object".to_string(),
+        Err(e) => format!("aren't complete, valid JSON ({e})"),
+    };
+    Err(format!("{name} wasn't run, because its arguments {why}. Call it again with all its arguments in one JSON object."))
+}
+
 fn tool_title(name: &str, a: &Value) -> String {
     match name {
         "read_document" => "Read the document".into(),
@@ -1396,6 +1412,11 @@ fn short(s: &str) -> String {
 }
 
 fn run_local_tool(name: &str, a: &Value, w: &Waker) -> Result<String, String> {
+    // An argument it can't do without. (It can be "", but only if the model says so.)
+    let text = |key: &str| {
+        let why = if a[key].is_null() { "is missing" } else { "isn't a string" };
+        a[key].as_str().ok_or_else(|| format!("{name} wasn't run, because \"{key}\" {why}. Call it again with \"{key}\" as a string."))
+    };
     let ask = |ev: fn(Sender<String>) -> Ev| {
         let (tx, rx) = mpsc::channel();
         w.send(ev(tx));
@@ -1409,9 +1430,7 @@ fn run_local_tool(name: &str, a: &Value, w: &Waker) -> Result<String, String> {
     match name {
         "read_document" => ask(|reply| Ev::ReadDoc { reply }),
         "edit_document" => {
-            let old = a["old_text"].as_str().unwrap_or("");
-            let new = a["new_text"].as_str().unwrap_or("");
-            let (old, new) = (&*plain(old), &*plain(new));
+            let (old, new) = (&*plain(text("old_text")?), &*plain(text("new_text")?));
             // (The model isn't shown this text.)
             let doc = ask(|reply| Ev::ReadPart { reply })?;
             let n = if old.is_empty() { 0 } else { doc.matches(old).count() };
@@ -1421,10 +1440,14 @@ fn run_local_tool(name: &str, a: &Value, w: &Waker) -> Result<String, String> {
                 _ => Err("old_text appears more than once; include more of the passage.".into()),
             }
         }
-        "replace_document" => write(&|reply| Ev::WriteDoc { text: a["text"].as_str().unwrap_or("").to_string(), approved: false, reply }).map(|_| "Done.".into()),
+        "replace_document" => {
+            let new = text("text")?;
+            write(&|reply| Ev::WriteDoc { text: new.to_string(), approved: false, reply }).map(|_| "Done.".into())
+        }
         "save_document" | "open_file" => {
+            let arg = if name == "open_file" { text("path")?.to_string() } else { String::new() };
             let (tx, rx) = mpsc::channel();
-            w.send(Ev::Action { what: name.to_string(), arg: a["path"].as_str().unwrap_or("").to_string(), reply: tx });
+            w.send(Ev::Action { what: name.to_string(), arg, reply: tx });
             rx.recv().map_err(|_| "the app closed".to_string())?
         }
         _ => Err(format!("There's no tool called {name}.")),
@@ -1983,7 +2006,7 @@ pub(crate) mod tests {
     #[test]
     fn a_refusal_is_said_in_plain_words() {
         let say = |body: &str| refusal("U", Some(400), body, 0, 1000);
-        let less = "Send less: choose Selection or Section under the message box. Or use a model with a larger limit.";
+        let less = "Select some text, then choose Selection under the message box, or choose Section there. Or use a model with a larger limit.";
         let both = format!("The document and conversation are too long for this model: 31,204 tokens, and it takes at most 24,576 (1,000 tokens are about 750 words). {less}");
         for body in [
             r#"{"error":{"message":"This model's maximum context length is 24576 tokens. However, you requested 31204 tokens (30180 in the messages, 1024 in the tools).","code":"context_length_exceeded"}}"#,
@@ -2170,6 +2193,95 @@ pub(crate) mod tests {
                 _ => {}
             }
         }
+    }
+
+    /// A reply that calls a tool with these arguments, and ends with `end`.
+    fn call(name: &str, args: &str, end: &str) -> (&'static str, &'static str) {
+        let v = json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "a", "function": { "name": name, "arguments": args } }] } }] });
+        (OK, format!("data: {v}\n\n{end}").leak())
+    }
+    const FINISHED: &str = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n";
+
+    /// Sends a message, lets every tool do what it asks, and gives what they
+    /// asked for (reading aside), the steps that failed and how the turn ended.
+    fn let_it(conn: &Conn) -> (Vec<String>, usize, String) {
+        let (mut did, mut failed) = (Vec::new(), 0);
+        conn.tx.send(Cmd::Prompt("x".into())).unwrap();
+        loop {
+            match conn.rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap() {
+                Ev::ReadDoc { reply } | Ev::ReadPart { reply } => drop(reply.send("one two".into())),
+                Ev::WriteDoc { text, reply, .. } | Ev::EditDoc { text, reply, .. } => {
+                    did.push(text);
+                    let _ = reply.send(Ok(()));
+                }
+                Ev::Action { what, arg, reply } => {
+                    did.push(format!("{what} {arg}"));
+                    let _ = reply.send(Ok("Done.".into()));
+                }
+                Ev::Step { status, .. } => failed += usize::from(status == "failed"),
+                Ev::Done(r) => return (did, failed, r),
+                Ev::Error(e) => panic!("{e}"),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn a_tool_call_that_cant_be_read_isnt_run_and_the_model_is_told() {
+        let json = "aren't complete, valid JSON";
+        for (name, args, end, told) in [
+            // The connection closed in the middle, without a finish_reason.
+            ("replace_document", r##"{"text": "# Onl"##, "", json),
+            ("replace_document", r##"{"text": "# Only" "x"##, FINISHED, json),
+            ("replace_document", r##"{"content": "# New text"}"##, FINISHED, "\"text\" is missing"),
+            ("edit_document", r#"{"old_text": "one"}"#, FINISHED, "\"new_text\" is missing"),
+            ("edit_document", r#"{"new_text": "three"}"#, FINISHED, "\"old_text\" is missing"),
+            ("edit_document", r#"{"old_text": "one", "new_text": null}"#, FINISHED, "\"new_text\" is missing"),
+            ("edit_document", r#"{"old_text": "one", "new_text": 3}"#, FINISHED, "\"new_text\" isn't a string"),
+            ("edit_document", r#"{"old_text": ["one"], "new_text": ""}"#, FINISHED, "\"old_text\" isn't a string"),
+            ("replace_document", r#"{"text": {"a": "b"}}"#, FINISHED, "\"text\" isn't a string"),
+            ("replace_document", r#""new""#, FINISHED, "aren't a JSON object"),
+            ("replace_document", "", FINISHED, "\"text\" is missing"),
+            ("open_file", "{}", FINISHED, "\"path\" is missing"),
+            ("open_file", r#"{"path": 1}"#, FINISHED, "\"path\" isn't a string"),
+            ("open_file", r#"{"path": "/a"#, "", json),
+            ("save_document", "{", "", json),
+            ("read_document", "[]", FINISHED, "aren't a JSON object"),
+        ] {
+            let (url, asked) = chat_server(vec![call(name, args, end), (OK, HELLO)].leak());
+            assert_eq!(let_it(&chat_with(&url)), (vec![], 1, "end_turn".into()), "{name} {args}");
+            asked.recv().unwrap();
+            let sent = asked.recv().unwrap();
+            let [.., tried, result] = &sent["messages"].as_array().unwrap()[..] else { panic!() };
+            let result_text = result["content"].as_str().unwrap();
+            assert!(result_text.starts_with(&format!("Error: {name} wasn't run, because")) && result_text.contains(told), "{args}: {result_text}");
+            // The call stays, with its result and arguments any server can read.
+            assert_eq!((&tried["tool_calls"][0]["id"], &result["tool_call_id"]), (&json!("a"), &json!("a")));
+            let kept = tried["tool_calls"][0]["function"]["arguments"].as_str().unwrap();
+            assert!(serde_json::from_str::<Value>(kept).unwrap().is_object(), "{args}: {kept}");
+        }
+    }
+
+    #[test]
+    fn a_tool_call_that_says_empty_is_run() {
+        for (name, args, want) in [
+            ("replace_document", r#"{"text": ""}"#, &[""][..]),
+            ("edit_document", r#"{"old_text": "one ", "new_text": ""}"#, &["two"]),
+            ("save_document", "", &["save_document "]),
+            ("open_file", r#"{"path": "/a.md"}"#, &["open_file /a.md"]),
+            ("read_document", "", &[]),
+        ] {
+            let (url, _asked) = chat_server(vec![call(name, args, FINISHED), (OK, HELLO)].leak());
+            let (did, failed, end) = let_it(&chat_with(&url));
+            assert_eq!((&did[..], failed, &*end), (&want.iter().map(|s| s.to_string()).collect::<Vec<_>>()[..], 0, "end_turn"), "{name} {args}");
+        }
+    }
+
+    #[test]
+    fn a_model_that_keeps_calling_wrongly_is_stopped() {
+        let (url, asked) = chat_server(vec![call("replace_document", "{", FINISHED); 50].leak());
+        assert_eq!(let_it(&chat_with(&url)), (vec![], 10, "max_turn_requests".into()));
+        assert_eq!(asked.try_iter().count(), 10);
     }
 
     #[test]
