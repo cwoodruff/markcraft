@@ -8,6 +8,9 @@
 // MathJax does thousands of those per equation. build.mjs rewrites them, as it
 // bundles, into plain loops, indexes and calls that do the same thing.
 //
+// A few edits at the end of the list are for something else: they tell
+// src/math.rs what an equation defines.
+//
 // Each edit must match MathJax's source exactly the number of times given, so
 // a new MathJax version stops the build instead of quietly losing an edit. The
 // general rewrites at the end are counted too (see expected).
@@ -489,6 +492,76 @@ export class LiteBase extends`],
     `return Array.from(text).map((c) => c.codePointAt(0));`,
     `return text.length === 1 ? [text.charCodeAt(0)] : Array.from(text).map((c) => c.codePointAt(0));`],
 ];
+
+// Everything MathJax remembers from one equation to the next goes through one
+// of these edits, which say so to src/math.rs: \newcommand, \def, \let and the
+// like, colours, labels, and the sizes and fonts given to \unicode. math.rs uses
+// it to put them back when MathJax had to be started again. __mc_defined(what,
+// changed) is math.rs's; it returns true to have the equation stop there.
+// They change nothing about speed or drawing.
+edits.push(
+  ['input/tex/Token.js', 1, `export class Token {`,
+    `function same(a, b) {
+    if (a === b) return true;
+    if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+    const type = Object.getPrototypeOf(a);
+    if (type !== Object.getPrototypeOf(b)) return false;
+    if (type !== Object.prototype && type !== Array.prototype && type !== Token.prototype && type !== Macro.prototype) return false;
+    const names = Object.keys(a);
+    return names.length === Object.keys(b).length && names.every((name) => Object.hasOwn(b, name) && same(a[name], b[name]));
+}
+export function defined(what, before, now) {
+    if (globalThis.__mc_defined(what, !same(before, now))) throw new Error('stop');
+}
+export function define(map, name, token) {
+    const before = map.lookup(name);
+    map.add(name, token);
+    defined(map.name + ' ' + name, before, token);
+}
+export function forget(map, name) {
+    const before = map.lookup(name);
+    map.remove(name);
+    defined(map.name + ' ' + name, before, undefined);
+}
+export class Token {`],
+  ['input/tex/newcommand/NewcommandUtil.js', 1, `import { Macro, Token } from '../Token.js';`,
+    `import { Macro, Token, define, forget } from '../Token.js';`],
+  ['input/tex/newcommand/NewcommandUtil.js', 1, `macros.remove(name);`, `forget(macros, name);`],
+  ['input/tex/newcommand/NewcommandUtil.js', 1, `macros.remove(cs);`, `forget(macros, cs);`],
+  ['input/tex/newcommand/NewcommandUtil.js', 1, `delims.remove(cs);`, `forget(delims, cs);`],
+  ['input/tex/newcommand/NewcommandUtil.js', 2, `macros.add(cs, `, `define(macros, cs, `],
+  ['input/tex/newcommand/NewcommandUtil.js', 2, `delims.add(cs, `, `define(delims, cs, `],
+  ['input/tex/newcommand/NewcommandUtil.js', 1, `envs.add(env, `, `define(envs, env, `],
+  ['input/tex/color/ColorUtil.js', 1, `this.userColors.set(name, normalized);`,
+    `const before = this.userColors.get(name);
+        this.userColors.set(name, normalized);
+        defined('color ' + name, before, normalized);`],
+  ['input/tex/color/ColorUtil.js', 1, `import TexError from '../TexError.js';`,
+    `import TexError from '../TexError.js';
+import { defined } from '../Token.js';`],
+  ['input/tex/Tags.js', 1, `        Object.assign(this.allLabels, this.labels);`,
+    `        const text = (label) => label && label.tag + ' ' + label.id;
+        Object.keys(this.labels).forEach((name) => {
+            const before = this.allLabels[name];
+            this.allLabels[name] = this.labels[name];
+            defined('label ' + name, text(before), text(this.labels[name]));
+        });`],
+  ['input/tex/Tags.js', 1, `import TexParser from './TexParser.js';`,
+    `import TexParser from './TexParser.js';
+import { defined } from './Token.js';`],
+  ['input/tex/unicode/UnicodeConfiguration.js', 1, `        const variant = parser.stack.env.font;`,
+    `        if (HDsplit || font) {
+            if (font) UnicodeCache[N][2] = font;
+            defined('unicode ' + N, before, UnicodeCache[N].join());
+        }
+        const variant = parser.stack.env.font;`],
+  ['input/tex/unicode/UnicodeConfiguration.js', 1, `        if (!UnicodeCache[N]) {`,
+    `        const before = UnicodeCache[N] ? UnicodeCache[N].join() : undefined;
+        if (!UnicodeCache[N]) {`],
+  ['input/tex/unicode/UnicodeConfiguration.js', 1, `import TexError from '../TexError.js';`,
+    `import TexError from '../TexError.js';
+import { defined } from '../Token.js';`],
+);
 
 /** The edits above, plus the loops over arrays that every file has. */
 export const faster = {

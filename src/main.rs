@@ -21,6 +21,7 @@ mod line_endings;
 mod live;
 mod made_here;
 mod math;
+mod math_memory;
 #[cfg(target_os = "macos")]
 mod macos_open;
 mod menu;

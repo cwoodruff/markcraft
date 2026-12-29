@@ -577,7 +577,7 @@ settings.
 | `src/question.rs` | Question and error boxes, and what Windows needs to show them |
 | `src/themes.rs` | Editor themes: built-in ones, custom .json themes and finding their fonts |
 | `src/spell.rs` | Spell checking with the Mac's spell checker |
-| `src/math.rs`, `vendor/mathjax` | Math, typeset by MathJax 4 running in the QuickJS JavaScript engine |
+| `src/math.rs`, `src/math_memory.rs`, `vendor/mathjax` | Math, typeset by MathJax 4 running in the QuickJS JavaScript engine |
 | `src/files.rs` | The sidebar's folder / article list |
 | `src/paste.rs` | Paste that keeps formatting (HTML / rich text to Markdown) |
 | `src/titlecase.rs` | Capitalize Title in APA, AP, Chicago, MLA, AMA, Bluebook, NYT and sentence case |

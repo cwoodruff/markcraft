@@ -4,8 +4,9 @@ The files in vendor/mathjax (mathjax.js.gz, fonts.bin) are built from:
   mhchemParser 4.2.1 (mhchemparser), Copyright (c) Martin Hensel, Apache License 2.0
 
 These files are modified from the originals. MarkCraft's build rewrites parts of
-MathJax's JavaScript to run faster (build/faster.mjs lists every change), changes
-how the font's files load, and bundles and minifies the result (build/build.mjs).
+MathJax's JavaScript to run faster and to report what an equation defines
+(build/faster.mjs lists every change), changes how the font's files load, and
+bundles and minifies the result (build/build.mjs).
 
 The Apache License 2.0 follows.
 

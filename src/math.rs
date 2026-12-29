@@ -2,7 +2,7 @@
 //!
 //! The typesetting is MathJax 4 with its SVG output and New Computer Modern
 //! font, the same as Typora, running in the QuickJS JavaScript engine on one
-//! background thread ("mathjax"). The engine and the font's glyph files are
+//! background thread ("mathjax", in memory of its own: math_memory.rs). The engine and the font's glyph files are
 //! inside the program (vendor/mathjax, see vendor/mathjax/build to rebuild
 //! them); nothing is fetched at run time. MathJax draws glyphs as paths, so
 //! no fonts are needed (except for characters its font lacks, like Chinese
@@ -12,13 +12,16 @@
 //! The first equation takes a moment (about 0.05 s) while MathJax starts;
 //! after that most take 0.3 to 5 milliseconds. MathJax uses about 25 MB of
 //! memory once started. Every function here can be called from any thread:
-//! the equations queue up for the one "mathjax" thread.
+//! the equations queue up for the one "mathjax" thread, and are drawn on
+//! threads with room for deep nesting.
 
 use eframe::egui;
 use resvg::{tiny_skia, usvg};
+use crate::math_memory::{Allocator, Memory};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
+use std::mem::ManuallyDrop;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
@@ -42,6 +45,7 @@ const PAD: u32 = 2;
 const MAX_PX: f32 = 8192.0;
 
 const TOO_BIG: &str = "The equation is too big to draw.";
+const FAILED: &str = "The equation couldn't be drawn.";
 
 /// A rendered equation as RGBA pixels drawn at SCALE (2.0) pixels per point,
 /// with PAD blank pixels (1 point) on every side.
@@ -314,132 +318,328 @@ fn mathjax(tex: &str, display: bool) -> Result<String, String> {
     if tex.trim().is_empty() {
         return Err("The equation is empty.".into());
     }
-    let (reply, answer) = mpsc::channel();
-    let job = Job { tex: tex.to_string(), display, reply };
-    if let Err(mpsc::SendError(job)) = worker().send(job) {
-        // The thread is gone: start a new one.
-        *WORKER.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        worker().send(job).map_err(|_| "MathJax couldn't start.")?;
-    }
-    answer.recv().map_err(|_| "The equation couldn't be drawn.".to_string())?
+    static MATHJAX: Mutex<MathJax> = Mutex::new(MathJax::new(MEMORY, MOST_MEMORY));
+    MATHJAX.lock().unwrap_or_else(|e| e.into_inner()).typeset(tex, display)
 }
 
-struct Job {
+/// MathJax, started when it's first needed and again after it ran out of memory.
+struct MathJax {
+    running: Option<Running>,
+    /// What to put back when it starts again, oldest first.
+    definitions: Vec<Definition>,
+    /// How many of those there may be before `tidy` looks for ones to drop.
+    tidy_at: usize,
+    /// See `Memory`.
+    limit: usize,
+    most: usize,
+}
+
+/// An equation that changed what MathJax remembers from one equation to the
+/// next: \newcommand and the like, colours, labels (vendor/mathjax/build/
+/// faster.mjs has them all).
+struct Definition {
     tex: String,
     display: bool,
-    reply: mpsc::Sender<Result<String, String>>,
+    /// Which of its definitions was the last that changed something. MathJax
+    /// is stopped there when the equation is only run to put them back, so
+    /// what made it run out of memory further on doesn't happen again.
+    last: u32,
+    /// The names it gave a meaning.
+    names: HashSet<String>,
 }
 
-static WORKER: Mutex<Option<mpsc::Sender<Job>>> = Mutex::new(None);
+/// The thread MathJax runs on (a JavaScript engine can't be shared between threads).
+struct Running {
+    ask: mpsc::Sender<Ask>,
+    answers: mpsc::Receiver<Answer>,
+    seen: Arc<Mutex<Seen>>,
+}
 
-/// The thread MathJax runs on (a JavaScript engine can't be shared between
-/// threads, so every equation queues here), started on first use.
-fn worker() -> mpsc::Sender<Job> {
-    let mut w = WORKER.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(tx) = w.as_ref() {
-        return tx.clone();
+struct Ask {
+    tex: String,
+    display: bool,
+    /// Only put its definitions back: stop at this one.
+    stop: Option<u32>,
+}
+
+enum Answer {
+    Done(Result<String, String>),
+    /// It was the last one: this MathJax has ended.
+    Over(Result<String, String>),
+}
+
+/// How often MathJax is started again to put definitions back, leaving out one
+/// more each time it runs out of memory over them. Then it does without them all.
+const TRIES: usize = 4;
+
+/// Most definitions kept before looking for ones that have been replaced.
+const DEFINITIONS: usize = 256;
+
+impl MathJax {
+    const fn new(limit: usize, most: usize) -> MathJax {
+        MathJax { running: None, definitions: Vec::new(), tidy_at: DEFINITIONS, limit, most }
     }
-    let (tx, rx) = mpsc::channel::<Job>();
-    let started = std::thread::Builder::new()
-        .name("mathjax".into())
-        // Room for deeply nested TeX.
-        .stack_size(STACK)
-        .spawn(move || {
-            let mut engine: Option<Engine> = None;
-            for job in rx {
-                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if engine.is_none() {
-                        engine = Some(Engine::new()?);
-                    }
-                    engine.as_mut().map_or(Err("MathJax couldn't start.".into()), |e| e.render(&job.tex, job.display))
-                }));
-                if engine.as_ref().is_some_and(|e| e.full) {
-                    engine = None;
-                }
-                let r = r.unwrap_or_else(|_| {
-                    // Start MathJax afresh after a crash.
-                    engine = None;
-                    Err("The equation couldn't be drawn.".into())
-                });
-                let _ = job.reply.send(r);
+
+    fn typeset(&mut self, tex: &str, display: bool) -> Result<String, String> {
+        let running = self.running()?;
+        let answer = running.ask(tex, display, None);
+        let new = std::mem::take(&mut running.seen.lock().unwrap_or_else(|e| e.into_inner()).definitions);
+        self.definitions.extend(new);
+        self.tidy();
+        match answer {
+            Answer::Done(r) => r,
+            Answer::Over(r) => {
+                self.running = None;
+                r
             }
-        });
-    if started.is_ok() {
-        *w = Some(tx.clone());
+        }
     }
-    tx
+
+    /// MathJax with everything defined so far.
+    fn running(&mut self) -> Result<&mut Running, String> {
+        let mut tries = 0;
+        while self.running.is_none() {
+            let new = Running::start(self.limit, self.most)?;
+            match self.definitions.iter().position(|d| matches!(new.ask(&d.tex, d.display, Some(d.last)), Answer::Over(_))) {
+                None => self.running = Some(new),
+                Some(bad) => {
+                    self.definitions.remove(bad);
+                    tries += 1;
+                    if tries == TRIES {
+                        self.definitions.clear();
+                    }
+                }
+            }
+        }
+        self.running.as_mut().ok_or_else(|| FAILED.into())
+    }
+
+    /// Now and then, drops equations whose every definition was replaced by a
+    /// later one, as happens while someone types a \newcommand.
+    fn tidy(&mut self) {
+        if self.definitions.len() < self.tidy_at {
+            return;
+        }
+        let mut later = HashSet::new();
+        let mut kept: Vec<Definition> = Vec::new();
+        for d in std::mem::take(&mut self.definitions).into_iter().rev() {
+            if d.names.iter().any(|n| !later.contains(n)) {
+                later.extend(d.names.iter().cloned());
+                kept.push(d);
+            }
+        }
+        kept.reverse();
+        self.tidy_at = DEFINITIONS.max(2 * kept.len());
+        self.definitions = kept;
+    }
+}
+
+impl Running {
+    /// Starts a thread, and MathJax on it.
+    fn start(limit: usize, most: usize) -> Result<Running, String> {
+        let (ask, asked) = mpsc::channel::<Ask>();
+        let (reply, answers) = mpsc::channel();
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let seen_there = seen.clone();
+        let out = reply.clone();
+        let body = move || {
+            // Owned in here, so that it's gone before the answer that says so.
+            let work = || -> Result<String, String> {
+                let on_out = Box::new({
+                    let out = out.clone();
+                    move || drop(out.send(Answer::Over(Err(TOO_BIG.into()))))
+                });
+                let mut engine = Engine::start(limit, most, on_out, seen_there)?;
+                let _ = reply.send(Answer::Done(Ok(String::new())));
+                for Ask { tex, display, stop } in asked {
+                    let r = match stop {
+                        Some(stop) => engine.define(&tex, display, stop),
+                        None => engine.render(&tex, display),
+                    };
+                    if engine.memory.0.full() {
+                        return r;
+                    }
+                    let _ = reply.send(Answer::Done(r));
+                }
+                Err(FAILED.into())
+            };
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|_| Err(FAILED.into()));
+            let _ = out.send(Answer::Over(r));
+        };
+        // Room for deeply nested TeX.
+        std::thread::Builder::new().name("mathjax".into()).stack_size(STACK).spawn(body).map_err(|_| "MathJax couldn't start.")?;
+        match answers.recv() {
+            Ok(Answer::Done(_)) => Ok(Running { ask, answers, seen }),
+            Ok(Answer::Over(Err(e))) => Err(e),
+            _ => Err("MathJax couldn't start.".into()),
+        }
+    }
+
+    fn ask(&self, tex: &str, display: bool, stop: Option<u32>) -> Answer {
+        let _ = self.ask.send(Ask { tex: tex.to_string(), display, stop });
+        self.answers.recv().unwrap_or_else(|_| Answer::Over(Err(FAILED.into())))
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        // The ended engine still points at this, so don't leave a big equation in it.
+        *self.seen.lock().unwrap_or_else(|e| e.into_inner()) = Seen::default();
+    }
+}
+
+/// What the running equation has defined.
+#[derive(Default)]
+struct Seen {
+    tex: String,
+    display: bool,
+    count: u32,
+    /// The definition to stop at, when putting them back.
+    stop: Option<u32>,
+    /// Whether the last of `definitions` is this equation.
+    noted: bool,
+    /// The equations that changed something, until `MathJax` collects them.
+    definitions: Vec<Definition>,
+}
+
+impl Seen {
+    fn begin(&mut self, tex: &str, display: bool, stop: Option<u32>) {
+        *self = Seen { tex: tex.into(), display, count: 0, stop, noted: false, definitions: std::mem::take(&mut self.definitions) };
+    }
+
+    /// MathJax defined something; says whether to stop there.
+    fn defined(&mut self, name: String, changed: bool) -> bool {
+        self.count += 1;
+        if self.stop.is_some() {
+            return self.stop == Some(self.count);
+        }
+        if changed {
+            if !self.noted {
+                self.noted = true;
+                self.definitions.push(Definition { tex: self.tex.clone(), display: self.display, last: 0, names: HashSet::new() });
+            }
+            if let Some(d) = self.definitions.last_mut() {
+                d.last = self.count;
+                d.names.insert(name);
+            }
+        }
+        false
+    }
 }
 
 /// MathJax, loaded into a QuickJS JavaScript engine.
 struct Engine {
-    js: rquickjs::Context,
+    /// Never dropped: QuickJS can stop the whole program while it frees itself
+    /// (see math_memory.rs). `memory` frees everything it has instead.
+    js: ManuallyDrop<rquickjs::Context>,
     /// How often the running equation may still be asked whether to go on (see `STEPS`).
     steps: Rc<Cell<u32>>,
-    /// It ran out of memory. MathJax may keep what filled it, so start a new one.
-    full: bool,
+    seen: Arc<Mutex<Seen>>,
+    /// Once it's full, MathJax may keep what filled it, so start a new one.
+    memory: Owned,
+}
+
+/// An engine's memory, freed when the engine is dropped.
+struct Owned(Rc<Memory>);
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        self.0.done();
+        // SAFETY: `Engine` hands out nothing that belongs to JavaScript, and never drops it itself.
+        unsafe { self.0.free_all() }
+    }
 }
 
 /// The most work one equation may be, so that runaway TeX becomes an error,
 /// not a hang. QuickJS asks about once every 10,000 calls and loop turns.
 const STEPS: u32 = 50_000;
 
-/// The most memory MathJax may use, in bytes. Past it, an equation fails.
+/// The memory MathJax may use, in bytes. Past it, an equation fails the next
+/// time QuickJS asks whether to go on.
 const MEMORY: usize = 512 << 20;
 
-/// The thread's stack, and the part of it JavaScript may use before TeX that is
-/// nested too deep becomes an error. 16 MB is the most rquickjs takes: for more
-/// it turns the check off without a word, and deep TeX then crashes the app.
+/// The most it may have used by then (in practice it's 1 MB more). Past this,
+/// its thread is given up.
+const MOST_MEMORY: usize = 768 << 20;
+
+/// The stack of the threads that typeset and draw, and the part of it
+/// JavaScript may use before TeX that is nested too deep becomes an error. 16 MB
+/// is the most rquickjs takes: for more it turns the check off without a word,
+/// and deep TeX then crashes the app.
 const STACK: usize = 64 << 20;
 const JS_STACK: usize = 16 << 20;
 
 impl Engine {
-    /// Call it on a thread with at least `STACK` bytes of stack.
-    fn new() -> Result<Engine, String> {
+    /// Call it on a thread with at least `STACK` bytes of stack. If memory runs
+    /// out completely, `on_out` is called and the thread never comes back.
+    fn start(limit: usize, most: usize, on_out: Box<dyn FnOnce()>, seen: Arc<Mutex<Seen>>) -> Result<Engine, String> {
         let failed = |e: rquickjs::Error| format!("MathJax couldn't start: {e}");
-        let runtime = rquickjs::Runtime::new().map_err(failed)?;
+        let memory = Owned(Memory::new(limit, most, on_out));
+        let runtime = ManuallyDrop::new(rquickjs::Runtime::new_with_alloc(Allocator(memory.0.clone())).map_err(failed)?);
         runtime.set_max_stack_size(JS_STACK);
-        runtime.set_memory_limit(MEMORY);
         let steps = Rc::new(Cell::new(STEPS));
-        let left = steps.clone();
+        let (left, used) = (steps.clone(), memory.0.clone());
         runtime.set_interrupt_handler(Some(Box::new(move || {
             left.set(left.get().saturating_sub(1));
-            left.get() == 0
+            left.get() == 0 || used.full()
         })));
-        let js = rquickjs::Context::full(&runtime).map_err(failed)?;
+        let js = ManuallyDrop::new(rquickjs::Context::full(&runtime).map_err(failed)?);
         let code = gunzip(include_bytes!("../vendor/mathjax/mathjax.js.gz")).map_err(|e| e.to_string())?;
+        let defined = seen.clone();
         js.with(|js| {
             let font_file = rquickjs::Function::new(js.clone(), |name: String| font_file(&name)).map_err(failed)?;
             js.globals().set("__mc_font_file", font_file).map_err(failed)?;
+            let defined = move |name: String, changed: bool| defined.lock().unwrap_or_else(|e| e.into_inner()).defined(name, changed);
+            js.globals().set("__mc_defined", rquickjs::Function::new(js.clone(), defined).map_err(failed)?).map_err(failed)?;
             let mut options = rquickjs::context::EvalOptions::default();
             options.strict = false;
             js.eval_with_options::<(), _>(code, options).map_err(|e| format!("MathJax couldn't start: {}", message(&js, e).unwrap_or_default()))
         })?;
-        Ok(Engine { js, steps, full: false })
+        Ok(Engine { js, steps, seen, memory })
+    }
+
+    /// A MathJax of a test's own.
+    #[cfg(test)]
+    fn new() -> Result<Engine, String> {
+        let on_out = Box::new(|| {
+            eprintln!("MathJax ran out of memory");
+            std::process::exit(1);
+        });
+        Engine::start(MEMORY, MOST_MEMORY, on_out, Default::default())
     }
 
     fn render(&mut self, tex: &str, display: bool) -> Result<String, String> {
         self.steps.set(STEPS);
-        let full = &mut self.full;
         self.js.with(|js| {
             let render: rquickjs::Function = js.globals().get("__mc_render").map_err(|e| e.to_string())?;
             // Each try may stop to load one of the font's glyph files.
             for _ in 0..24 {
+                self.seen.lock().unwrap_or_else(|e| e.into_inner()).begin(tex, display, None);
                 let out: String = render.call((tex, display)).map_err(|e| match message(&js, e).as_deref() {
-                    // QuickJS's own errors: too deep, over `STEPS`, or over `MEMORY`
-                    // (which may leave it no room to say what went wrong).
-                    Some("Maximum call stack size exceeded" | "interrupted") => TOO_BIG.to_string(),
-                    Some("out of memory") | None => {
-                        *full = true;
-                        TOO_BIG.to_string()
-                    }
+                    // QuickJS's own errors: too deep, or over `STEPS` or `MEMORY`.
+                    Some("Maximum call stack size exceeded" | "interrupted" | "out of memory") | None => TOO_BIG.to_string(),
                     Some(tex) => tex.to_string(),
                 })?;
                 if out != "\u{0}retry" {
                     return Ok(escape_attributes(&out));
                 }
-                js.drain_jobs().map_err(|_| "The equation couldn't be drawn.")?;
+                js.drain_jobs().map_err(|_| FAILED)?;
             }
-            Err("The equation couldn't be drawn.".into())
+            Err(FAILED.into())
+        })
+    }
+
+    /// Runs an equation that was typeset before only as far as its definition number `stop`.
+    fn define(&mut self, tex: &str, display: bool, stop: u32) -> Result<String, String> {
+        self.steps.set(STEPS);
+        self.seen.lock().unwrap_or_else(|e| e.into_inner()).begin(tex, display, Some(stop));
+        self.js.with(|js| {
+            let render: rquickjs::Function = js.globals().get("__mc_render").map_err(|e| e.to_string())?;
+            // It ends with an error: that's what stops it.
+            if let Err(e) = render.call::<_, String>((tex, display)) {
+                message(&js, e);
+            }
+            Ok(String::new())
         })
     }
 }
@@ -510,7 +710,20 @@ fn escape_attributes(svg: &str) -> String {
 // ---- Pixels ----
 
 /// Draws MathJax's SVG at `size` points per text em, in `color`.
+///
+/// Reading, drawing and freeing the SVG each go one call deeper for every
+/// element inside another. The SVG reader stops at 1,024 of those, but even
+/// that many don't fit on every thread: a program's main thread has 1 MB on
+/// Windows. So it all happens on a thread with room to spare.
 fn draw(svg: &str, size: f32, color: [u8; 3]) -> Result<Picture, String> {
+    std::thread::scope(|threads| {
+        let drawing = std::thread::Builder::new().name("equation".into()).stack_size(STACK).spawn_scoped(threads, || draw_here(svg, size, color));
+        drawing.map_err(|_| FAILED)?.join().unwrap_or_else(|_| Err(FAILED.into()))
+    })
+}
+
+/// `draw`, on the calling thread.
+fn draw_here(svg: &str, size: f32, color: [u8; 3]) -> Result<Picture, String> {
     // viewBox units are thousandths of an em of math; y = 0 is the baseline.
     let [_, top, w, h] = view_box(svg).ok_or("The equation couldn't be drawn.")?;
     let k = size * MATH_EM * SCALE / 1000.0; // pixels per unit
@@ -679,6 +892,256 @@ mod tests {
         }
         // MathJax still works afterwards.
         assert!(render("x+1", false, 16.0, [0, 0, 0]).is_ok());
+    }
+
+    /// Runs the rest of the test `name` in a process of its own, since what it
+    /// checks for would end this one and every test in it.
+    fn alone(name: &str, test: impl FnOnce()) {
+        if std::env::var_os("MW_MATH_TEST").is_some() {
+            return test();
+        }
+        let exe = std::env::current_exe().unwrap();
+        let name = format!("math::tests::{name}");
+        let out = std::process::Command::new(exe).args(["--exact", &name, "--nocapture"]).env("MW_MATH_TEST", "1").output().unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(text.contains("running 1 test"), "{name} isn't there:\n{text}");
+        assert!(out.status.success(), "{name} ended with {}:\n{text}", out.status);
+    }
+
+    /// MathJax as it is in the app, and more than fits in its memory.
+    #[test]
+    fn an_equation_that_fills_the_memory_is_only_too_big() {
+        alone("an_equation_that_fills_the_memory_is_only_too_big", || {
+            assert_eq!(svg(&r"\mathbb{R}".repeat(32_400), true), Err(TOO_BIG.into()));
+            assert!(svg("x+1", false).is_ok());
+        });
+    }
+
+    #[test]
+    fn memory_can_run_out_anywhere() {
+        alone("memory_can_run_out_anywhere", || {
+            let tex = r"\mathbb{R}\frac{1}{x_{2}}\sqrt{\text{a b}}\ce{H2O}\left(\cancel{y}\right)".repeat(400);
+            // MathJax needs about 13 MB to start and this equation far more, so
+            // memory runs out while it starts, reads the TeX, lays it out and writes the SVG.
+            for i in 0..40 {
+                let limit = (1 << 20) + i * 712_345;
+                // Interrupted past the limit, or nothing left at all.
+                let most = if i % 2 == 0 { limit } else { MOST_MEMORY };
+                let mut m = MathJax::new(limit, most);
+                let r = m.typeset(&tex, true);
+                assert!(r.is_err(), "{limit} bytes were enough");
+                assert!(m.running.is_none(), "{limit} bytes: MathJax wasn't started again");
+                m.limit = MEMORY;
+                m.most = MOST_MEMORY;
+                if i % 8 < 2 {
+                    assert!(m.typeset("x+1", false).is_ok(), "after {limit} bytes");
+                }
+            }
+        });
+    }
+
+    /// Kinds of nesting, how deep MarkCraft 1.2.6 drew each, and how deep it has
+    /// to be drawn now: on Windows, and on a Mac or Linux. Measured on 2026-12-29
+    /// on GitHub's runners (windows-latest, macos-15, ubuntu-22.04), one level at
+    /// a time. 1.2.6 (the tag v1.2.6) drew the same depth on all three. The other
+    /// two are about nine tenths of the deepest that QuickJS drew there, the lower
+    /// of Mac and Linux; a level takes it more stack on Windows.
+    /// Don't lower one because the test fails: equations got less deep.
+    const NESTED: &[(&str, &str, usize, usize, usize)] = &[
+        ("{", "}", 26, 150, 630),
+        (r"\sqrt{", "}", 26, 150, 455),
+        (r"\frac{1}{", "}", 44, 285, 910),
+        ("x^{", "}", 16, 96, 410),
+        (r"\left(", r"\right)", 58, 330, 910),
+        (r"\text{a $", "$}", 18, 103, 430),
+        (r"\mbox{$", "$}", 24, 148, 630),
+        (r"\color{red}{", "}", 13, 76, 325),
+        (r"\href{a}{", "}", 40, 260, 1_080),
+        (r"\class{a}{", "}", 40, 260, 1_080),
+        (r"\style{opacity:.9}{", "}", 40, 260, 1_080),
+        (r"\href{a}{\style{opacity:.9}{", "}}", 18, 130, 560),
+        (r"\overline{", "}", 37, 230, 950),
+        (r"\underline{", "}", 35, 230, 910),
+        (r"\overbrace{", "}", 15, 90, 385),
+        (r"\begin{matrix}", r"\end{matrix}", 11, 72, 300),
+        (r"\phantom{", "}", 9, 76, 325),
+        (r"\cancel{", "}", 16, 150, 455),
+        (r"\enclose{circle}{", "}", 13, 150, 455),
+        (r"\bbox[border:1px solid red]{", "}", 11, 158, 390),
+        (r"\boxed{", "}", 2, 49, 210),
+        (r"\mathord{", "}", 3, 150, 630),
+        (r"\vcenter{", "}", 0, 150, 400),
+    ];
+
+    /// One of `NESTED`, as deep as it has to be drawn on this system, or `most`.
+    fn nested(open: &str, most: usize) -> String {
+        let (_, close, before, windows, others) = NESTED.iter().find(|n| n.0 == open).unwrap();
+        let n = most.min(if cfg!(windows) { *windows } else { *others });
+        assert!(n >= *before, "{open} was drawn {before} deep in 1.2.6");
+        eprintln!("{n} of {open}"); // the last one is the one that crashed
+        format!("{}x{}", open.repeat(n), close.repeat(n))
+    }
+
+    /// The program's main thread has 1 MB on Windows, and some of it is in use
+    /// by the time an export draws: these get half.
+    const SMALL: usize = 512 << 10;
+
+    #[test]
+    fn deep_nesting_fits_on_a_small_stack() {
+        alone("deep_nesting_fits_on_a_small_stack", || {
+            // Four at a time, each with its own MathJax: the last few are slow this deep.
+            let left = Mutex::new(NESTED.to_vec());
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    let small = std::thread::Builder::new().stack_size(SMALL).spawn_scoped(scope, || {
+                        let mut mathjax = MathJax::new(MEMORY, MOST_MEMORY);
+                        loop {
+                            let Some((open, ..)) = left.lock().unwrap().pop() else { return };
+                            let picture = mathjax.typeset(&nested(open, usize::MAX), true).and_then(|svg| draw(&svg, 2.0, [0, 0, 0]));
+                            assert!(picture.is_ok(), "{open}: {:?}", picture.err());
+                        }
+                    });
+                    small.unwrap();
+                }
+            });
+        });
+    }
+
+    /// As many elements inside each other as the SVG reader takes, whatever MathJax makes.
+    fn deepest_svg(n: usize) -> String {
+        let (open, close) = (r#"<g opacity="0.9" transform="translate(1 0)">"#.repeat(n), "</g>".repeat(n));
+        format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="1ex" height="1ex" viewBox="0 -500 900 900">{open}<path d="M0 0H99V99Z"/>{close}</svg>"#)
+    }
+
+    #[test]
+    fn the_deepest_svg_fits_on_a_small_stack() {
+        alone("the_deepest_svg_fits_on_a_small_stack", || {
+            let small = std::thread::Builder::new().stack_size(SMALL).spawn(|| {
+                assert!(draw(&deepest_svg(1_020), 2.0, [0, 0, 0]).is_ok());
+                assert!(draw(&deepest_svg(1_030), 2.0, [0, 0, 0]).is_err());
+                assert!(draw(&deepest_svg(100_000), 2.0, [0, 0, 0]).is_err());
+            });
+            small.unwrap().join().unwrap();
+        });
+    }
+
+    /// The test above means something: the same SVG overflows that stack when
+    /// it's drawn right there. (On Windows only, since elsewhere each crash may
+    /// leave a crash report on the computer.)
+    #[cfg(windows)]
+    #[test]
+    fn the_deepest_svg_overflows_a_small_stack() {
+        if std::env::var_os("MW_MATH_TEST").is_some() {
+            let small = std::thread::Builder::new().stack_size(SMALL).spawn(|| draw_here(&deepest_svg(1_020), 2.0, [0, 0, 0]).is_ok());
+            println!("drawn: {:?}", small.unwrap().join());
+            return;
+        }
+        let test = ["--exact", "math::tests::the_deepest_svg_overflows_a_small_stack", "--nocapture"];
+        let out = std::process::Command::new(std::env::current_exe().unwrap()).args(test).env("MW_MATH_TEST", "1").output().unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(!out.status.success() && text.contains("overflowed its stack"), "{}:\n{text}", out.status);
+    }
+
+    #[test]
+    fn deep_nesting_can_be_exported() {
+        alone("deep_nesting_can_be_exported", || {
+            let small = std::thread::Builder::new().stack_size(1 << 20).spawn(|| {
+                let over = format!("$$\n{}\n$$\n", nested(r"\overline{", usize::MAX));
+                assert_eq!(into_pictures(&over).matches("@2x.png>)").count(), 1);
+                // Its picture grows with each level: past 407 it's over MAX_PX at this size, as in 1.2.6.
+                let md = format!("$$\n{}\n$$\n", nested(r"\cancel{", 380));
+                assert!(crate::export::to_html(&md, "M").contains("math-block\"><svg"));
+                let to = std::env::temp_dir().join(format!("markcraft-deep-{}", std::process::id()));
+                std::fs::create_dir_all(&to).unwrap();
+                crate::pdf_export::write(&md, "M", None, &to.join("m.pdf")).unwrap();
+                crate::docx_export::write(&md, "M", None, &to.join("m.docx")).unwrap();
+                std::fs::remove_dir_all(&to).unwrap();
+                assert!(crate::export_more::to_rtf(&md, None).contains("\\pict"));
+                crate::export_more::to_epub(&md, "M", None).unwrap();
+                crate::export_more::to_png(&md, None).unwrap();
+            });
+            small.unwrap().join().unwrap();
+        });
+    }
+
+    /// An SVG without the number MathJax gives each equation.
+    fn unnumbered(svg: Result<String, String>) -> String {
+        regex::Regex::new(r"MJX-\d+-").unwrap().replace_all(&svg.unwrap(), "MJX-").into_owned()
+    }
+
+    #[test]
+    fn definitions_outlive_running_out_of_memory() {
+        let mut m = MathJax::new(90 << 20, MOST_MEMORY);
+        let big = format!("{}x{}", "{".repeat(50_000), "}".repeat(50_000));
+        for tex in [
+            r"\newcommand{\R}{\mathbb{R}} a",
+            r"\def\x{1}",
+            r"\let\y\x",
+            r"\def\x{2} \x",
+            // One that defines while another definition is used, and one in an equation with a mistake.
+            r"\def\make{\def\made{M}}",
+            r"\make",
+            r"\def\kept{K} \nope",
+            r"\definecolor{mine}{rgb}{1,0.5,0} \newenvironment{en}{[}{]} \DeclareMathOperator{\op}{op}",
+            r"\unicode[0.9,0.1][Georgia]{x22D6}",
+            r"\let\|\alpha \let\gone\undefined",
+        ] {
+            let _ = m.typeset(tex, false);
+        }
+        assert!(m.typeset(r"\label{eq} E \tag{7}", true).is_ok());
+        // Defined just before memory runs out.
+        assert_eq!(m.typeset(&format!(r"\def\late{{L}} {big}"), true), Err(TOO_BIG.into()));
+        assert!(m.running.is_none());
+        // Without asking for them before the restart (it would show if the order was wrong).
+        let used = [r"\R + 1", r"\x\y", r"\made\kept\late", r"\color{mine} \op \begin{en} a \end{en}", r"\unicode{x22D6}", r"\|", r"\eqref{eq}"];
+        let after: Vec<String> = used.iter().map(|tex| unnumbered(m.typeset(tex, false))).collect();
+        // The same as in a MathJax that never ran out.
+        let mut other = MathJax::new(MEMORY, MOST_MEMORY);
+        for tex in [
+            r"\newcommand{\R}{\mathbb{R}} \def\x{1} \let\y\x \def\x{2} \def\made{M} \def\kept{K} \def\late{L}",
+            r"\definecolor{mine}{rgb}{1,0.5,0} \newenvironment{en}{[}{]} \DeclareMathOperator{\op}{op}",
+            r"\unicode[0.9,0.1][Georgia]{x22D6}",
+            r"\let\|\alpha",
+        ] {
+            other.typeset(tex, false).unwrap();
+        }
+        other.typeset(r"\label{eq} E \tag{7}", true).unwrap();
+        for (tex, after) in used.iter().zip(after) {
+            assert_eq!(after, unnumbered(other.typeset(tex, false)), "{tex}");
+        }
+        assert!(m.typeset(r"\gone", false).is_err());
+    }
+
+    #[test]
+    fn a_definition_that_runs_out_of_memory_is_left_out() {
+        let mut m = MathJax::new(90 << 20, MOST_MEMORY);
+        m.typeset(r"\def\first{1}", false).unwrap();
+        // Its definition comes after what fills the memory...
+        let big = r"\mathbb{R}".repeat(20_000);
+        m.definitions.push(Definition { tex: format!(r"{big} \def\never{{N}}"), display: true, last: 1, names: HashSet::from(["never".into()]) });
+        m.typeset(r"\def\last{2}", false).unwrap();
+        m.running = None;
+        // ...so it's tried once, and the others are still there.
+        assert!(m.typeset(r"\first\last", false).is_ok());
+        assert_eq!(m.definitions.iter().map(|d| d.tex.as_str()).collect::<Vec<_>>(), [r"\def\first{1}", r"\def\last{2}"]);
+        assert!(m.typeset(r"\never", false).is_err());
+    }
+
+    #[test]
+    fn replaced_definitions_are_dropped() {
+        let mut m = MathJax::new(MEMORY, MOST_MEMORY);
+        m.typeset(r"\def\a{A} \def\b{B}", false).unwrap();
+        for _ in 0..3 {
+            m.typeset(r"\def\a{A} \def\b{B}", false).unwrap();
+        }
+        assert_eq!(m.definitions.len(), 1, "defining the same again changes nothing");
+        for i in 0..2 * DEFINITIONS {
+            m.typeset(&format!(r"\def\a{{{i}}}"), false).unwrap();
+        }
+        assert!(m.definitions.len() <= DEFINITIONS, "{}", m.definitions.len());
+        let now = unnumbered(m.typeset(r"\a\b", false));
+        m.running = None;
+        assert_eq!(unnumbered(m.typeset(r"\a\b", false)), now);
     }
 
     #[test]
