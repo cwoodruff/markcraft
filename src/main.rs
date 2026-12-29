@@ -742,6 +742,7 @@ impl App {
         if !self.confirm_discard() {
             return;
         }
+        self.draft_gone(self.active);
         self.docs.remove(self.active);
         if self.docs.is_empty() {
             self.docs.push(Doc::default());
@@ -806,25 +807,15 @@ impl App {
             } else if unsaved > 0 {
                 // Several tabs have changes: offer to save them all.
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                let r = rfd::MessageDialog::new()
-                    .set_title("Save changes?")
-                    .set_description(format!(
-                        "{} unsaved changes. Do you want to save before closing?{}",
-                        if unsaved == 1 { "1 document has".to_string() } else { format!("{unsaved} documents have") },
-                        self.save_problems(0..self.docs.len())
-                    ))
-                    .set_buttons(rfd::MessageButtons::YesNoCancelCustom(
-                        "Save All".into(),
-                        "Don't Save".into(),
-                        "Cancel".into(),
-                    ))
-                    .show_box();
-                let close = match r {
-                    rfd::MessageDialogResult::Yes => self.save_all(ctx).1,
-                    rfd::MessageDialogResult::Custom(s) if s == "Save All" => self.save_all(ctx).1,
-                    rfd::MessageDialogResult::No => true,
-                    rfd::MessageDialogResult::Custom(s) if s == "Don't Save" => true,
-                    _ => false,
+                let question = format!(
+                    "{} unsaved changes. Do you want to save before closing?{}",
+                    if unsaved == 1 { "1 document has".to_string() } else { format!("{unsaved} documents have") },
+                    self.save_problems(0..self.docs.len())
+                );
+                let close = match self.ask_to_save(question, "Save All") {
+                    Answer::Save => self.save_all(ctx).1,
+                    Answer::DontSave => true,
+                    Answer::Cancel => false,
                 };
                 if close {
                     self.allow_close = true;
@@ -1031,6 +1022,7 @@ impl App {
                 self.text = t.clone();
                 self.saved_text = t;
                 self.path = Some(p.to_path_buf());
+                self.draft_gone(self.active);
                 self.draft_id = 0;
                 self.endings_of_file(self.active, p, &raw);
                 self.recent.note_file(p);
@@ -1062,6 +1054,7 @@ impl App {
             self.rescan();
         }
         self.git.refresh();
+        self.draft_gone(self.active);
         Ok(())
     }
 
@@ -1072,6 +1065,7 @@ impl App {
             self.docs[i].saved_text = self.docs[i].text.clone();
             self.save_worked(i);
             self.saved_in_folder_of(&p);
+            self.draft_gone(i);
         }
         Ok(())
     }
@@ -1117,21 +1111,36 @@ impl App {
             return true;
         }
         let name = self.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string());
+        let question = format!(
+            "Do you want to save the changes you made to “{}”?{}",
+            name.unwrap_or_else(|| "Untitled".into()),
+            self.save_problems(self.active..self.active + 1)
+        );
+        match self.ask_to_save(question, "Save") {
+            Answer::Save => self.save(),
+            Answer::DontSave => true,
+            Answer::Cancel => false,
+        }
+    }
+
+    /// The "Save changes?" question; `save` is the label of its first button.
+    fn ask_to_save(&mut self, question: String, save: &str) -> Answer {
+        #[cfg(test)]
+        if let Some(answer) = self.drafts.answer {
+            self.drafts.asked.push(question);
+            return answer;
+        }
         let r = rfd::MessageDialog::new()
             .set_title("Save changes?")
-            .set_description(format!(
-                "Do you want to save the changes you made to “{}”?{}",
-                name.unwrap_or_else(|| "Untitled".into()),
-                self.save_problems(self.active..self.active + 1)
-            ))
-            .set_buttons(rfd::MessageButtons::YesNoCancelCustom("Save".into(), "Don't Save".into(), "Cancel".into()))
+            .set_description(question)
+            .set_buttons(rfd::MessageButtons::YesNoCancelCustom(save.into(), "Don't Save".into(), "Cancel".into()))
             .show_box();
         match r {
-            rfd::MessageDialogResult::Yes => self.save(),
-            rfd::MessageDialogResult::No => true,
-            rfd::MessageDialogResult::Custom(s) if s == "Save" => self.save(),
-            rfd::MessageDialogResult::Custom(s) if s == "Don't Save" => true,
-            _ => false,
+            rfd::MessageDialogResult::Yes => Answer::Save,
+            rfd::MessageDialogResult::No => Answer::DontSave,
+            rfd::MessageDialogResult::Custom(s) if s == save => Answer::Save,
+            rfd::MessageDialogResult::Custom(s) if s == "Don't Save" => Answer::DontSave,
+            _ => Answer::Cancel,
         }
     }
 
@@ -1687,6 +1696,7 @@ impl App {
                 if !self.confirm_discard() {
                     return;
                 }
+                self.draft_gone(self.active);
                 self.docs.remove(self.active);
                 if self.docs.is_empty() {
                     self.docs.push(Doc::default());
@@ -3525,6 +3535,14 @@ impl App {
             std::process::exit(1);
         }
     }
+}
+
+/// What the person chose when asked to save.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Answer {
+    Save,
+    DontSave,
+    Cancel,
 }
 
 impl eframe::App for App {
@@ -5464,6 +5482,95 @@ mod tests {
         let kept = std::fs::read_dir(&dir).unwrap().flatten().find(|e| e.path().extension().is_some_and(|x| x == "md")).unwrap();
         assert_eq!(std::fs::read_to_string(kept.path()).unwrap(), "newer");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The texts of the drafts in `dir`, sorted.
+    fn drafts_in(dir: &Path) -> Vec<String> {
+        let files = std::fs::read_dir(dir).map(|rd| rd.flatten().map(|e| e.path()).collect::<Vec<_>>()).unwrap_or_default();
+        let mut all: Vec<String> = files.iter().filter(|p| p.extension().is_some_and(|x| x == "md")).map(|p| std::fs::read_to_string(p).unwrap()).collect();
+        all.sort();
+        all
+    }
+
+    #[test]
+    fn saving_just_before_quitting_leaves_no_draft() {
+        let dir = std::env::temp_dir().join(format!("markcraft-save-quit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = egui::Context::default();
+        setup_fonts(&ctx, None, None, None);
+        let mut app = App::for_test();
+        app.spell_on = false;
+        app.drafts.dir = Some(dir.join("Drafts"));
+        app.path = Some(dir.join("a.md"));
+        app.text = "front".into();
+        app.docs.push(Doc { text: "behind".into(), path: Some(dir.join("b.md")), ..Default::default() });
+        // The quit writes the drafts, then the frame saves, and MarkCraft is gone.
+        #[cfg(target_os = "macos")]
+        app.quit_asked(&ctx);
+        #[cfg(not(target_os = "macos"))]
+        app.write_drafts();
+        assert_eq!(drafts_in(&dir.join("Drafts")), ["behind", "front"]);
+        app.cmds.push(Cmd::SaveAll);
+        draw_frame(&mut app, &ctx, 1.0, vec![], false);
+        assert_eq!(std::fs::read_to_string(dir.join("a.md")).unwrap(), "front");
+        assert!(!app.asks_before_closing());
+        assert_eq!(std::fs::read_dir(dir.join("Drafts")).unwrap().count(), 0, "drafts and their notes");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_text_that_was_declined_loses_its_draft() {
+        let root = std::env::temp_dir().join(format!("markcraft-declined-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // How it's closed, the answer, and the drafts left ("other" is another window's).
+        for (how, answer, left) in [
+            ("tab", Some(Answer::DontSave), &["behind", "other"][..]),
+            ("tab", Some(Answer::Cancel), &["behind", "front", "other"]),
+            ("folder", Some(Answer::DontSave), &["other"]),
+            ("folder", Some(Answer::Cancel), &["behind", "front", "other"]),
+            ("window", Some(Answer::DontSave), &["other"]),
+            ("window", Some(Answer::Cancel), &["behind", "front", "other"]),
+            ("forced", None, &["behind", "front", "other"]),
+        ] {
+            let what = format!("{how}, {answer:?}");
+            let dir = root.join("Drafts");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("0000000000000001.md"), "other").unwrap();
+            std::fs::write(root.join("a.md"), "").unwrap();
+            std::fs::write(root.join("b.md"), "").unwrap();
+            let ctx = egui::Context::default();
+            setup_fonts(&ctx, None, None, None);
+            let mut app = App::for_test();
+            app.spell_on = false;
+            app.drafts.dir = Some(dir.clone());
+            app.drafts.answer = answer;
+            (app.folder, app.path) = (Some(root.clone()), Some(root.join("a.md")));
+            app.text = "front".into();
+            app.docs.push(Doc { text: "behind".into(), path: Some(root.join("b.md")), ..Default::default() });
+            app.write_drafts();
+            assert_eq!(drafts_in(&dir), ["behind", "front", "other"], "{what}");
+            match how {
+                "tab" => app.close_tab(&ctx, 0),
+                "folder" => app.close_folder(&ctx),
+                "window" => {
+                    let (_, close) = draw_frame(&mut app, &ctx, 1.0, vec![], true);
+                    assert_eq!(close, answer == Some(Answer::DontSave), "{what}");
+                    // The frame it closes in writes nothing again.
+                    draw_frame(&mut app, &ctx, 20.0, vec![], close);
+                }
+                _ => {
+                    app.close_waits = std::time::Instant::now().checked_sub(GIVE_UP);
+                    assert!(!close_undrawn(&mut app, &ctx, 1.0, &[]).contains(&egui::ViewportCommand::CancelClose), "{what}");
+                }
+            }
+            assert_eq!(app.drafts.asked.len(), usize::from(answer.is_some()) * if (how, answer) == ("folder", Some(Answer::DontSave)) { 2 } else { 1 }, "{what}");
+            if how != "forced" {
+                app.write_drafts();
+            }
+            assert_eq!(drafts_in(&dir), left, "{what}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 
     #[test]

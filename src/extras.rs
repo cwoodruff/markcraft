@@ -849,6 +849,11 @@ pub struct Drafts {
     /// The Drafts folder for a test, which otherwise keeps no drafts.
     #[cfg(test)]
     pub dir: Option<PathBuf>,
+    /// A test's answer to "Save changes?", and the questions it got.
+    #[cfg(test)]
+    pub answer: Option<crate::Answer>,
+    #[cfg(test)]
+    pub asked: Vec<String>,
     /// When each document's folder was last looked through for text that an
     /// interrupted save left there, and how many were found (see clear_leftovers).
     cleared: HashMap<PathBuf, std::time::Instant>,
@@ -1163,16 +1168,19 @@ impl App {
         self.clear_leftovers(vec![(folder, Holds::Documents)]);
     }
 
-    /// A clean exit: the next start won't offer recovery.
+    /// A clean exit: the next start won't offer recovery. Only for when
+    /// closing is certain and the person had their say.
     pub(crate) fn drafts_end(&mut self) {
+        // What was saved on the way out needs no draft any more, nor does
+        // what the person chose not to save.
+        for i in 0..self.docs.len() {
+            let dirty = if i == self.active { self.dirty() } else { self.docs[i].dirty() };
+            if self.allow_close || !dirty {
+                self.draft_gone(i);
+            }
+        }
         if drafts_off(self) {
             return;
-        }
-        // What was saved on the way out needs no draft any more.
-        if let Some(dir) = drafts_dir() {
-            for i in 0..self.docs.len() {
-                self.draft_done(i, &dir);
-            }
         }
         // Let go of the session file first: Windows won't delete a file that's open.
         if let Some((path, file)) = self.drafts.lock.take() {
@@ -1286,6 +1294,25 @@ impl App {
         self.write_drafts();
     }
 
+    /// Where this window's drafts are kept, if they are.
+    fn drafts_kept_in(&self) -> Option<PathBuf> {
+        #[cfg(test)]
+        if self.drafts.dir.is_some() {
+            return self.drafts.dir.clone();
+        }
+        drafts_dir().filter(|_| !drafts_off(self))
+    }
+
+    /// Tab `i`'s text needs no draft any more: it's saved, or was given up.
+    /// (The id is this document's own: no other window's draft has it.)
+    pub(crate) fn draft_gone(&mut self, i: usize) {
+        let id = if i == self.active { self.draft_id } else { self.docs[i].draft_id };
+        self.drafts.written.remove(&id);
+        if let Some(dir) = self.drafts_kept_in().filter(|_| id != 0) {
+            remove_draft(&dir.join(format!("{id:016x}.md")));
+        }
+    }
+
     /// Removes tab `i`'s draft if it has no unsaved changes. True when it hasn't.
     fn draft_done(&mut self, i: usize, dir: &Path) -> bool {
         let (dirty, id) = if i == self.active { (self.dirty(), self.draft_id) } else { (self.docs[i].dirty(), self.docs[i].draft_id) };
@@ -1295,12 +1322,13 @@ impl App {
         !dirty
     }
 
-    /// Copies every document with unsaved changes to its draft now.
+    /// Copies every document with unsaved changes to its draft now. Not once
+    /// closing was agreed to: what's still unsaved then was given up.
     pub(crate) fn write_drafts(&mut self) {
-        let dir = if drafts_off(self) { None } else { drafts_dir() };
-        #[cfg(test)]
-        let dir = self.drafts.dir.clone().or(dir);
-        let Some(dir) = dir else { return };
+        if self.allow_close {
+            return;
+        }
+        let Some(dir) = self.drafts_kept_in() else { return };
         let file = |id: u64| dir.join(format!("{id:016x}.md"));
         for i in 0..self.docs.len() {
             if self.draft_done(i, &dir) {
