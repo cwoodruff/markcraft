@@ -548,7 +548,7 @@ struct Watch {
 /// A file an agent may write itself, from the start of its turn until its line
 /// endings are settled: no agent is at work on it (its turn ended, it was
 /// stopped or lost, its session deleted, or the document closed) and none of
-/// its changes to the file waits. Then, if a text change was kept, the file
+/// its changes to the file waits, or MarkCraft ends unasked. Then, if a text change was kept, the file
 /// gets the line endings of `start` back; if only the line endings changed,
 /// the document takes them over. This is about what the agent changed, so the
 /// document's own (which may differ) count only when it's saved. What can't be
@@ -1389,10 +1389,23 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
     /// The window closes: puts back what line endings still can be. What
     /// can't be written stays as it is.
     pub(crate) fn agent_closing(&mut self) {
+        self.agent_ends(false);
+    }
+
+    /// The same when MarkCraft ends without having asked (a forced quit or
+    /// close, or signing out of Windows). A change that waits as a card doesn't
+    /// hold that up: nobody had their say, and nobody can any more.
+    pub(crate) fn agent_closing_unasked(&mut self) {
+        self.agent_ends(true);
+    }
+
+    fn agent_ends(&mut self, unasked: bool) {
         self.agent_look();
         if self.agent.endings_due() {
             self.agent.stop_all();
-            self.agent_settle(true);
+            let mut due = std::mem::take(&mut self.agent.due);
+            due.retain_mut(|d| self.agent_settle_file(d, unasked));
+            self.agent.due = due;
         }
     }
 
@@ -1415,12 +1428,13 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
     /// settled (see [`Due`]). `again`: also those that couldn't be before.
     pub(crate) fn agent_settle(&mut self, again: bool) {
         let mut due = std::mem::take(&mut self.agent.due);
-        due.retain_mut(|d| (d.tried && !again) || self.agent_settle_file(d));
+        due.retain_mut(|d| (d.tried && !again) || self.agent_settle_file(d, false));
         self.agent.due = due;
     }
 
-    /// Whether `d` is still needed afterwards.
-    fn agent_settle_file(&mut self, d: &mut Due) -> bool {
+    /// Whether `d` is still needed afterwards. `unasked`: see
+    /// `agent_closing_unasked`.
+    fn agent_settle_file(&mut self, d: &mut Due, unasked: bool) -> bool {
         let open = self.agent_doc(d.doc).and_then(|o| o.1).is_some_and(|p| agent::same_file(p, &d.path));
         let a = &self.agent;
         let shown = (&a.conn, a.connected, &a.status, &a.watch, &a.items, &a.aim);
@@ -1428,7 +1442,7 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
         for (conn, connected, status, watch, items, aim) in a.sessions.iter().map(|s| (&s.conn, s.connected, &s.status, &s.watch, &s.items, &s.aim)).chain([shown]) {
             let here = watch.as_ref().is_some_and(|w| agent::same_file(&w.path, &d.path));
             watched |= here;
-            if (here && open && at_work(conn, connected, status)) || change_waits(items, aim, &d.path) {
+            if (here && open && at_work(conn, connected, status)) || !unasked && change_waits(items, aim, &d.path) {
                 return true;
             }
         }
@@ -4841,6 +4855,67 @@ read -r l; printf '%s\n' '{{"id":101,"method":"fs/write_text_file","params":{{"p
                     let _ = std::fs::remove_dir_all(&dir);
                 }
             }
+        }
+    }
+
+    /// A forced close or quit is certain, so a change that waits as a card
+    /// can't be decided any more. The person's own text isn't written.
+    #[test]
+    fn a_forced_end_puts_line_endings_back_though_a_change_waits() {
+        for auto in [true, false] {
+            for quit in if cfg!(target_os = "macos") { &[false, true][..] } else { &[false] } {
+                println!("automatic edits {auto}, quit {quit}");
+                let (dir, ctx, mut app) = asked_about("forced-card", "a\r\nb\r\n", auto);
+                app.drafts.dir = Some(dir.join("Drafts"));
+                let a = dir.join("a.md");
+                app.text.push_str("mine\n");
+                write_file(&ctx, &mut app, &a, "a\nbetter\n");
+                assert!(app.agent_undecided(0) && app.text == "a\nb\nmine\n", "it waits");
+                let mut raw = egui::RawInput { time: Some(1.0), ..Default::default() };
+                if *quit {
+                    #[cfg(target_os = "macos")]
+                    {
+                        crate::macos_open::forced_for_test();
+                        crate::macos_open::keep_drafts_for_test();
+                    }
+                } else {
+                    app.close_waits = Instant::now().checked_sub(crate::GIVE_UP);
+                    raw.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+                }
+                eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
+                let mut window = eframe::Frame::_new_kittest();
+                let _ = ctx.run_logic(&raw, |ctx| eframe::App::logic(&mut app, ctx, &mut window));
+                assert_eq!(has(&a), "a\r\nbetter\r\n");
+                assert_eq!(app.text, "a\nb\nmine\n");
+                let drafts = crate::extras::list_drafts(&dir.join("Drafts"));
+                assert_eq!(drafts.iter().map(|d| plain(&has(&d.file)).into_owned()).collect::<Vec<_>>(), ["a\nb\nmine\n"]);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    #[test]
+    fn signing_out_notices_a_change_and_puts_line_endings_back_once_its_certain() {
+        use crate::question::{SignOut, sign_out_for_test};
+        // The change is accepted by itself, or waits.
+        for auto in [true, false] {
+            let (dir, ctx, mut app) = asked_about("sign-out", "a\r\nb\r\n", auto);
+            let a = dir.join("a.md");
+            std::fs::write(&a, "a\nbetter\n").unwrap();
+            // (`logic` only: nothing else looks at the file.)
+            let mut window = eframe::Frame::_new_kittest();
+            let mut logic = |app: &mut App, how| {
+                sign_out_for_test(how);
+                let raw = egui::RawInput { time: Some(1.0), ..Default::default() };
+                let _ = ctx.run_logic(&raw, |ctx| eframe::App::logic(app, ctx, &mut window));
+            };
+            logic(&mut app, SignOut::Asked);
+            assert_eq!((app.text.as_str(), app.agent_undecided(0)), if auto { ("a\nbetter\n", false) } else { ("a\nb\n", true) }, "noticed");
+            assert_eq!(has(&a), "a\nbetter\n", "it can still be cancelled");
+            logic(&mut app, SignOut::Certain);
+            assert_eq!(has(&a), "a\r\nbetter\r\n");
+            sign_out_for_test(SignOut::No);
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 

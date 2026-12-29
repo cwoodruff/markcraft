@@ -865,7 +865,7 @@ impl App {
     fn quit_asked(&mut self, ctx: &egui::Context) {
         if macos_open::take_forced() {
             self.write_drafts();
-            self.agent_closing();
+            self.agent_closing_unasked();
             return;
         }
         self.agent_notice(ctx);
@@ -897,7 +897,7 @@ impl App {
         }
         self.write_drafts();
         if self.close_waits.get_or_insert_with(std::time::Instant::now).elapsed() >= GIVE_UP {
-            self.agent_closing();
+            self.agent_closing_unasked();
             return false;
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -3651,7 +3651,7 @@ impl eframe::App for App {
             self.agent_notice(ctx);
             self.write_drafts();
             if question::sign_out() == question::SignOut::Certain {
-                self.agent_closing();
+                self.agent_closing_unasked();
             }
         }
         // Closing or quitting with unsaved changes: the window has to be seen to ask.
