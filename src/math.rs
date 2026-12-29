@@ -1,7 +1,7 @@
 //! TeX math ($...$ inline, $$...$$ blocks) drawn as pictures, with no browser.
 //!
 //! The typesetting is MathJax 4 with its SVG output and New Computer Modern
-//! font, the same as Typora, running in the Boa JavaScript engine on one
+//! font, the same as Typora, running in the QuickJS JavaScript engine on one
 //! background thread ("mathjax"). The engine and the font's glyph files are
 //! inside the program (vendor/mathjax, see vendor/mathjax/build to rebuild
 //! them); nothing is fetched at run time. MathJax draws glyphs as paths, so
@@ -9,15 +9,17 @@
 //! in \text{}, which use the computer's fonts). The SVG is turned into
 //! pixels with the resvg that merman already uses.
 //!
-//! The first equation takes a moment (about 0.2 s) while MathJax starts;
-//! after that each takes 1 to 20 milliseconds. MathJax uses about 110 MB of
+//! The first equation takes a moment (about 0.05 s) while MathJax starts;
+//! after that most take 0.3 to 5 milliseconds. MathJax uses about 25 MB of
 //! memory once started. Every function here can be called from any thread:
 //! the equations queue up for the one "mathjax" thread.
 
 use eframe::egui;
 use resvg::{tiny_skia, usvg};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 /// Pixels per point the pictures are drawn at, so they stay sharp on Retina screens.
@@ -38,6 +40,8 @@ const PAD: u32 = 2;
 
 /// The biggest picture drawn, in pixels per side.
 const MAX_PX: f32 = 8192.0;
+
+const TOO_BIG: &str = "The equation is too big to draw.";
 
 /// A rendered equation as RGBA pixels drawn at SCALE (2.0) pixels per point,
 /// with PAD blank pixels (1 point) on every side.
@@ -338,8 +342,8 @@ fn worker() -> mpsc::Sender<Job> {
     let (tx, rx) = mpsc::channel::<Job>();
     let started = std::thread::Builder::new()
         .name("mathjax".into())
-        // Room for Boa to read MathJax and for deeply nested TeX.
-        .stack_size(64 << 20)
+        // Room for deeply nested TeX.
+        .stack_size(STACK)
         .spawn(move || {
             let mut engine: Option<Engine> = None;
             for job in rx {
@@ -349,6 +353,9 @@ fn worker() -> mpsc::Sender<Job> {
                     }
                     engine.as_mut().map_or(Err("MathJax couldn't start.".into()), |e| e.render(&job.tex, job.display))
                 }));
+                if engine.as_ref().is_some_and(|e| e.full) {
+                    engine = None;
+                }
                 let r = r.unwrap_or_else(|_| {
                     // Start MathJax afresh after a crash.
                     engine = None;
@@ -363,66 +370,87 @@ fn worker() -> mpsc::Sender<Job> {
     tx
 }
 
-/// MathJax, loaded into a Boa JavaScript engine.
+/// MathJax, loaded into a QuickJS JavaScript engine.
 struct Engine {
-    js: boa_engine::Context,
-    render: boa_engine::JsObject,
+    js: rquickjs::Context,
+    /// How often the running equation may still be asked whether to go on (see `STEPS`).
+    steps: Rc<Cell<u32>>,
+    /// It ran out of memory. MathJax may keep what filled it, so start a new one.
+    full: bool,
 }
 
+/// The most work one equation may be, so that runaway TeX becomes an error,
+/// not a hang. QuickJS asks about once every 10,000 calls and loop turns.
+const STEPS: u32 = 50_000;
+
+/// The most memory MathJax may use, in bytes. Past it, an equation fails.
+const MEMORY: usize = 512 << 20;
+
+/// The thread's stack, and the part of it JavaScript may use before TeX that is
+/// nested too deep becomes an error. 16 MB is the most rquickjs takes: for more
+/// it turns the check off without a word, and deep TeX then crashes the app.
+const STACK: usize = 64 << 20;
+const JS_STACK: usize = 16 << 20;
+
 impl Engine {
+    /// Call it on a thread with at least `STACK` bytes of stack.
     fn new() -> Result<Engine, String> {
-        use boa_engine::{Context, NativeFunction, Source, js_string};
-        let mut js = Context::default();
-        // Runaway TeX (a macro that calls itself) becomes an error, not a hang.
-        js.runtime_limits_mut().set_loop_iteration_limit(50_000_000);
-        js.register_global_callable(js_string!("__mc_font_file"), 1, NativeFunction::from_fn_ptr(font_file_js))
-            .map_err(|e| e.to_string())?;
+        let failed = |e: rquickjs::Error| format!("MathJax couldn't start: {e}");
+        let runtime = rquickjs::Runtime::new().map_err(failed)?;
+        runtime.set_max_stack_size(JS_STACK);
+        runtime.set_memory_limit(MEMORY);
+        let steps = Rc::new(Cell::new(STEPS));
+        let left = steps.clone();
+        runtime.set_interrupt_handler(Some(Box::new(move || {
+            left.set(left.get().saturating_sub(1));
+            left.get() == 0
+        })));
+        let js = rquickjs::Context::full(&runtime).map_err(failed)?;
         let code = gunzip(include_bytes!("../vendor/mathjax/mathjax.js.gz")).map_err(|e| e.to_string())?;
-        js.eval(Source::from_bytes(&code)).map_err(|e| format!("MathJax couldn't start: {e}"))?;
-        roomier_heap();
-        let render = js
-            .global_object()
-            .get(js_string!("__mc_render"), &mut js)
-            .ok()
-            .and_then(|f| f.as_callable())
-            .ok_or("MathJax couldn't start.")?;
-        Ok(Engine { js, render })
+        js.with(|js| {
+            let font_file = rquickjs::Function::new(js.clone(), |name: String| font_file(&name)).map_err(failed)?;
+            js.globals().set("__mc_font_file", font_file).map_err(failed)?;
+            let mut options = rquickjs::context::EvalOptions::default();
+            options.strict = false;
+            js.eval_with_options::<(), _>(code, options).map_err(|e| format!("MathJax couldn't start: {}", message(&js, e).unwrap_or_default()))
+        })?;
+        Ok(Engine { js, steps, full: false })
     }
 
     fn render(&mut self, tex: &str, display: bool) -> Result<String, String> {
-        use boa_engine::{JsString, JsValue};
-        let args = [JsValue::from(JsString::from(tex)), JsValue::from(display)];
-        // Each try may stop to load one of the font's glyph files.
-        for _ in 0..24 {
-            let out = self.render.call(&JsValue::undefined(), &args, &mut self.js).map_err(|e| tidy_error(&e.to_string()))?;
-            let out = out.to_string(&mut self.js).map_err(|e| e.to_string())?.to_std_string_escaped();
-            if out != "\u{0}retry" {
-                return Ok(escape_attributes(&out));
+        self.steps.set(STEPS);
+        let full = &mut self.full;
+        self.js.with(|js| {
+            let render: rquickjs::Function = js.globals().get("__mc_render").map_err(|e| e.to_string())?;
+            // Each try may stop to load one of the font's glyph files.
+            for _ in 0..24 {
+                let out: String = render.call((tex, display)).map_err(|e| match message(&js, e).as_deref() {
+                    // QuickJS's own errors: too deep, over `STEPS`, or over `MEMORY`
+                    // (which may leave it no room to say what went wrong).
+                    Some("Maximum call stack size exceeded" | "interrupted") => TOO_BIG.to_string(),
+                    Some("out of memory") | None => {
+                        *full = true;
+                        TOO_BIG.to_string()
+                    }
+                    Some(tex) => tex.to_string(),
+                })?;
+                if out != "\u{0}retry" {
+                    return Ok(escape_attributes(&out));
+                }
+                js.drain_jobs().map_err(|_| "The equation couldn't be drawn.")?;
             }
-            self.js.run_jobs().map_err(|e| e.to_string())?;
-        }
-        Err("The equation couldn't be drawn.".into())
+            Err("The equation couldn't be drawn.".into())
+        })
     }
 }
 
-/// Lets a few megabytes more garbage build up between Boa's collections.
-/// Each one walks all of MathJax, and Boa runs them so often that they took
-/// about a tenth of the time to typeset an equation. Boa has no setting for this, but
-/// it raises its limit, for good, when it finds a lot in use: so hold some
-/// memory for a moment, then let it go.
-fn roomier_heap() {
-    const MB: usize = 4;
-    let hold: Vec<_> = (0..MB * 4).map(|_| boa_engine::gc::Gc::new([0u128; (256 << 10) / 16])).collect();
-    drop(hold);
-}
-
-/// `__mc_font_file(name)` for the JavaScript side: one of the font's glyph files.
-fn font_file_js(_: &boa_engine::JsValue, args: &[boa_engine::JsValue], js: &mut boa_engine::Context) -> boa_engine::JsResult<boa_engine::JsValue> {
-    let name = match args.first() {
-        Some(v) => v.to_string(js)?.to_std_string_escaped(),
-        None => String::new(),
-    };
-    Ok(font_file(&name).map(|s| boa_engine::JsString::from(s.as_str()).into()).unwrap_or_default())
+/// What went wrong in JavaScript: for bad TeX, MathJax's message. None if what
+/// was thrown isn't an Error.
+fn message(js: &rquickjs::Ctx, e: rquickjs::Error) -> Option<String> {
+    match e {
+        rquickjs::Error::Exception => js.catch().as_exception().and_then(|e| e.message()).filter(|m| m != "null"),
+        e => Some(e.to_string()),
+    }
 }
 
 /// A glyph file from vendor/mathjax/fonts.bin (see vendor/mathjax/build/build.mjs for its layout).
@@ -479,12 +507,6 @@ fn escape_attributes(svg: &str) -> String {
     out
 }
 
-/// MathJax's message without JavaScript's "Error: " in front.
-fn tidy_error(e: &str) -> String {
-    let e = e.trim();
-    e.strip_prefix("Error: ").unwrap_or(e).to_string()
-}
-
 // ---- Pixels ----
 
 /// Draws MathJax's SVG at `size` points per text em, in `color`.
@@ -496,7 +518,7 @@ fn draw(svg: &str, size: f32, color: [u8; 3]) -> Result<Picture, String> {
         return Err("The equation couldn't be drawn.".into());
     }
     if w * k > MAX_PX || h * k > MAX_PX {
-        return Err("The equation is too big to draw.".into());
+        return Err(TOO_BIG.into());
     }
     let pad = PAD as f32;
     let px = [(w * k).ceil() as u32 + 2 * PAD, (h * k).ceil() as u32 + 2 * PAD];
@@ -649,6 +671,12 @@ mod tests {
         assert!(render(r"\def\a{\a x}\a", false, 16.0, [0, 0, 0]).is_err());
         let deep = format!("{}x{}", "{".repeat(400), "}".repeat(400));
         let _ = render(&deep, false, 16.0, [0, 0, 0]);
+        // So deep that it would run over the end of the stack, or out of memory.
+        for (open, n) in [("{", 5_000), ("x^{", 5_000), ("{", 50_000)] {
+            let deep = format!("{}x{}", open.repeat(n), "}".repeat(n));
+            let e = render(&deep, false, 16.0, [0, 0, 0]).err().expect("too deep");
+            assert_eq!(e, TOO_BIG, "{n} of {open}");
+        }
         // MathJax still works afterwards.
         assert!(render("x+1", false, 16.0, [0, 0, 0]).is_ok());
     }
