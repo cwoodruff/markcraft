@@ -203,12 +203,14 @@ enum Later {
     PickCloneFolder,
     /// What Auto Save couldn't save, and why.
     AutoSaveFailed(String),
+    Agent(agent_panel::Action),
 }
 
-/// Input from a mouse press on that came after typing, for the next frame.
+/// Input from a mouse press on that came after typing, and what came since:
+/// each item is for a frame of its own, as it would have been without the typing.
 #[derive(Default)]
 struct Held {
-    events: Vec<egui::Event>,
+    frames: std::collections::VecDeque<Vec<egui::Event>>,
     /// How many events that no frame has drawn yet come before them.
     after: usize,
 }
@@ -931,25 +933,39 @@ impl App {
     /// Whether some input isn't in the document yet: of `events`, which the
     /// editor hasn't had, or queued for the next frame.
     fn input_waiting(&self, events: &[egui::Event]) -> bool {
-        !self.cmds.is_empty() || !self.raw_events.is_empty() || !self.held.events.is_empty() || events.iter().any(is_typing)
+        !self.cmds.is_empty() || !self.raw_events.is_empty() || self.held.frames.iter().flatten().any(|e| is_typing(e) || is_button(e)) || events.iter().any(is_typing)
     }
 
-    /// Puts the input held back before where it belongs, and holds back a mouse
-    /// press that comes after typing, with all that follows it. A press takes
-    /// the keyboard from the editor before the editor has seen that frame's
-    /// letters, so in one frame they'd be lost.
+    /// Holds back a mouse press that comes after typing, with all that follows
+    /// it, and gives it the next frame: a press takes the keyboard from the
+    /// editor before the editor has seen that frame's letters, so in one frame
+    /// they'd be lost. What comes meanwhile waits its turn. It only joins what
+    /// waits when neither has a mouse button: what a press or a release does
+    /// depends on where the mouse is, and on the keys held, when its frame ends.
     fn hold_presses(&mut self, events: &mut Vec<egui::Event>) {
-        // (What wasn't drawn comes again, in front of what's new.)
-        let at = self.held.after.min(events.len());
-        events.splice(at..at, self.held.events.drain(..));
+        let frames = &mut self.held.frames;
+        if !frames.is_empty() {
+            // (What wasn't drawn comes again, in front of what's new.)
+            let new = events.split_off(self.held.after.min(events.len()));
+            if !events.is_empty() {
+                frames.push_front(std::mem::take(events));
+            }
+            match frames.back_mut() {
+                Some(last) if !last.iter().chain(&new).any(is_button) => last.extend(new),
+                _ if new.is_empty() => {}
+                _ => frames.push_back(new),
+            }
+            *events = frames.pop_front().unwrap_or_default();
+        }
         let mut typed = false;
         let press = events.iter().position(|e| {
             typed |= is_typing(e);
             typed && matches!(e, egui::Event::PointerButton { pressed: true, .. })
         });
         if let Some(i) = press {
-            self.held = Held { events: events.split_off(i), after: i };
+            frames.push_front(events.split_off(i));
         }
+        self.held.after = events.len();
     }
 
     /// Does what may open a box, once all that was typed before is in its own
@@ -974,6 +990,7 @@ impl App {
                 Later::Open(p) => self.open_file(ctx, &p),
                 Later::AllowFolderAccess => self.allow_folder_access(),
                 Later::PickCloneFolder => self.pick_clone_folder(),
+                Later::Agent(a) => self.agent_act(ctx, a),
                 Later::AutoSaveFailed(what) => {
                     let _ = self
                         .message_box()
@@ -3687,7 +3704,16 @@ fn undecided_question(names: &[String], save: &str) -> String {
 /// Whether this input can put something into the document (or take it out).
 fn is_typing(e: &egui::Event) -> bool {
     use egui::Event as E;
-    matches!(e, E::Text(_) | E::Paste(_) | E::PasteImage(_) | E::Cut | E::Key { pressed: true, .. } | E::Ime(egui::ImeEvent::Commit(_)))
+    use egui::Key as K;
+    match e {
+        // Shift and the like do nothing by themselves.
+        E::Key { key: K::ShiftLeft | K::ShiftRight | K::ControlLeft | K::ControlRight | K::AltLeft | K::AltRight | K::SuperLeft | K::SuperRight, .. } => false,
+        _ => matches!(e, E::Text(_) | E::Paste(_) | E::PasteImage(_) | E::Cut | E::Key { pressed: true, .. } | E::Ime(egui::ImeEvent::Commit(_))),
+    }
+}
+
+fn is_button(e: &egui::Event) -> bool {
+    matches!(e, egui::Event::PointerButton { .. })
 }
 
 /// What the person chose when asked to save.
@@ -3951,7 +3977,7 @@ impl eframe::App for App {
         self.held.after = 0;
         self.after_typing(&ctx);
         self.closing(&ctx);
-        if !self.held.events.is_empty() {
+        if !self.held.frames.is_empty() {
             ctx.request_repaint();
         }
         self.screenshot_tick(&ctx);
@@ -5919,7 +5945,7 @@ mod tests {
     fn letters_that_come_with_a_box_are_in_the_draft_before_it_opens() {
         let dir = std::env::temp_dir().join(format!("markcraft-box-letters-{}", std::process::id()));
         let mut wrong = Vec::new();
-        for how in ["tab button", "other tab's button", "middle click", "press and release apart", "auto save", "handed over", "handed over, undrawn"] {
+        for how in ["tab button", "other tab's button", "middle click", "press and release apart", "auto save", "handed over", "handed over, undrawn", "handed over behind a press"] {
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let (file, drafts) = (dir.join("a.md"), dir.join("Drafts"));
@@ -5943,7 +5969,7 @@ mod tests {
             }
             let letters = || ["Q", "R"].map(|t| egui::Event::Text(t.into())).to_vec();
             // (The × only takes the main button; the rest of the tab takes the middle one.)
-            let at = Pos2::new(match how { "other tab's button" => 602.0, "middle click" => 200.0, _ => 22.0 }, 47.0);
+            let at = Pos2::new(match how { "other tab's button" => 602.0, "middle click" => 200.0, "handed over behind a press" => 400.0, _ => 22.0 }, if how == "handed over behind a press" { 145.0 } else { 47.0 });
             let button = |button, pressed| egui::Event::PointerButton { pos: at, button, pressed, modifiers: Modifiers::NONE };
             use egui::PointerButton::{Middle, Primary};
             for i in 0..2 {
@@ -5970,6 +5996,14 @@ mod tests {
                     time = 5.0;
                 }
                 "handed over" | "handed over, undrawn" => tx.send(dir.join("gone.md")).unwrap(),
+                // The press is still held when the file comes, and so is the second letter then.
+                "handed over behind a press" => {
+                    let r = frames[0].pop().unwrap();
+                    draw_frame(&mut app, &ctx, time, vec![frames[0].remove(0), button(Primary, true)], false);
+                    frames[0] = vec![button(Primary, false), r];
+                    time += 1.0 / 60.0;
+                    tx.send(dir.join("gone.md")).unwrap();
+                }
                 _ => frames[0].extend([button(Primary, true), button(Primary, false)]),
             }
             if how == "handed over, undrawn" {
@@ -5997,7 +6031,7 @@ mod tests {
             let texts: Vec<_> = (0..app.docs.len()).map(|i| if i == app.active { app.text.clone() } else { app.docs[i].text.clone() }).collect();
             let expect = match how {
                 "other tab's button" => vec![want, "other"],
-                "handed over" | "handed over, undrawn" => vec![want, ""],
+                "handed over" | "handed over, undrawn" | "handed over behind a press" => vec![want, ""],
                 _ => vec![want],
             };
             if !kept.iter().any(|t| t == want) || texts != expect {
@@ -6092,25 +6126,133 @@ mod tests {
     fn a_press_after_typing_waits_a_frame_and_keeps_its_place() {
         let press = |pressed| egui::Event::PointerButton { pos: Pos2::ZERO, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
         let text = |t: &str| egui::Event::Text(t.into());
+        let next = |app: &mut App, mut events: Vec<egui::Event>| {
+            app.hold_presses(&mut events);
+            events
+        };
         let mut app = App::for_test();
         // Without typing before it, nothing waits.
-        let mut events = vec![press(true), press(false), text("a")];
-        app.hold_presses(&mut events);
-        assert_eq!((events.len(), app.held.events.len()), (3, 0));
+        assert_eq!(next(&mut app, vec![press(true), press(false), text("a")]).len(), 3);
+        assert!(app.held.frames.is_empty());
+        app.held.after = 0;
+        // Nor does Shift alone hold a press.
+        let shift = egui::Event::Key { key: egui::Key::ShiftLeft, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        assert_eq!(next(&mut app, vec![shift, press(true)]).len(), 2);
+        assert!(app.held.frames.is_empty());
+        app.held.after = 0;
         // Twice not drawn: eframe hands over the same events again, with new ones.
-        let mut events = vec![text("a"), press(true), press(false), text("b")];
-        app.hold_presses(&mut events);
+        let mut events = next(&mut app, vec![text("a"), press(true), press(false), text("b")]);
         assert_eq!(events, [text("a")]);
         assert!(app.input_waiting(&[]));
         events.push(text("c"));
-        app.hold_presses(&mut events);
-        assert_eq!(events, [text("a")]);
-        // Drawn: the rest follows in order.
+        assert_eq!(next(&mut app, events), [text("a")]);
+        // Drawn: the rest follows in order, the press with only what came with it.
         app.held.after = 0;
-        let mut events = vec![text("d")];
-        app.hold_presses(&mut events);
-        assert_eq!(events, [press(true), press(false), text("b"), text("c"), text("d")]);
+        assert_eq!(next(&mut app, vec![text("d")]), [press(true), press(false), text("b")]);
+        app.held.after = 0;
+        assert_eq!(next(&mut app, vec![]), [text("c"), text("d")]);
         assert!(!app.input_waiting(&[]));
+        // A click that's held is waited for: it may change the text. A mouse that
+        // only moves isn't.
+        app.held.after = 0;
+        next(&mut app, vec![text("a"), press(true)]);
+        app.held.after = 0;
+        assert!(app.input_waiting(&[]));
+        assert_eq!(next(&mut app, vec![egui::Event::PointerMoved(Pos2::ZERO)]), [press(true)]);
+        assert!(!app.input_waiting(&[]) && !app.held.frames.is_empty());
+    }
+
+    /// A press in the same frame as typing does what it does a frame after it.
+    #[test]
+    fn a_press_that_waits_does_what_it_would_have_done() {
+        use egui::Event as E;
+        let (from, to) = (Pos2::new(160.0, 121.0), Pos2::new(240.0, 121.0));
+        let shift = |down| {
+            let key = E::Key { key: egui::Key::ShiftLeft, physical_key: None, pressed: down, repeat: false, modifiers: Modifiers::NONE };
+            [key, E::ModifiersChanged(if down { Modifiers::SHIFT } else { Modifiers::NONE })]
+        };
+        let press = |pos, pressed| E::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let q = || E::Text("Q".into());
+        // What comes before the press, then each frame's input from the press on.
+        let click_and_letter = vec![vec![press(to, true)], vec![press(to, false), E::Text("R".into())]];
+        let drag = vec![vec![press(from, true)], vec![E::PointerMoved(to)], vec![press(to, false)]];
+        let extend = vec![vec![press(to, true)], [vec![press(to, false)], shift(false).to_vec()].concat()];
+        let with_q = [vec![q()], shift(true).to_vec()].concat();
+        let mut wrong = Vec::new();
+        for (what, before, rest) in [
+            ("letter after the release", vec![q()], click_and_letter),
+            ("drag", vec![q()], drag),
+            ("Shift", shift(true).to_vec(), extend.clone()),
+            ("letter and Shift", with_q, extend),
+        ] {
+            let run = |together: bool| {
+                let ctx = egui::Context::default();
+                setup_fonts(&ctx, None, None, None);
+                let mut app = App::for_test();
+                (app.spell_on, app.sidebar) = (false, false);
+                app.text = "alpha beta gamma delta\n".into();
+                let mut frames = rest.clone();
+                if together {
+                    frames[0].splice(0..0, before.clone());
+                } else {
+                    frames.insert(0, before.clone());
+                }
+                let start = if what == "drag" { from } else { to };
+                let mut time = 1.0;
+                let mut draw = |app: &mut App, events| {
+                    time += 1.0 / 60.0;
+                    draw_frame(app, &ctx, time, events, false);
+                };
+                for _ in 0..3 {
+                    app.select_range(&ctx, 0, 0, true);
+                    draw(&mut app, vec![E::PointerMoved(start)]);
+                }
+                for f in frames.into_iter().chain(std::iter::repeat_n(vec![], 4)) {
+                    draw(&mut app, f);
+                }
+                assert!(app.held.frames.is_empty(), "{what}");
+                let r = egui::text_edit::TextEditState::load(&ctx, app.editor_ids()[0]).unwrap().cursor.char_range().unwrap();
+                (app.text, r.secondary.index.0, r.primary.index.0)
+            };
+            let (apart, together) = (run(false), run(true));
+            if together != apart {
+                wrong.push(format!("{what}: {together:?} instead of {apart:?}"));
+            }
+            if what == "letter after the release" {
+                assert!(apart.0.starts_with("Qalpha") && apart.0.contains('R'), "{what}: {apart:?}");
+            } else {
+                assert_ne!(apart.1, apart.2, "{what}: something is selected");
+            }
+        }
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    /// Otherwise a click would wait until something else happens.
+    #[test]
+    fn a_held_press_and_what_follows_ask_for_the_next_frame() {
+        let ctx = egui::Context::default();
+        setup_fonts(&ctx, None, None, None);
+        let mut app = App::for_test();
+        app.spell_on = false;
+        let mut time = 1.0;
+        // Whether MarkCraft asked for another frame in the frame before this
+        // one. (In tests, the screenshot always does, as the only one.)
+        let mut asked = |app: &mut App, events| {
+            time += 1.0;
+            draw_frame(app, &ctx, time, events, false);
+            ctx.repaint_causes().iter().filter(|c| c.file.ends_with("main.rs")).count() > 1
+        };
+        for _ in 0..5 {
+            asked(&mut app, vec![]);
+        }
+        // (A key that does nothing here, so that nothing else asks.)
+        let key = egui::Event::Key { key: egui::Key::F20, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        let press = egui::Event::PointerButton { pos: Pos2::ZERO, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE };
+        asked(&mut app, vec![key.clone()]);
+        assert!(!asked(&mut app, vec![key, press]), "not for the key");
+        assert!(asked(&mut app, vec![egui::Event::PointerMoved(Pos2::ZERO)]), "for the press");
+        assert!(asked(&mut app, vec![]), "for the move after it");
+        assert!(!asked(&mut app, vec![]), "nothing is left");
     }
 
     /// In a process of its own, for its own Drafts folder.
