@@ -139,10 +139,11 @@ Known issues:
   you typed in the last few seconds too. A few limits are left, so it's still
   safest to save before you sign out:
   - If Windows ends MarkCraft while your last keys are still coming in, the
-    recovered text can be slightly off there: a last Backspace or Tab can be
-    missing, and letters typed right after a click can be in the old place.
-    Letters typed right after an arrow key, Delete, a shortcut or an input
-    method's key can be missing.
+    recovered text can be slightly off there. What you did last with Backspace,
+    Delete, Tab or a shortcut such as Paste can be missing, and letters typed
+    after one of those, an arrow key or a click can be in the wrong place.
+  - Text you're still composing with an input method, for Chinese or Japanese
+    for example, isn't kept.
   - Letters can still be lost if you switch between typing and clicking many
     times while MarkCraft is responding very slowly.
   - If one of MarkCraft's question or file windows is open and the assistant is
