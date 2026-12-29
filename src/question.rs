@@ -68,32 +68,13 @@ const WM_KEYDOWN: u32 = 0x0100;
 const WM_KEYUP: u32 = 0x0101;
 const WM_CHAR: u32 = 0x0102;
 const WM_DEADCHAR: u32 = 0x0103;
-const WM_SYSKEYDOWN: u32 = 0x0104;
 
-/// The text of these messages (what and wparam), up to the first key that does
-/// something else: where the letters after an arrow key or a shortcut go can't
-/// be known here. Backspace and Tab are passed over.
+/// The text of these messages (what and wparam). An arrow key, say, isn't
+/// followed: what comes after it can be in the wrong place, but isn't missing.
 fn typed(keys: &[(u32, usize)]) -> String {
-    let mut text = Vec::new();
-    for (i, &(message, w)) in keys.iter().enumerate() {
-        match message {
-            WM_KEYDOWN | WM_SYSKEYDOWN => {
-                let types = matches!(keys.get(i + 1), Some((WM_CHAR | WM_DEADCHAR, _)));
-                // Shift, Ctrl, Alt (also left and right), Caps Lock, Num Lock.
-                if !types && !matches!(w, 0x10..=0x12 | 0x14 | 0x90 | 0xA0..=0xA5) {
-                    break;
-                }
-            }
-            WM_CHAR => match u16::try_from(w) {
-                Ok(0x0D) => text.push(0x0A),
-                Ok(0x08 | 0x09) => {}
-                Ok(c) if c >= 0x20 && !(0x7F..0xA0).contains(&c) => text.push(c),
-                _ => break,
-            },
-            _ => {}
-        }
-    }
-    char::decode_utf16(text).flatten().collect()
+    let chars = keys.iter().filter(|k| k.0 == WM_CHAR).filter_map(|k| u16::try_from(k.1).ok());
+    let text = char::decode_utf16(chars).flatten();
+    text.map(|c| if c == '\r' { '\n' } else { c }).filter(|&c| c == '\n' || !c.is_control()).collect()
 }
 
 type KeyState = [u8; 256];
@@ -105,6 +86,13 @@ struct Key {
     wparam: usize,
     lparam: isize,
     state: KeyState,
+}
+
+/// Whether what's typed with these keys down is a shortcut's: Ctrl+Space, for
+/// one, has a character too. AltGr counts as Ctrl and Alt.
+fn is_shortcut(state: &KeyState) -> bool {
+    let down = |key: usize| state[key] & 0x80 != 0;
+    down(0x11) && !down(0x12)
 }
 
 /// Windows' queue of messages for the window, as far as keys go.
@@ -133,7 +121,11 @@ impl PutBack {
     }
 
     fn next(&self, queue: &impl Queue) -> Option<Key> {
-        let mut key = queue.take()?;
+        let Some(mut key) = queue.take() else {
+            // Nothing is left of what was put back either.
+            self.0.borrow_mut().clear();
+            return None;
+        };
         let again = self.0.borrow_mut().pop_front_if(|b| (b.message, b.wparam, b.lparam) == (key.message, key.wparam, key.lparam));
         if let Some(again) = again {
             queue.set_state(&again.state);
@@ -164,13 +156,15 @@ impl PutBack {
             keys.push(key);
         }
         queue.set_state(&before);
-        let all: Vec<_> = current.iter().copied().chain(keys.iter().map(|k| (k.message, k.wparam))).collect();
+        let current = current.iter().map(|&k| (k, &before));
+        let all = current.chain(keys.iter().map(|k| ((k.message, k.wparam), &k.state)));
+        let text = typed(&all.filter(|(_, state)| !is_shortcut(state)).map(|(k, _)| k).collect::<Vec<_>>());
         for key in keys {
             if queue.post(&key) {
                 self.0.borrow_mut().push_back(key);
             }
         }
-        typed(&all)
+        text
     }
 }
 
@@ -680,6 +674,7 @@ mod tests {
     }
 
     const CTRL: usize = 0x11;
+    const NEVER: [usize; 2] = [usize::MAX; 2];
 
     impl Winit {
         fn new(keys: &[(usize, &str)], asks: [usize; 2]) -> Winit {
@@ -818,8 +813,8 @@ mod tests {
             // One key can type several characters, or one that takes two units.
             (letters(&["a", "\u{1F600}", "b", "\u{1F600}"]), "a\u{1F600}b\u{1F600}", "a\u{1F600}b\u{1F600}"),
             (letters(&["´x", "é", "a"]), "´xéa", "´xéa"),
-            // What's after a shortcut can't be told: the draft has what's before.
-            (vec![(LETTER, "a"), (CTRL, ""), (LETTER, "\u{13}"), (LETTER, "b")], "a<shortcut>b", "a"),
+            // What a shortcut does isn't in the draft, but all that's typed is.
+            (vec![(LETTER, "a"), (CTRL, ""), (LETTER, "\u{13}"), (LETTER, "b")], "a<shortcut>b", "ab"),
         ] {
             for asks in (1..60).flat_map(|a| (a..60).map(move |b| [a, b])) {
                 let w = Winit::new(&keys, asks);
@@ -831,8 +826,7 @@ mod tests {
                     wrong.push(format!("{document:?}, {asks:?}: a key stays down"));
                 }
                 for has in w.answers.take() {
-                    // (Winit may have passed on more than can be told ahead.)
-                    if has != draft && !(draft != document && document.starts_with(&has) && has.starts_with(draft)) {
+                    if has.replace("<shortcut>", "") != draft {
                         wrong.push(format!("{asks:?}: the draft has {has:?} of {document:?}"));
                     }
                 }
@@ -842,7 +836,7 @@ mod tests {
     }
 
     #[test]
-    fn what_unfinished_keys_type_ends_at_a_key_that_does_something_else() {
+    fn what_unfinished_keys_type_goes_on_after_a_key_that_does_something_else() {
         let (down, up, chr, dead) = (WM_KEYDOWN, WM_KEYUP, WM_CHAR, WM_DEADCHAR);
         let (a, b) = ([(down, 0x41), (chr, 0x61), (up, 0x41)], [(down, 0x42), (chr, 0x62), (up, 0x42)]);
         let between = |k: &[(u32, usize)]| typed(&[&a[..], k, &b[..]].concat());
@@ -851,12 +845,54 @@ mod tests {
             ("Enter", vec![(down, 0x0D), (chr, 0x0D)], "a\nb"),
             ("Backspace", vec![(down, 0x08), (chr, 0x08)], "ab"),
             ("a dead key and its letter", vec![(down, 0xDD), (dead, 0xB4), (down, 0x45), (chr, 0xE9)], "aéb"),
-            ("an arrow", vec![(down, 0x25), (up, 0x25)], "a"),
-            ("a shortcut", vec![(down, 0x11), (down, 0x5A), (chr, 0x1A)], "a"),
-            ("an input method", vec![(down, 0xE5)], "a"),
+            ("an arrow", vec![(down, 0x25), (up, 0x25)], "ab"),
+            ("a shortcut", vec![(down, 0x11), (down, 0x5A), (chr, 0x1A)], "ab"),
+            ("an input method", vec![(down, 0xE5)], "ab"),
         ] {
             assert_eq!(between(&keys), text, "{what}");
         }
+    }
+
+    #[test]
+    fn all_that_was_typed_is_in_the_draft_whatever_keys_are_between() {
+        let (left, delete, letter) = ((0x25, ""), (0x2E, ""), |t| (0x41, t));
+        let mut wrong = Vec::new();
+        for (keys, document, draft) in [
+            (vec![letter("b"), left, letter("a"), letter("e"), left, letter("b")], "baeb", "baeb"),
+            (vec![left, letter("a"), delete, letter("b")], "ab", "ab"),
+            // Ctrl+Space has a character, which isn't typed text.
+            (vec![letter("a"), (CTRL, ""), letter(" "), letter("b")], "a<shortcut>b", "ab"),
+        ] {
+            for asks in (1..60).flat_map(|a| (a..60).map(move |b| [a, b])) {
+                let w = Winit::new(&keys, asks);
+                w.run();
+                let answers = w.answers.take();
+                if *w.document.borrow() != document || answers.iter().any(|has| has.replace("<shortcut>", "") != draft) {
+                    wrong.push(format!("{asks:?}: the document has {:?}, the drafts {answers:?}", w.document.borrow()));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} wrong: {:#?}", wrong.len(), &wrong[..wrong.len().min(12)]);
+        // AltGr is Ctrl and Alt, and types.
+        let mut state = [0; 256];
+        state[CTRL] = 0x80;
+        for (alt, text) in [(0x80, "@"), (0, "")] {
+            state[0x12] = alt;
+            let w = Winit::new(&[letter("@")], NEVER);
+            w.set_state(&state);
+            assert_eq!(w.put_back.read(&w, &[]), text, "behind the unfinished key, Alt {alt}");
+            let w = Winit::new(&[], NEVER);
+            w.set_state(&state);
+            assert_eq!(w.put_back.read(&w, &[(WM_KEYDOWN, 0x51), (WM_CHAR, 0x40)]), text, "the unfinished key, Alt {alt}");
+        }
+    }
+
+    #[test]
+    fn a_key_put_back_is_forgotten_once_the_queue_is_empty() {
+        let w = Winit::new(&[], NEVER);
+        w.put_back.0.borrow_mut().push_back(Key { message: WM_KEYDOWN, wparam: 0x41, lparam: 0, state: [0; 256] });
+        w.put_back.hand_over(&w);
+        assert!(w.put_back.0.borrow().is_empty(), "the next A would lose its letter");
     }
 
     #[test]
