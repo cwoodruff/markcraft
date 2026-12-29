@@ -7,7 +7,7 @@
 # or push a tag such as v1.0.0 to also publish them as a GitHub Release.
 #
 # The tests (test.yml) run first, on the same commit. If any fail, nothing is
-# built or published (except the timing test, which only warns for now).
+# built or published.
 name: Build installers
 
 on:
