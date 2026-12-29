@@ -1273,6 +1273,10 @@ impl App {
                 self.save_worked(i);
                 continue;
             }
+            // (What's typed while its changes are discarded is saved after that.)
+            if self.being_discarded(i, &p) {
+                continue;
+            }
             if self.save_problem(i).is_some() || self.agent_holds(i) || closing && self.agent_undecided(i) {
                 continue;
             }
@@ -1286,6 +1290,10 @@ impl App {
 
     /// Notes that tab `i` couldn't be saved with the text it has now.
     pub(crate) fn save_failed(&mut self, i: usize, e: &std::io::Error) {
+        // That's over in a moment, and then Auto Save should try.
+        if self.agent_file(i).is_some_and(|p| self.being_discarded(i, p)) {
+            return;
+        }
         let (path, text, id) = if i == self.active {
             (&self.path, &self.text, &mut self.draft_id)
         } else {
@@ -1323,6 +1331,21 @@ impl App {
             said += &format!("\n\nCouldn't be saved so far:\n{}", list.join("\n"));
         }
         said
+    }
+
+    /// Tab `i` keeps its text, unsaved, but not its file, which was discarded:
+    /// Auto Save would make that again.
+    pub(crate) fn untitle(&mut self, i: usize) {
+        let front = i == self.active;
+        let (path, saved, id) = if front {
+            (&mut self.path, &mut self.saved_text, self.draft_id)
+        } else {
+            let d = &mut self.docs[i];
+            (&mut d.path, &mut d.saved_text, d.draft_id)
+        };
+        (*path, *saved) = (None, String::new());
+        // Its draft still names the file.
+        self.drafts.written.remove(&id);
     }
 
     /// Tab `i` is saved: Auto Save starts afresh with it.

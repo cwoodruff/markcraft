@@ -109,12 +109,15 @@ The newest release is always on the
 ### 1.2.7
 - **Discard** now moves new files to the Recycle Bin on Windows and to the Trash
   on Linux, as it already did on the Mac. Until now they were deleted for good
-  there. A file that can't go there, for example on a network or USB drive
-  without one, stays where it is, and MarkCraft says so. The question before it
-  now says what happens to renamed files too. Discard also works for files you
-  changed after `git mv` or `git add`, treats a file added with `git add -N` as
-  new instead of deleting it, and no longer overwrites a new file that has the
-  old name of one it puts back.
+  there. A file that can't go there, for example on a network drive or when the
+  Recycle Bin is turned off, stays where it is, and MarkCraft says so. The
+  question before it now says what happens to renamed files too, and names every
+  open document whose unsaved changes go. What you type after you click Discard
+  is kept: for a new file, in an untitled document. While Discard runs, its
+  files aren't saved, also not by Auto Save, and quitting waits for it up to 10
+  seconds. Discard also works for files you changed after `git mv` or `git add`,
+  treats a file added with `git add -N` as new instead of deleting it, and no
+  longer overwrites a new file that has the old name of one it puts back.
 
 ### 1.2.6
 - Assistant: closing or quitting MarkCraft now says so when the assistant has

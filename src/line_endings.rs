@@ -112,6 +112,9 @@ impl App {
 
     /// Writes the document in tab `i` to `p` with its own line endings.
     pub(crate) fn write_doc(&mut self, i: usize, p: &Path) -> std::io::Result<()> {
+        if self.being_discarded(i, p) {
+            return Err(std::io::Error::other("Its changes are being discarded right now. Try again when that's done."));
+        }
         let raw = self.with_endings(i).into_owned();
         crate::safe_write::write(p, &raw)?;
         let id = if i == self.active { self.draft_id } else { self.docs[i].draft_id };
@@ -327,7 +330,7 @@ mod routes {
         assert_eq!(bytes(&front), "a\r\n\r\nB\r\n\nc\r\n\nd\r\r\nlast\r\nmore");
         // An empty line added by the first save keeps its ending in the next.
         std::fs::write(&front, "\na\r\nb\r\n").unwrap();
-        app.reload_from_disk(Some(&vec![front.clone()]));
+        app.discarded_for_test(&[front.clone()]);
         for (text, want) in [("\n\na\nb\n", "\n\r\na\r\nb\r\n"), ("new\n\n\na\nb\n", "new\r\n\n\r\na\r\nb\r\n")] {
             app.docs[1].text = text.into();
             app.write_tab(1).unwrap();
@@ -346,7 +349,10 @@ mod routes {
                 for f in ["front.md", "back.md"] {
                     std::fs::write(dir.join(f), raw).unwrap();
                 }
-                app.reload_from_disk(only.as_ref());
+                match &only {
+                    None => drop(app.reload_from_disk(None)),
+                    Some(list) => app.discarded_for_test(list),
+                }
                 assert_eq!((app.text.as_str(), app.unsaved_count()), ("one\ntwo\n", 0));
                 app.text.push('!');
                 app.docs[0].text.push('!');
