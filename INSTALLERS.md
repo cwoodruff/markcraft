@@ -166,9 +166,9 @@ What that does, and the manual way, on each system:
 
    On each system the test that times 20 equations runs by itself, after all the
    others: beside them it would measure how busy the machine is, not the math.
-   It must pass too, with one exception: for 1.2.6, on Windows, it only leaves a
-   warning on the run when it's too slow. (`cargo test` on your own computer runs
-   everything together.)
+   It must pass too, with one exception: for 1.2.6, on Windows and Linux, it only
+   leaves a warning on the run when it's too slow. (`cargo test` on your own
+   computer runs everything together.)
 
    **If a test fails, nothing is built or published**, apart from that exception.
    Open the **Actions** tab and click the run with the red cross to see which test
