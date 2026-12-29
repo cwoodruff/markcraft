@@ -38,6 +38,10 @@ muda = "0.22.0"
 objc2 = "0.6"
 winit = "0.30"
 
+# The Recycle Bin (src/trash.rs). The version eframe already brings in.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = ["Win32_System_Com", "Win32_UI_Shell"] }
+
 [target."cfg(windows)".build-dependencies]
 winresource = "0.1.34"
 

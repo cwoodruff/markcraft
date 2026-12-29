@@ -60,11 +60,11 @@ including the "Open Anyway" step macOS asks for with each new version.
 - **Git built in.** When the open folder is a git repository, the title bar
   shows the branch, changed files are marked in the sidebar, Compare with Last
   Commit shows what you've changed, and the Changes tab commits the files you
-  tick, pulls, pushes and discards (after asking; new files go to the Trash on
-  the Mac, but are deleted for good on Windows and Linux). File History shows and
-  restores older versions, the branch menu switches or creates branches, and you
-  can turn a folder into a repository or clone one from GitHub. The assistant can
-  write the commit message for you.
+  tick, pulls, pushes and discards (after asking; new files go to the Trash, or
+  the Recycle Bin on Windows). File History shows and restores older versions, the
+  branch menu switches or creates branches, and you can turn a folder into a
+  repository or clone one from GitHub. The assistant can write the commit message
+  for you.
 - **Find, search and open quickly.** Find and Replace in the document (⌘F,
   ⌥⌘F) with case, whole-word and regular-expression options; Search in Folder
   (⇧⌘F) lists every match in the folder's files; Open Quickly (⇧⌘P) jumps to a
@@ -105,6 +105,16 @@ including the "Open Anyway" step macOS asks for with each new version.
 
 The newest release is always on the
 [Releases page](https://github.com/cwoodruff/markcraft/releases/latest).
+
+### 1.2.7
+- **Discard** now moves new files to the Recycle Bin on Windows and to the Trash
+  on Linux, as it already did on the Mac. Until now they were deleted for good
+  there. A file that can't go there, for example on a network or USB drive
+  without one, stays where it is, and MarkCraft says so. The question before it
+  now says what happens to renamed files too. Discard also works for files you
+  changed after `git mv` or `git add`, treats a file added with `git add -N` as
+  new instead of deleting it, and no longer overwrites a new file that has the
+  old name of one it puts back.
 
 ### 1.2.6
 - Assistant: closing or quitting MarkCraft now says so when the assistant has
@@ -195,8 +205,8 @@ Known issues:
 - On Windows, Git's own window can still open for a moment when you commit, pull,
   push, clone, discard changes or switch branches, because Git may ask for a
   password there. Wait until it's gone before you type.
-- On Windows and Linux, **Discard** deletes new files for good, although its
-  question says they go to the Trash. Only the Mac moves them there. If Git
+- (Fixed in 1.2.7.) On Windows and Linux, **Discard** deletes new files for
+  good, although its question says they go to the Trash. Only the Mac moves them there. If Git
   lists a file as renamed (R), its renamed copy is deleted too, and the old one
   comes back as it was in the last commit. A file renamed outside Git usually
   shows as one new and one deleted file: discarding only the new one doesn't
@@ -371,7 +381,7 @@ Known issues:
 - Git, everyday actions: a Changes tab in the sidebar lists changed files with
   tick boxes, then Commit (with ✨ Write Message, where the assistant drafts the
   message), Pull, Push and Discard (always asks first; new files go to the Trash
-  on the Mac, but are deleted for good on Windows and Linux).
+  on the Mac, but were deleted for good on Windows and Linux until 1.2.7).
 - Git, history and branches: File History (⌥⌘H) lists a document's commits, shows
   any older version or what changed since, and restores it (after asking; undo
   with ⌘Z). The Changes tab's branch menu switches branches or makes a new one,
@@ -469,6 +479,7 @@ signs itself in; MarkCraft never sees a key.
 | `src/highlight.rs` | Syntax colours for code blocks (127+ languages) |
 | `src/diagram.rs` | Mermaid diagrams (C4 too), drawn with the merman library |
 | `src/agent.rs`, `src/agent_panel.rs` | The AI assistant panel: Claude Code and Copilot over ACP, Ollama and oMLX over their local servers |
+| `src/trash.rs` | Moves a file to the Trash or the Recycle Bin, or says why it can't |
 | `src/git.rs` | Git: branch, changed files, a file's history and older versions, commit, pull, push, discard, branches, init and clone |
 | `src/print.rs` | File ▸ Print: the system print dialog on the Mac, the PDF viewer on Windows and Linux |
 | `src/edit.rs` | Text changes behind the Paragraph and Format menus |

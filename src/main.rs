@@ -31,6 +31,7 @@ mod safe_write;
 mod spell;
 mod themes;
 mod titlecase;
+mod trash;
 
 use eframe::egui;
 use egui::{Align, Align2, Color32, CornerRadius, FontId, Id, Key, Modifiers, Pos2, Rect, Sense, Shape, Stroke, Vec2};
@@ -4069,7 +4070,8 @@ enum GitJob {
     Commit,
     Pull,
     Push,
-    Discard(Vec<PathBuf>),
+    /// The files that were discarded, once it's done (not those it left alone).
+    Discard(Arc<Mutex<Vec<PathBuf>>>),
     /// Switching or creating a branch (files may change on disk).
     Switch,
     Init,
@@ -4108,6 +4110,10 @@ impl App {
         let job = job.clone();
         self.git_ui.busy = None;
         self.git.refresh();
+        // Also after an error: it may be about some of the files only.
+        if let GitJob::Discard(done) = &job {
+            self.reload_from_disk(Some(&done.lock().unwrap()));
+        }
         match result {
             Ok(text) => {
                 match &job {
@@ -4116,14 +4122,13 @@ impl App {
                         self.git_ui.excluded.clear();
                     }
                     GitJob::Pull => self.reload_from_disk(None),
-                    GitJob::Discard(paths) => self.reload_from_disk(Some(paths)),
                     GitJob::Switch => {
                         self.git_ui.excluded.clear();
                         self.git.reload();
                         self.reload_from_disk(None);
                     }
                     GitJob::Init => self.git.reload(),
-                    GitJob::Push => {}
+                    GitJob::Push | GitJob::Discard(_) => {}
                     GitJob::Clone => {
                         let dir = PathBuf::from(&text);
                         self.set_folder(dir.clone());
@@ -4142,7 +4147,8 @@ impl App {
 
     /// Reads open documents again after git changed their files: `only`
     /// these (even with unsaved changes, which the person chose to discard),
-    /// or every open document without unsaved changes.
+    /// or every open document without unsaved changes. One of `only` that's gone
+    /// (it was new) keeps its last saved text, or Auto Save would bring it back.
     fn reload_from_disk(&mut self, only: Option<&Vec<PathBuf>>) {
         let wanted = |p: &Path, dirty: bool| match only {
             Some(list) => list.iter().any(|q| same_file(q, p) || q == p),
@@ -4158,6 +4164,9 @@ impl App {
                         self.saved_text = t;
                         self.reset_editors = true;
                     }
+                } else if only.is_some() && self.dirty() && !p.exists() {
+                    self.text = self.saved_text.clone();
+                    self.reset_editors = true;
                 }
             }
         }
@@ -4172,12 +4181,22 @@ impl App {
                     self.endings_of_file(i, &p, &raw);
                     self.docs[i].text = t.clone();
                     self.docs[i].saved_text = t;
+                } else if only.is_some() && !p.exists() {
+                    self.docs[i].text = self.docs[i].saved_text.clone();
                 }
             }
         }
         if self.folder.is_some() {
             self.rescan();
         }
+    }
+
+    /// Whether one of these files is open with unsaved changes, in any tab.
+    fn unsaved_in(&self, changes: &[git::Change]) -> bool {
+        (0..self.docs.len()).any(|i| {
+            let (path, dirty) = if i == self.active { (&self.path, self.dirty()) } else { (&self.docs[i].path, self.docs[i].dirty()) };
+            dirty && path.as_ref().is_some_and(|p| changes.iter().any(|c| c.path == *p || same_file(&c.path, p)))
+        })
     }
 
     /// Saves open documents that have unsaved changes in these files (so the
@@ -4813,7 +4832,7 @@ impl App {
     fn discard_window(&mut self, ctx: &egui::Context) {
         let Some(list) = self.git_ui.confirm_discard.clone() else { return };
         let mut choice = None;
-        let new_files = list.iter().filter(|c| matches!(c.kind, git::Kind::New | git::Kind::Renamed)).count();
+        let to_trash = git::to_trash(&list, trash::NAME);
         egui::Window::new("Discard Changes?")
             .id(Id::new("discard-window"))
             .collapsible(false)
@@ -4823,11 +4842,10 @@ impl App {
                 ui.set_max_width(380.0);
                 let what = if list.len() == 1 { format!("“{}”", list[0].rel) } else { format!("{} files", list.len()) };
                 ui.label(format!("The changes to {what} since the last commit will be thrown away. This can't be undone."));
-                if new_files > 0 {
-                    ui.label(egui::RichText::new(if new_files == 1 { "The new file goes to the Trash.".to_string() } else { format!("The {new_files} new files go to the Trash.") }).size(12.0));
+                for line in to_trash {
+                    ui.label(egui::RichText::new(line).size(12.0));
                 }
-                let open_dirty = list.iter().any(|c| self.path.as_deref() == Some(c.path.as_path()) && self.dirty());
-                if open_dirty {
+                if self.unsaved_in(&list) {
                     ui.label(egui::RichText::new("Unsaved changes to the open document are thrown away too.").size(12.0));
                 }
                 if list.len() > 1 {
@@ -4853,10 +4871,13 @@ impl App {
             self.git_ui.confirm_discard = None;
             if yes {
                 if let Some(root) = self.git.repo.as_ref().map(|r| r.root.clone()) {
-                    let paths: Vec<PathBuf> = list.iter().map(|c| c.path.clone()).collect();
-                    let n = list.len();
-                    self.git_start(ctx, "Discarding…", GitJob::Discard(paths), move || {
-                        git::discard(&root, &list).map(|_| if n == 1 { "Changes discarded.".to_string() } else { format!("Changes to {n} files discarded.") })
+                    let done = Arc::default();
+                    self.git_start(ctx, "Discarding…", GitJob::Discard(Arc::clone(&done)), move || {
+                        let result = git::discard(&root, &list);
+                        let kept = result.as_ref().map_or_else(|e| &e.kept[..], |_| &[]);
+                        *done.lock().unwrap() = list.iter().map(|c| c.path.clone()).filter(|p| !kept.contains(p)).collect();
+                        let n = list.len();
+                        result.map(|_| if n == 1 { "Changes discarded.".to_string() } else { format!("Changes to {n} files discarded.") }).map_err(|e| e.why)
                     });
                 }
             }
@@ -7286,5 +7307,42 @@ mod tests {
         let (a, b) = focused.unwrap();
         edit::apply(&mut text, Cmd::Bold, a, b);
         assert_eq!(text, "**hello** world");
+    }
+
+    /// Discard throws unsaved text in an open copy away too, in any tab: with
+    /// it, Auto Save would make the file again. One left alone keeps it.
+    #[test]
+    fn auto_save_doesnt_bring_a_discarded_new_file_back() {
+        let dir = std::env::temp_dir().join(format!("markcraft-discard-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::for_test();
+        let files = ["kept.md", "back.md", "front.md"].map(|f| dir.join(f));
+        for f in &files {
+            std::fs::write(f, "saved").unwrap();
+            app.open_file(&ctx, f);
+        }
+        let change = |p: &PathBuf| git::Change { path: p.clone(), rel: String::new(), from: None, kind: git::Kind::New };
+        assert!(!app.unsaved_in(&[change(&files[1])]));
+        app.text.push('!');
+        app.docs[0].text.push('!');
+        app.docs[1].text.push('!');
+        assert!(app.unsaved_in(&[change(&files[1])]) && app.unsaved_in(&[change(&files[2])]));
+
+        // Only the last two could go to the Trash.
+        let (tx, rx) = channel();
+        let done = Arc::new(Mutex::new(files[1..].to_vec()));
+        for f in &files[1..] {
+            std::fs::remove_file(f).unwrap();
+        }
+        tx.send(Err("kept.md stays".into())).unwrap();
+        app.git_ui.busy = Some((String::new(), GitJob::Discard(done), rx));
+        app.git_poll(&ctx);
+        assert_eq!((app.text.as_str(), app.docs[1].text.as_str(), app.docs[0].text.as_str()), ("saved", "saved", "saved!"));
+        app.auto_save_now();
+        assert_eq!(files.each_ref().map(|f| f.exists()), [true, false, false]);
+        assert_eq!(std::fs::read_to_string(&files[0]).unwrap(), "saved!");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
