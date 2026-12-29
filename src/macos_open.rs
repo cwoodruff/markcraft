@@ -79,7 +79,7 @@ extern "C-unwind" fn open_urls(_this: &AnyObject, _cmd: Sel, _app: *mut AnyObjec
 /// meanwhile arrives just after the answer, which was meant for it too.
 const JUST_ANSWERED: Duration = Duration::from_secs(1);
 
-static QUIT: Mutex<Quit> = Mutex::new(Quit { ask_first: false, put_off: None, show: false, stayed: None });
+static QUIT: Mutex<Quit> = Mutex::new(Quit { ask_first: false, put_off: None, show: false, stayed: None, forced: false });
 
 struct Quit {
     /// The window has something to ask before it closes. Not before its first
@@ -91,6 +91,8 @@ struct Quit {
     show: bool,
     /// When the person last chose not to close after all.
     stayed: Option<Instant>,
+    /// The window never asked, so it closes without.
+    forced: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -113,6 +115,8 @@ impl Quit {
             return Answer::No;
         }
         if now.duration_since(*self.put_off.get_or_insert(now)) >= GIVE_UP {
+            // (Nor may the last frame, drawn before it ends, ask now.)
+            (self.put_off, self.show, self.forced) = (None, false, true);
             return Answer::Now;
         }
         self.show = true;
@@ -174,6 +178,16 @@ pub fn take_quit() -> bool {
     QUIT.lock().unwrap().put_off.take().is_some()
 }
 
+/// True once when a quit goes through without the window having asked: it is
+/// certain, and what has to be done before the end is done now.
+pub fn take_forced() -> bool {
+    #[cfg(test)]
+    if !my_turn(false) {
+        return false;
+    }
+    std::mem::take(&mut QUIT.lock().unwrap().forced)
+}
+
 /// The person was asked, and the window stays open.
 pub fn stayed() {
     QUIT.lock().unwrap().stayed = Some(Instant::now());
@@ -201,6 +215,12 @@ pub fn put_off_for_test() {
 }
 
 #[cfg(test)]
+pub fn forced_for_test() {
+    my_turn(true);
+    QUIT.lock().unwrap().forced = true;
+}
+
+#[cfg(test)]
 pub fn keep_drafts_for_test() {
     my_turn(true);
     KEEP_DRAFTS.store(true, Relaxed);
@@ -219,6 +239,12 @@ extern "C-unwind" fn should_terminate(_this: &AnyObject, _cmd: Sel, app: *mut An
     let answer = QUIT.lock().unwrap().decide(false, Instant::now());
     debug_log(&format!("applicationShouldTerminate: {answer:?}"));
     if answer == Answer::Now {
+        if QUIT.lock().unwrap().forced {
+            // One more frame, for the drafts and the line endings (see
+            // `App::quit_asked`). The answer stands, whatever it brings.
+            KEEP_DRAFTS.store(true, Relaxed);
+            unsafe { draw(app) };
+        }
         return NOW;
     }
     // Again, now with what the window has just taken in.
@@ -438,7 +464,7 @@ mod tests {
     use super::*;
 
     fn quit(ask_first: bool) -> Quit {
-        Quit { ask_first, put_off: None, show: false, stayed: None }
+        Quit { ask_first, put_off: None, show: false, stayed: None, forced: false }
     }
 
     #[test]
@@ -488,7 +514,9 @@ mod tests {
         let mut q = quit(true);
         assert_eq!(q.decide(false, now), Answer::Ask);
         assert_eq!(q.decide(false, now + GIVE_UP - Duration::from_millis(1)), Answer::Ask);
+        assert!(!q.forced);
         assert_eq!(q.decide(false, now + GIVE_UP), Answer::Now);
+        assert!(q.forced && !q.show && q.put_off.is_none(), "its last frame doesn't ask");
         // One that did ask starts afresh, however long the answer took.
         q.put_off = None;
         assert_eq!(q.decide(false, now + GIVE_UP * 9), Answer::Ask);

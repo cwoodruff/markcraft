@@ -857,11 +857,17 @@ impl App {
 
     /// A quit on the Mac, before it's answered. An agent may have changed its
     /// file since the last check. With nothing else to do, a window that isn't
-    /// drawn puts the line endings back here, and stays where it is.
+    /// drawn puts the line endings back here, and stays where it is. So does
+    /// one that never came to ask, when the quit goes through all the same.
     #[cfg(target_os = "macos")]
     fn quit_asked(&mut self, ctx: &egui::Context) {
+        if macos_open::take_forced() {
+            self.write_drafts();
+            self.agent_closing();
+            return;
+        }
+        self.agent_notice(ctx);
         self.write_drafts();
-        self.agent_look();
         if !self.drawn(ctx) && !self.last_input.1 && self.unsaved_count() == 0 && self.agent.endings_to_put_back() {
             self.agent_closing();
             // Also when they couldn't be: that never holds up a quit.
@@ -881,6 +887,7 @@ impl App {
         if self.drawn(ctx) || !ctx.input(|i| i.viewport().close_requested()) {
             return false;
         }
+        self.agent_notice(ctx);
         if self.allow_close || !waiting && self.unsaved_count() == 0 {
             self.drafts_end();
             self.agent_closing();
