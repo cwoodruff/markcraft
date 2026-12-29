@@ -166,13 +166,13 @@ What that does, and the manual way, on each system:
 
    On each system the test that times 20 equations runs by itself, after all the
    others: beside them it would measure how busy the machine is, not the math.
-   For now it only leaves a warning on the run when it fails, because GitHub's
-   machines differ too much in speed. (`cargo test` on your own computer runs
+   It must pass too, with one exception: for 1.2.6, on Windows, it only leaves a
+   warning on the run when it's too slow. (`cargo test` on your own computer runs
    everything together.)
 
-   **If any other test fails, nothing is built or published.** Open the **Actions** tab
-   and click the run with the red cross to see which test failed. Fix it, then
-   release again with a new version number.
+   **If a test fails, nothing is built or published**, apart from that exception.
+   Open the **Actions** tab and click the run with the red cross to see which test
+   failed. Fix it, then release again with a new version number.
 
 ---
 
