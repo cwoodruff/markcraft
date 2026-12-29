@@ -206,6 +206,16 @@ enum Later {
     Agent(agent_panel::Action),
 }
 
+/// What's typed but not in the document of `tab` yet (`question::typed_ahead`),
+/// and the character it will come before.
+struct Ahead {
+    tab: usize,
+    at: usize,
+    text: String,
+    /// Whether a draft has it.
+    written: bool,
+}
+
 /// Input from a mouse press on that came after typing, and what came since:
 /// each item is for a frame of its own, as it would have been without the typing.
 #[derive(Default)]
@@ -289,6 +299,9 @@ struct App {
     /// The time of the input eframe has just handed over, and whether any of it
     /// still has to go into the document (see `close_unseen`).
     last_input: (Option<f64>, bool),
+    /// Whether some typing wasn't in the document when this frame began.
+    typing_waits: bool,
+    ahead: Option<Ahead>,
     held: Held,
     later: Vec<Later>,
     reset_editors: bool,
@@ -487,6 +500,8 @@ impl App {
             allow_close: false,
             close_waits: None,
             last_input: (None, false),
+            typing_waits: false,
+            ahead: None,
             held: Held::default(),
             later: Vec::new(),
             reset_editors: false,
@@ -874,6 +889,19 @@ impl App {
         if self.allow_close || asked && self.unsaved_count() == 0 {
             self.drafts_end();
             self.agent_closing();
+        }
+    }
+
+    /// Notes, in every frame, what `write_drafts` has to add. It goes where the
+    /// cursor is, if the editor has the keyboard.
+    fn note_typed_ahead(&mut self, ctx: &egui::Context) {
+        let text = question::typed_ahead();
+        if !text.is_empty() {
+            let written = self.ahead.take().is_some_and(|a| a.written);
+            let editor = self.last_cursor.filter(|c| ctx.memory(|m| m.has_focus(c.0)));
+            self.ahead = editor.map(|(_, at)| Ahead { tab: self.active, at, text, written });
+        } else if !self.typing_waits {
+            self.ahead = None; // it has come
         }
     }
 
@@ -3776,6 +3804,7 @@ impl eframe::App for App {
         }
         // Signing out of Windows: nothing is asked or saved, and the drafts have all of it.
         question::set_waiting(self.last_input.1);
+        self.note_typed_ahead(ctx);
         if question::sign_out() != question::SignOut::No {
             self.agent_notice(ctx);
             self.write_drafts();
@@ -3812,6 +3841,7 @@ impl eframe::App for App {
         raw.events.append(&mut self.raw_events);
         self.hold_presses(&mut raw.events);
         self.last_input = (raw.time, self.input_waiting(&raw.events));
+        self.typing_waits = raw.events.iter().chain(self.held.frames.iter().flatten()).any(is_typing);
         self.tell_quit(&raw.events);
     }
 
@@ -5581,6 +5611,23 @@ mod tests {
     /// Runs a frame of the visible window as eframe does. Returns whether it
     /// closes, and whether it asks to be closed next.
     fn draw_frame(app: &mut App, ctx: &egui::Context, time: f64, events: Vec<egui::Event>, close: bool) -> (bool, bool) {
+        let out = frame_output(app, ctx, time, events, close);
+        let sent = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+        (close && !sent.contains(&egui::ViewportCommand::CancelClose), sent.contains(&egui::ViewportCommand::Close))
+    }
+
+    /// Where the editor draws the place before character `at` of its text. (Not
+    /// the same everywhere: Windows and Linux have the menu bar above it.)
+    fn place_in_text(app: &mut App, ctx: &egui::Context, time: f64, at: usize) -> Pos2 {
+        let out = frame_output(app, ctx, time, vec![], false);
+        let found = out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == app.text => Some(t.pos + t.galley.pos_from_cursor(egui::text::CCursor::new(at)).center().to_vec2()),
+            _ => None,
+        });
+        found.expect("the text is drawn")
+    }
+
+    fn frame_output(app: &mut App, ctx: &egui::Context, time: f64, events: Vec<egui::Event>, close: bool) -> egui::FullOutput {
         let mut frame = eframe::Frame::_new_kittest();
         let mut raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 900.0))),
@@ -5598,8 +5645,7 @@ mod tests {
             eframe::App::ui(app, ui, &mut frame);
         });
         out.textures_delta.clear();
-        let sent = &out.viewport_output[&egui::ViewportId::ROOT].commands;
-        (close && !sent.contains(&egui::ViewportCommand::CancelClose), sent.contains(&egui::ViewportCommand::Close))
+        out
     }
 
     #[test]
@@ -5997,7 +6043,11 @@ mod tests {
             }
             let letters = || ["Q", "R"].map(|t| egui::Event::Text(t.into())).to_vec();
             // (The × only takes the main button; the rest of the tab takes the middle one.)
-            let at = Pos2::new(match how { "other tab's button" => 602.0, "middle click" => 200.0, "handed over behind a press" => 400.0, _ => 22.0 }, if how == "handed over behind a press" { 145.0 } else { 47.0 });
+            let mut at = Pos2::new(match how { "other tab's button" => 602.0, "middle click" => 200.0, _ => 22.0 }, 47.0);
+            if how == "handed over behind a press" {
+                // To the right of the last line's end.
+                at = place_in_text(&mut app, &ctx, 1.05, 4) + Vec2::new(200.0, 0.0);
+            }
             let button = |button, pressed| egui::Event::PointerButton { pos: at, button, pressed, modifiers: Modifiers::NONE };
             use egui::PointerButton::{Middle, Primary};
             for i in 0..2 {
@@ -6149,6 +6199,132 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Signing out in the middle of a key: its letter is in the draft at once,
+    /// and in the document only when it comes.
+    #[test]
+    fn the_letter_of_an_unfinished_key_is_in_the_draft_and_comes_once() {
+        use question::{SignOut, sign_out_for_test, typed_ahead_for_test};
+        let dir = std::env::temp_dir().join(format!("markcraft-unfinished-key-{}", std::process::id()));
+        // (The first has no changes yet.)
+        for (before, key, after) in [("one\ntwo\n", "z", "onez\ntwo\n"), ("oné\ntwo\n", "z", "onéz\ntwo\n"), ("one\ntwo\n", "\r", "one\n\ntwo\n"), ("one\ntwo\n", "\u{8}", "one\ntwo\n")] {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let (file, drafts) = (dir.join("a.md"), dir.join("Drafts"));
+            std::fs::write(&file, "one\ntwo\n").unwrap();
+            let ctx = egui::Context::default();
+            setup_fonts(&ctx, None, None, None);
+            let mut app = App::for_test();
+            app.spell_on = false;
+            app.load(&file);
+            app.text = before.into();
+            app.drafts.dir = Some(drafts.clone());
+            for i in 0..3 {
+                app.select_range(&ctx, 3, 3, true);
+                draw_frame(&mut app, &ctx, 1.0 + f64::from(i) / 60.0, vec![], false);
+            }
+            sign_out_for_test(SignOut::Asked);
+            typed_ahead_for_test(key);
+            draw_frame(&mut app, &ctx, 1.1, vec![], false);
+            let changed = |text: &str| if text == "one\ntwo\n" { vec![] } else { vec![text.to_string()] };
+            assert_eq!((app.text.as_str(), drafts_in(&drafts)), (before, changed(after)), "{key:?}: unfinished");
+            typed_ahead_for_test("");
+            if key == "z" {
+                draw_frame(&mut app, &ctx, 1.2, vec![egui::Event::Text(key.into())], false);
+                draw_frame(&mut app, &ctx, 1.3, vec![], false);
+                assert_eq!((app.text.as_str(), drafts_in(&drafts)), (after, changed(after)), "{key:?}: finished");
+            }
+            sign_out_for_test(SignOut::No);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// From the moment a draft has letters that are still on their way, every
+    /// later one has them, once: Windows can end MarkCraft after any frame.
+    #[test]
+    fn letters_on_their_way_never_leave_the_draft() {
+        use question::{SignOut, sign_out_for_test, typed_ahead_for_test};
+        let dir = std::env::temp_dir().join(format!("markcraft-letters-stay-{}", std::process::id()));
+        let mut wrong = Vec::new();
+        for how in ["together", "one by one", "with a press between", "in two parts", "Save waits", "cancelled", "another field", "two documents"] {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let (file, drafts) = (dir.join("a.md"), dir.join("Drafts"));
+            std::fs::write(&file, "one\ntwo\n").unwrap();
+            let ctx = egui::Context::default();
+            setup_fonts(&ctx, None, None, None);
+            let mut app = App::for_test();
+            app.spell_on = false;
+            app.load(&file);
+            app.sidebar = false;
+            app.drafts.dir = Some(drafts.clone());
+            if how == "two documents" {
+                app.docs.push(Doc { text: "other".into(), ..Default::default() });
+            }
+            for i in 0..3 {
+                app.select_range(&ctx, 3, 3, true);
+                draw_frame(&mut app, &ctx, 1.0 + f64::from(i) / 60.0, vec![], false);
+            }
+            // To the right of the first line's end.
+            let pos = place_in_text(&mut app, &ctx, 1.05, 3) + Vec2::new(200.0, 0.0);
+            let field = Id::new("another field");
+            if how == "another field" {
+                ctx.memory_mut(|m| m.request_focus(field));
+            }
+            let text = |t: &str| egui::Event::Text(t.into());
+            let press = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            let xyz = || ["x", "y", "z"].map(text).to_vec();
+            // For each frame: what winit hasn't passed on, and what comes.
+            let mut frames = vec![("xyz", vec![]), ("xyz", vec![])];
+            match how {
+                "one by one" => frames.extend([("yz", vec![text("x")]), ("yz", vec![]), ("z", vec![text("y")]), ("z", vec![]), ("", vec![text("z")])]),
+                "with a press between" => frames.push(("", vec![text("x"), press(true), press(false), text("y"), press(true), press(false), text("z")])),
+                "in two parts" => frames.extend([("z", vec![text("x"), text("y")]), ("", vec![text("z")])]),
+                "Save waits" => {
+                    app.cmds.push(menu::Cmd::Save);
+                    frames.push(("", xyz()));
+                }
+                "another field" => frames.push(("", vec![])),
+                _ => frames.push(("", xyz())),
+            }
+            frames.extend(vec![("", vec![]); 5]);
+            sign_out_for_test(SignOut::Asked);
+            let whole = "onexyz\ntwo\n";
+            for (i, (ahead, events)) in frames.into_iter().enumerate() {
+                if how == "cancelled" && i == 2 {
+                    sign_out_for_test(SignOut::No);
+                }
+                typed_ahead_for_test(ahead);
+                draw_frame(&mut app, &ctx, 1.1 + i as f64 / 60.0, events, false);
+                let expect: &[&str] = match how {
+                    "another field" => &[],
+                    "two documents" => &[whole, "other"],
+                    _ => &[whole],
+                };
+                let mut kept = drafts_in(&drafts);
+                kept.sort();
+                if kept != expect {
+                    wrong.push(format!("{how}, frame {}: drafts {kept:?}", i + 1));
+                }
+            }
+            if app.text != if how == "another field" { "one\ntwo\n" } else { whole } {
+                wrong.push(format!("{how}: the document has {:?}", app.text));
+            }
+            if how == "cancelled" {
+                // Typing goes on, and the drafts are written as always.
+                draw_frame(&mut app, &ctx, 2.0, vec![text("w")], false);
+                draw_frame(&mut app, &ctx, 9.0, vec![], false);
+                let kept = drafts_in(&drafts);
+                if app.text != "onexyzw\ntwo\n" || kept != [app.text.as_str()] {
+                    wrong.push(format!("{how}, typing on: {:?}, drafts {kept:?}", app.text));
+                }
+            }
+            sign_out_for_test(SignOut::No);
+            typed_ahead_for_test("");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
     /// Input that's held back keeps its place, also while the window isn't drawn.
     #[test]
     fn a_press_after_typing_waits_a_frame_and_keeps_its_place() {
@@ -6194,7 +6370,19 @@ mod tests {
     #[test]
     fn a_press_that_waits_does_what_it_would_have_done() {
         use egui::Event as E;
-        let (from, to) = (Pos2::new(160.0, 121.0), Pos2::new(240.0, 121.0));
+        let open = || {
+            let ctx = egui::Context::default();
+            setup_fonts(&ctx, None, None, None);
+            let mut app = App::for_test();
+            (app.spell_on, app.sidebar) = (false, false);
+            app.text = "alpha beta gamma delta\n".into();
+            (ctx, app)
+        };
+        let (ctx, mut app) = open();
+        for i in 0..3 {
+            draw_frame(&mut app, &ctx, f64::from(i) / 60.0, vec![], false);
+        }
+        let [from, to] = [2, 13].map(|at| place_in_text(&mut app, &ctx, 0.1, at));
         let shift = |down| {
             let key = E::Key { key: egui::Key::ShiftLeft, physical_key: None, pressed: down, repeat: false, modifiers: Modifiers::NONE };
             [key, E::ModifiersChanged(if down { Modifiers::SHIFT } else { Modifiers::NONE })]
@@ -6214,11 +6402,7 @@ mod tests {
             ("letter and Shift", with_q, extend),
         ] {
             let run = |together: bool| {
-                let ctx = egui::Context::default();
-                setup_fonts(&ctx, None, None, None);
-                let mut app = App::for_test();
-                (app.spell_on, app.sidebar) = (false, false);
-                app.text = "alpha beta gamma delta\n".into();
+                let (ctx, mut app) = open();
                 let mut frames = rest.clone();
                 if together {
                     frames[0].splice(0..0, before.clone());
