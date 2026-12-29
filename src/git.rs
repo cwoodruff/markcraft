@@ -339,11 +339,12 @@ pub fn parse_changes(root: &Path, out: &[u8]) -> Vec<Change> {
     while let Some(entry) = parts.next() {
         let (x, y) = (entry[0], entry[1]);
         let rel = String::from_utf8_lossy(&entry[3..]).to_string();
-        let from = if x == b'R' || x == b'C' { parts.next().map(|p| String::from_utf8_lossy(p).to_string()) } else { None };
+        let from = if [x, y].iter().any(|c| b"RC".contains(c)) { parts.next().map(|p| String::from_utf8_lossy(p).to_string()) } else { None };
         let kind = match (x, y) {
             (b'U', _) | (_, b'U') | (b'A', b'A') | (b'D', b'D') => Kind::Conflict,
-            (b'?', b'?') | (b'A', _) => Kind::New,
-            (b'R', _) => Kind::Renamed,
+            // (An A or R in second place: `git add -N`.)
+            (b'?', b'?') | (b'A' | b'C', _) | (_, b'A' | b'C') => Kind::New,
+            (b'R', _) | (_, b'R') => Kind::Renamed,
             (_, b'D') | (b'D', _) => Kind::Deleted,
             _ => Kind::Modified,
         };
@@ -439,61 +440,135 @@ fn explain_remote(e: String) -> String {
     }
 }
 
-/// Throws away the changes to these files: tracked files go back to the last
-/// commit; new files go to the Trash.
-pub fn discard(root: &Path, changes: &[Change]) -> Result<(), String> {
-    let mut back: Vec<String> = Vec::new();
-    for c in changes {
-        match c.kind {
-            Kind::New => {
-                let _ = run(root, &["rm", "--cached", "-q", "--ignore-unmatch", "--", &c.rel]);
-                if c.path.exists() {
-                    move_to_trash(&c.path)?;
-                }
-            }
-            Kind::Renamed => {
-                let _ = run(root, &["rm", "--cached", "-q", "--ignore-unmatch", "--", &c.rel]);
-                if c.path.exists() {
-                    move_to_trash(&c.path)?;
-                }
-                if let Some(f) = &c.from {
-                    back.push(f.clone());
-                }
-            }
-            _ => back.push(c.rel.clone()),
-        }
-    }
-    if !back.is_empty() {
-        let mut args = vec!["restore", "--source=HEAD", "--staged", "--worktree", "--"];
-        args.extend(back.iter().map(String::as_str));
-        run(root, &args)?;
-    }
-    Ok(())
+/// What the question before a discard says about files that go to the Trash,
+/// which is called `bin` here.
+pub fn to_trash(changes: &[Change], bin: &str) -> Vec<String> {
+    // (Git still lists one that was added and then deleted.)
+    let count = |kind, there| changes.iter().filter(|c| c.kind == kind && c.path.symlink_metadata().is_ok() == there).count();
+    let new = match count(Kind::New, true) {
+        0 => None,
+        1 => Some(format!("The new file goes to the {bin}.")),
+        n => Some(format!("The {n} new files go to the {bin}.")),
+    };
+    let renamed = match count(Kind::Renamed, true) {
+        0 => None,
+        1 => Some(format!("The renamed file goes to the {bin}, and the file comes back under its old name.")),
+        n => Some(format!("The {n} renamed files go to the {bin}, and the files come back under their old names.")),
+    };
+    let gone = match count(Kind::Renamed, false) {
+        0 => None,
+        1 => Some("The renamed file is gone already. It comes back under its old name.".into()),
+        n => Some(format!("{n} renamed files are gone already. They come back under their old names.")),
+    };
+    [new, renamed, gone].into_iter().flatten().collect()
 }
 
-/// Moves a file to the Trash (the Recycle Bin), or deletes it where there's none.
-pub fn move_to_trash(path: &Path) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    {
-        use objc2::runtime::{AnyObject, Bool};
-        use objc2::{class, msg_send};
-        let c = std::ffi::CString::new(path.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
-        unsafe {
-            let s: *mut AnyObject = msg_send![class!(NSString), stringWithUTF8String: c.as_ptr()];
-            let url: *mut AnyObject = msg_send![class!(NSURL), fileURLWithPath: s];
-            let fm: *mut AnyObject = msg_send![class!(NSFileManager), defaultManager];
-            let mut err: *mut AnyObject = std::ptr::null_mut();
-            let ok: Bool = msg_send![fm, trashItemAtURL: url, resultingItemURL: std::ptr::null_mut::<*mut AnyObject>(), error: &mut err];
-            if ok.as_bool() {
-                return Ok(());
+/// A discard that didn't work for every file.
+#[derive(Debug)]
+pub struct NotDiscarded {
+    /// The changed files left as they were, or that are gone but may not be in
+    /// the Trash: then an open copy's text may be all there is.
+    pub kept: Vec<PathBuf>,
+    pub why: String,
+}
+
+/// Throws away the changes to these files: tracked files go back to the last
+/// commit; new files, and the new copies of renamed ones, go to the Trash. A
+/// file that can't be discarded stays as it is, and the others still are.
+pub fn discard(root: &Path, changes: &[Change]) -> Result<(), NotDiscarded> {
+    discard_to(root, changes, &crate::trash::put)
+}
+
+/// `put` moves a file to the Trash.
+fn discard_to(root: &Path, changes: &[Change], put: &dyn Fn(&Path) -> Result<(), String>) -> Result<(), NotDiscarded> {
+    // Names, not patterns: "[ab].md" isn't a.md. And not too many at once for a command line.
+    let git = |args: &[&str], rels: &[&str]| {
+        let names: Vec<String> = rels.iter().map(|r| format!(":(literal){r}")).collect();
+        run(root, &[args, &names.iter().map(String::as_str).collect::<Vec<_>>()].concat())
+    };
+    let (mut kept, mut why) = (Vec::new(), Vec::new());
+    // The files first: if one can't go, git still has it as it was. Putting a
+    // file back could also overwrite a new one that hasn't gone yet.
+    let (mut gone, mut back) = (Vec::new(), Vec::new());
+    for c in changes {
+        if matches!(c.kind, Kind::New | Kind::Renamed) {
+            if c.path.symlink_metadata().is_ok() {
+                if let Err(e) = put(&c.path) {
+                    kept.push(c.path.clone());
+                    why.push(e);
+                    continue;
+                }
+            }
+            // (A repository inside this one is a folder, which git's list never has.)
+            if !c.rel.ends_with('/') {
+                gone.push(c.rel.as_str());
             }
         }
-        Err(format!("Couldn't move {} to the Trash.", path.display()))
+        match (c.kind, &c.from) {
+            (Kind::New, _) => {}
+            (Kind::Renamed, Some(from)) => back.push((c, from.as_str())),
+            _ => back.push((c, c.rel.as_str())),
+        }
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        std::fs::remove_file(path).map_err(|e| format!("Couldn't delete {}: {e}", path.display()))
+    let mut git_failed = false;
+    for rels in gone.chunks(100) {
+        // Not `git rm --cached`: even a literal "d" there also means the files of
+        // a folder d that was there before. This takes names only, listed or not.
+        if let Err(e) = run(root, &[&["update-index", "--force-remove", "--"], rels].concat()) {
+            git_failed = true;
+            why.push(format!("Git couldn't take the new files off its list:\n{e}"));
+        }
     }
+    back.retain(|(c, rel)| {
+        let free = !matches!(c.kind, Kind::Deleted | Kind::Renamed) || !in_the_way(root, &root.join(rel));
+        if !free {
+            why.push(format!("“{rel}” wasn't put back, because something new has its name. Move or discard that first."));
+            if c.kind == Kind::Deleted {
+                kept.push(c.path.clone());
+            }
+        }
+        free
+    });
+    let restore = ["restore", "--source=HEAD", "--staged", "--worktree", "--"];
+    for some in back.chunks(100) {
+        if git(&restore, &some.iter().map(|b| b.1).collect::<Vec<_>>()).is_ok() {
+            continue;
+        }
+        // One it can't do keeps git from doing the others.
+        for (c, rel) in some {
+            if let Err(e) = git(&restore, &[rel]) {
+                why.push(format!("“{rel}” couldn't be put back:\n{e}"));
+                if c.kind != Kind::Renamed {
+                    kept.push(c.path.clone());
+                }
+            }
+        }
+    }
+    if why.is_empty() {
+        return Ok(());
+    }
+    let others = !git_failed && why.len() < changes.len();
+    let more = why.len().saturating_sub(5);
+    why.truncate(5);
+    if more > 0 {
+        why.push(format!("…and {more} more"));
+    }
+    if others {
+        why.push("The other changes were discarded.".into());
+    }
+    Err(NotDiscarded { kept, why: why.join("\n") })
+}
+
+/// Whether git would delete something to put a missing file back at `path`: a
+/// file or a folder with files there, or a file where its folder was.
+fn in_the_way(root: &Path, path: &Path) -> bool {
+    fn holds(path: &Path) -> bool {
+        match std::fs::read_dir(path) {
+            Ok(mut list) if !path.is_symlink() => list.any(|e| e.map_or(true, |e| holds(&e.path()))),
+            _ => path.symlink_metadata().is_ok(),
+        }
+    }
+    holds(path) || path.ancestors().skip(1).take_while(|p| *p != root).any(|p| p.symlink_metadata().is_ok_and(|m| !m.is_dir()))
 }
 
 /// The changes as a unified diff (new files in full), at most `max` bytes,
@@ -540,12 +615,12 @@ pub fn parse_status(root: &Path, out: &[u8]) -> HashMap<PathBuf, Mark> {
         let (x, y) = (entry[0], entry[1]);
         let rel = String::from_utf8_lossy(&entry[3..]).to_string();
         // A rename or copy is followed by the old path.
-        if x == b'R' || x == b'C' {
+        if [x, y].iter().any(|c| b"RC".contains(c)) {
             parts.next();
         }
         let mark = match (x, y) {
             (b'U', _) | (_, b'U') | (b'A', b'A') | (b'D', b'D') => Mark::Conflict,
-            (b'?', b'?') | (b'A', _) => Mark::New,
+            (b'?', b'?') | (b'A' | b'C', _) | (_, b'A' | b'C') => Mark::New,
             (_, b'D') | (b'D', _) => continue, // deleted files aren't on the sidebar
             _ => Mark::Modified,
         };
@@ -946,5 +1021,189 @@ mod tests {
         discard(&repo.root, &a).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("a.md")).unwrap(), "one\nTWO\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A repository with a.md, b.md and c.md committed.
+    fn three_files(name: &str) -> Option<PathBuf> {
+        program()?;
+        let dir = std::env::temp_dir().join(format!("markcraft-discard-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for args in [&["init", "-q", "-b", "main"][..], &["config", "core.autocrlf", "false"]] {
+            run(&dir, args).unwrap();
+        }
+        for f in ["a.md", "b.md", "c.md"] {
+            std::fs::write(dir.join(f), format!("{f}\n2\n3\n4\n5\n6\n")).unwrap();
+        }
+        run(&dir, &["add", "."]).unwrap();
+        run(&dir, &["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "first"]).unwrap();
+        root_of(&dir)
+    }
+
+    fn changes(root: &Path) -> Vec<Change> {
+        read(root).unwrap().changes
+    }
+
+    #[test]
+    fn discarded_new_files_go_to_the_trash_and_the_rest_comes_back() {
+        let Some(root) = three_files("all") else { return };
+        let trashed = std::cell::RefCell::new(Vec::new());
+        let put = |p: &Path| {
+            let text = std::fs::read_to_string(p).unwrap();
+            trashed.borrow_mut().push((p.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/"), text));
+            std::fs::remove_file(p).map_err(|e| e.to_string())
+        };
+        let write = |f: &str, text: &str| {
+            std::fs::create_dir_all(root.join(f).parent().unwrap()).unwrap();
+            std::fs::write(root.join(f), text).unwrap();
+        };
+        let git = |args: &[&str]| run(&root, args).unwrap();
+        // Renamed and then edited (RM), added and then edited (AM), added,
+        // `git add -N`, untracked in a folder, deleted, and a new folder and
+        // file with the name of an old one.
+        git(&["mv", "a.md", "moved.md"]);
+        write("moved.md", "a.md\n2\n3\n4\n5\n6\nmine\n");
+        for f in ["am.md", "staged.md", "[bc].md"] {
+            write(f, "first");
+            git(&["add", "--", &format!(":(literal){f}")]);
+        }
+        write("am.md", "edited");
+        write("later.md", "later");
+        git(&["add", "-N", "later.md"]);
+        write("folder/x.md", "x");
+        write("folder/y.md", "y");
+        std::fs::remove_file(root.join("b.md")).unwrap();
+        write("b.md/new.md", "new");
+        let list = changes(&root);
+        assert_eq!(to_trash(&list, "Bin"), ["The 7 new files go to the Bin.", "The renamed file goes to the Bin, and the file comes back under its old name."]);
+        discard_to(&root, &list, &put).unwrap();
+        assert_eq!(changes(&root), []);
+        for f in ["a.md", "b.md", "c.md"] {
+            assert_eq!(std::fs::read_to_string(root.join(f)).unwrap(), format!("{f}\n2\n3\n4\n5\n6\n"));
+        }
+        let mut trashed = trashed.into_inner();
+        trashed.sort();
+        let want = [
+            ("[bc].md", "first"),
+            ("am.md", "edited"),
+            ("b.md/new.md", "new"),
+            ("folder/x.md", "x"),
+            ("folder/y.md", "y"),
+            ("later.md", "later"),
+            ("moved.md", "a.md\n2\n3\n4\n5\n6\nmine\n"),
+            ("staged.md", "first"),
+        ];
+        assert_eq!(trashed.iter().map(|(f, t)| (f.as_str(), t.as_str())).collect::<Vec<_>>(), want);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn what_cant_go_to_the_trash_stays_and_the_others_are_discarded() {
+        let Some(root) = three_files("fails") else { return };
+        let write = |f: &str, text: &str| std::fs::write(root.join(f), text).unwrap();
+        run(&root, &["mv", "a.md", "moved.md"]).unwrap();
+        write("moved.md", "a.md\n2\n3\n4\n5\n6\nmine\n");
+        write("am.md", "first");
+        run(&root, &["add", "am.md"]).unwrap();
+        write("am.md", "edited");
+        // A new folder where a deleted file was: putting that back would delete it.
+        std::fs::remove_file(root.join("b.md")).unwrap();
+        std::fs::create_dir(root.join("b.md")).unwrap();
+        write("b.md/new.md", "new");
+        write("c.md", "scribble");
+        let before = changes(&root);
+        let status = || run(&root, &["status", "--porcelain", "-uall"]).unwrap();
+        let was = status();
+        let e = discard_to(&root, &before, &|p| Err(format!("no {}", p.file_name().unwrap().to_string_lossy()))).unwrap_err();
+        assert_eq!(status(), was.replace("\n M c.md", ""), "c.md alone is discarded");
+        assert_eq!(std::fs::read_to_string(root.join("c.md")).unwrap(), "c.md\n2\n3\n4\n5\n6\n");
+        for (f, text) in [("am.md", "edited"), ("b.md/new.md", "new"), ("moved.md", "a.md\n2\n3\n4\n5\n6\nmine\n")] {
+            assert_eq!(std::fs::read_to_string(root.join(f)).unwrap(), text);
+        }
+        let mut kept = e.kept.clone();
+        kept.sort();
+        assert_eq!(kept, ["am.md", "b.md", "b.md/new.md", "moved.md"].map(|f| root.join(f)));
+        for said in ["no am.md", "no new.md", "no moved.md", "“b.md” wasn't put back", "The other changes were discarded."] {
+            assert!(e.why.contains(said), "{said}: {}", e.why);
+        }
+
+        // A new file with a renamed one's old name isn't overwritten either.
+        write("a.md", "another");
+        let moved: Vec<Change> = changes(&root).into_iter().filter(|c| c.rel == "moved.md").collect();
+        let e = discard_to(&root, &moved, &|p| std::fs::remove_file(p).map_err(|e| e.to_string())).unwrap_err();
+        assert!(e.why.contains("“a.md” wasn't put back") && e.kept.is_empty(), "{e:?}");
+        assert_eq!(std::fs::read_to_string(root.join("a.md")).unwrap(), "another");
+
+        // Git's own error is told.
+        write(".git/index.lock", "");
+        let e = discard_to(&root, &[Change { path: root.join("am.md"), rel: "am.md".into(), from: None, kind: Kind::New }], &|_| Ok(())).unwrap_err();
+        assert!(e.why.contains("index.lock"), "{e:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Git's "d" is also the files of a folder d.
+    #[test]
+    fn a_new_file_with_the_name_of_a_deleted_folder_is_discarded_alone() {
+        let Some(root) = three_files("folder") else { return };
+        let write = |f: &str, text: &str| std::fs::write(root.join(f), text).unwrap();
+        let commit = ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "more"];
+        std::fs::create_dir(root.join("d")).unwrap();
+        write("d/x.md", "x");
+        run(&root, &["add", "."]).unwrap();
+        run(&root, &commit).unwrap();
+        let put = |p: &Path| std::fs::remove_file(p).map_err(|e| e.to_string());
+        for staged in [false, true] {
+            std::fs::remove_dir_all(root.join("d")).unwrap();
+            write("d", "a file now");
+            write("s.md", "staged");
+            run(&root, &["add", "s.md"]).unwrap();
+            if staged {
+                run(&root, &["add", "-A"]).unwrap();
+            }
+            // Without the folder's own file, which stays deleted.
+            let some: Vec<Change> = changes(&root).into_iter().filter(|c| c.rel != "d/x.md").collect();
+            assert_eq!(some.iter().map(|c| c.rel.as_str()).collect::<Vec<_>>(), ["d", "s.md"]);
+            discard_to(&root, &some, &put).unwrap();
+            let left = changes(&root);
+            assert_eq!(left.iter().map(|c| (c.rel.as_str(), c.kind)).collect::<Vec<_>>(), [("d/x.md", Kind::Deleted)]);
+            // And all of it.
+            write("d", "a file now");
+            discard_to(&root, &changes(&root), &put).unwrap();
+            assert_eq!(changes(&root), []);
+            assert_eq!(std::fs::read_to_string(root.join("d/x.md")).unwrap(), "x");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn files_that_are_gone_already_arent_said_to_go_to_the_trash() {
+        let Some(root) = three_files("gone") else { return };
+        for f in ["n1.md", "n2.md"] {
+            std::fs::write(root.join(f), f).unwrap();
+        }
+        run(&root, &["add", "."]).unwrap();
+        run(&root, &["mv", "a.md", "moved.md"]).unwrap();
+        std::fs::remove_file(root.join("n1.md")).unwrap();
+        std::fs::remove_file(root.join("moved.md")).unwrap();
+        let list = changes(&root);
+        assert_eq!(list.len(), 3, "{list:?}");
+        assert_eq!(to_trash(&list, "Bin"), ["The new file goes to the Bin.", "The renamed file is gone already. It comes back under its old name."]);
+        discard_to(&root, &list, &|p| std::fs::remove_file(p).map_err(|e| e.to_string())).unwrap();
+        assert_eq!(changes(&root), []);
+        // A repository inside this one goes whole.
+        std::fs::create_dir(root.join("inner")).unwrap();
+        run(&root.join("inner"), &["init", "-q"]).unwrap();
+        std::fs::write(root.join("inner/x.md"), "x").unwrap();
+        discard_to(&root, &changes(&root), &|p| std::fs::remove_dir_all(p).map_err(|e| e.to_string())).unwrap();
+        assert_eq!(changes(&root), []);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_rename_git_was_only_told_about_has_its_old_name() {
+        let out = b" R new.md\0old.md\0 A n.md\0";
+        let v: Vec<_> = parse_changes(Path::new("/r"), out).into_iter().map(|c| (c.rel, c.kind, c.from)).collect();
+        assert_eq!(v, [("n.md".into(), Kind::New, None), ("new.md".into(), Kind::Renamed, Some("old.md".into()))]);
+        assert_eq!(parse_status(Path::new("/r"), out).len(), 2);
     }
 }

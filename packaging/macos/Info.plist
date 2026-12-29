@@ -26,6 +26,10 @@
     <string>11.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <!-- Shown when macOS asks whether MarkCraft may connect to a model server
+         on another computer in the person's network (macOS 15 and later). -->
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>MarkCraft connects to the AI model server you set up in the assistant panel when that server is on another computer in your network.</string>
     <key>NSHumanReadableCopyright</key>
     <string>MarkCraft</string>
     <!-- MarkCraft is an editor for Markdown (and can open plain text). -->

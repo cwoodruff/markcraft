@@ -93,7 +93,7 @@
     {
       "name": "assistant agents",
       "group": "assistant",
-      "value": "Claude Code (ACP), GitHub Copilot (ACP), Ollama (local), oMLX (local)",
+      "value": "Claude Code (ACP), GitHub Copilot (ACP), Ollama (local), oMLX (local), MTPLX (local)",
       "estimated": true
     },
     {
@@ -119,6 +119,24 @@
       "group": "assistant",
       "value": "http://localhost:8000/v1",
       "source": "observed: oMLX answering /v1/models on this Mac"
+    },
+    {
+      "name": "MTPLX address",
+      "group": "assistant",
+      "value": "http://localhost:8000/v1",
+      "estimated": true
+    },
+    {
+      "name": "assistant settings file that can't be used",
+      "group": "assistant",
+      "value": "left as it is; the panel names it, and earlier conversations wait for a choice of assistant or the repair",
+      "estimated": true
+    },
+    {
+      "name": "assistant conversations file that can't be used",
+      "group": "assistant",
+      "value": "left as it is; the panel names it, and conversations aren't saved until it's moved away or repaired",
+      "estimated": true
     },
     {
       "name": "assistant panel shortcut",

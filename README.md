@@ -12,8 +12,8 @@ It's built for real documents: a sidebar shows a whole folder of articles with
 previews, tables wrap neatly however wide they are, Mermaid diagrams (C4
 included) draw right in the page, and you can export to PDF, Word and HTML or
 print. An optional AI assistant sits beside your document and works with the
-agents you already use (Claude Code, GitHub Copilot, and local models in Ollama
-or oMLX). Unless you turn on automatic edits, each change waits for your Accept
+agents you already use (Claude Code, GitHub Copilot, and local models in Ollama,
+oMLX or MTPLX). Unless you turn on automatic edits, each change waits for your Accept
 or Reject.
 
 MarkCraft is written in Rust with [eframe/egui](https://github.com/emilk/egui).
@@ -60,11 +60,11 @@ including the "Open Anyway" step macOS asks for with each new version.
 - **Git built in.** When the open folder is a git repository, the title bar
   shows the branch, changed files are marked in the sidebar, Compare with Last
   Commit shows what you've changed, and the Changes tab commits the files you
-  tick, pulls, pushes and discards (after asking; new files go to the Trash on
-  the Mac, but are deleted for good on Windows and Linux). File History shows and
-  restores older versions, the branch menu switches or creates branches, and you
-  can turn a folder into a repository or clone one from GitHub. The assistant can
-  write the commit message for you.
+  tick, pulls, pushes and discards (after asking; new files go to the Trash, or
+  the Recycle Bin on Windows). File History shows and restores older versions, the
+  branch menu switches or creates branches, and you can turn a folder into a
+  repository or clone one from GitHub. The assistant can write the commit message
+  for you.
 - **Find, search and open quickly.** Find and Replace in the document (⌘F,
   ⌥⌘F) with case, whole-word and regular-expression options; Search in Folder
   (⇧⌘F) lists every match in the folder's files; Open Quickly (⇧⌘P) jumps to a
@@ -90,11 +90,12 @@ including the "Open Anyway" step macOS asks for with each new version.
   your own as a small .json file).
 - **Export and print.** PDF, Word (.docx), HTML, EPUB, LaTeX, RTF and image
   export. Diagrams go in as pictures, except in LaTeX, which gets their Mermaid
-  text. File ▸ Print uses the system print dialog on the Mac; on Windows and
-  Linux it opens the pages in your PDF viewer, to print from there.
+  text (and a few cases listed under 1.2.7's known issues). File ▸ Print uses
+  the system print dialog on the Mac; on Windows and Linux it opens the pages in
+  your PDF viewer, to print from there.
 - **AI assistant (optional).** A panel on the right (⌘J) for Claude Code and
-  GitHub Copilot (through the Agent Client Protocol) and local models in Ollama
-  and oMLX. Send it your selection, the current section or the whole document.
+  GitHub Copilot (through the Agent Client Protocol) and local models in Ollama,
+  oMLX and MTPLX. Send it your selection, the current section or the whole document.
   Two switches decide how much it can do alone, both off at first:
   *auto-accept document edits* (otherwise each change is a before-and-after card
   with Accept and Reject) and *auto-accept commands*. If a change is already in
@@ -105,6 +106,100 @@ including the "Open Anyway" step macOS asks for with each new version.
 
 The newest release is always on the
 [Releases page](https://github.com/cwoodruff/markcraft/releases/latest).
+
+### 1.2.7
+**If you use Discard on Windows or Linux, or the assistant with a model on your
+own computer, please update.** Earlier versions could lose text there.
+
+New:
+- **MTPLX** is in the list of assistants, next to Ollama and oMLX, for models on
+  your own computer. If you already have a list, it's added once at the end.
+- You can change the address of a model server more easily: the **Server
+  address** box in the panel's settings takes a short one such as
+  `localhost:8001`, has a **Use default** button, and says why it can't use an
+  address. oMLX and MTPLX both start at port 8000. To run them together, start
+  one on another port and change its address here. If the wrong one answers and
+  says what it is, MarkCraft tells you.
+- Equations are drawn about five times as fast, and the first one after you
+  start MarkCraft appears sooner. We measured this with 20 short equations on
+  GitHub's Mac, Windows and Linux computers. They look the same.
+- Equations can be nested much deeper. One that's still too deep, or needs too
+  much memory, shows a message; the others are still drawn, and macros you
+  defined with `\newcommand` or `\def` keep working. A message about a mistake in
+  an equation no longer ends in "(unknown at ...)".
+
+Fixed in Discard:
+- New files now go to the Recycle Bin on Windows and to the Trash on Linux, as
+  they already did on the Mac. Before, they were deleted for good. A file that
+  can't go there, for example on a network drive, stays where it is, and
+  MarkCraft says so.
+- The question before it says what happens to renamed files, and names every
+  open document whose unsaved changes go. Escape closes it.
+- What you type after you click Discard is kept: for a new file, in an untitled
+  document. Until it's done, its files aren't saved, also not by Auto Save, and
+  quitting waits up to 10 seconds for it.
+- It waits for the assistant. If the assistant is working on one of the files,
+  or its change there waits for Accept or Reject, the question says which file
+  and what to do. While Discard runs, the assistant can't change those files
+  through MarkCraft, and Reject no longer brings a discarded file back. If
+  another program writes to one of them meanwhile, MarkCraft names it.
+- It also works for files you changed after `git mv` or `git add`, no longer
+  deletes a file added with `git add -N` for good, and no longer overwrites a
+  new file that has the old name of one it puts back.
+
+Fixed in the assistant:
+- A change from a local model that arrives cut off or garbled isn't made any
+  more. Before, it could empty your document or delete a passage. The step now
+  shows as failed, and the model can try again.
+- When a document or a conversation is too long for a local model, MarkCraft
+  says so in plain words, with the model's limit if the server gives it. You can
+  then go on in the same conversation; before, every later message failed too. A
+  message that failed or that you stopped still shows, but the model doesn't
+  see it again, so repeat it if it still matters. An answer cut off at the
+  model's limit is marked.
+- After **Stop**, nothing the assistant still sends goes into your document, also
+  with *auto-accept document edits* on. Quitting while it waits for your answer
+  no longer sends one more request to a local model.
+- Settings you edit by hand in `agents.json` are kept, also while MarkCraft runs,
+  and show after a restart. If MarkCraft can't use that file, or the one with
+  your conversations (`agent-sessions.json`), it leaves it as it is, and the
+  panel says so. It also says when it can't save a setting.
+- If a conversation's assistant can't be found, nothing is sent until you choose
+  one, also in conversations from earlier versions.
+- On the Mac, the question whether MarkCraft may connect to devices in your
+  network says what it's for: a model server on another computer. If that server
+  can't be reached, MarkCraft names the setting to check.
+
+Known issues:
+- Servers with an https address, or that require an API key, don't work yet.
+  MarkCraft says so.
+- If you go back to 1.2.6 and edit the list of assistants by hand there, a
+  conversation can have a different assistant once you return to 1.2.7, so check
+  its name before you send.
+- Chemistry reactions with an arrow aren't drawn, as in 1.2.6:
+  `\ce{2H2 + O2 -> 2H2O}` shows an error, and with text over the arrow, as in
+  `\ce{A ->[x] B}`, there's a box in its place. Formulas such as `\ce{H2O}` work.
+- Some diagrams are exported as their Mermaid text instead of a picture: in HTML
+  and EPUB those inside a block quote, and in PDF, Word and RTF those inside a
+  footnote. Earlier versions do this too.
+- These are still open from 1.2.6, where you'll find the details:
+  - On Windows, signing out, restarting or shutting down closes MarkCraft without
+    asking and without saving. Your text is offered at the next start, but we've
+    never tried this with a real sign-out: save first.
+  - The assistant can still replace something you typed without asking, for
+    example when you use **Save As** while it works. Save before you ask, and
+    wait until it finishes before you type.
+  - After **Save As**, accepting a change to the old file puts it in the new
+    document.
+  - A change another program makes to a file the assistant is working on is taken
+    for the assistant's, and your older text can replace it.
+  - Letters typed in the same instant as a click can be lost, and a click on a
+    tab's × can miss.
+  - On Windows, Git's own window can open for a moment and take what you type.
+- The installers aren't signed. macOS warns you the first time you open each new
+  version, and Windows when you run the installer. [INSTALLERS.md](INSTALLERS.md),
+  section 5, says what to do; on your own Macs, `tools/trust-on-this-mac.sh`
+  stops the warning.
 
 ### 1.2.6
 - Assistant: closing or quitting MarkCraft now says so when the assistant has
@@ -195,10 +290,10 @@ Known issues:
 - On Windows, Git's own window can still open for a moment when you commit, pull,
   push, clone, discard changes or switch branches, because Git may ask for a
   password there. Wait until it's gone before you type.
-- On Windows and Linux, **Discard** deletes new files for good, although its
-  question says they go to the Trash. Only the Mac moves them there. If Git
-  lists a file as renamed (R), its renamed copy is deleted too, and the old one
-  comes back as it was in the last commit. A file renamed outside Git usually
+- (Fixed in 1.2.7.) On Windows and Linux, **Discard** deletes new files for
+  good, although its question says they go to the Trash. Only the Mac moves them
+  there. If Git lists a file as renamed (R), its renamed copy is deleted too, and
+  the old one comes back as it was in the last commit. A file renamed outside Git usually
   shows as one new and one deleted file: discarding only the new one doesn't
   bring the old one back.
 
@@ -371,7 +466,7 @@ Known issues:
 - Git, everyday actions: a Changes tab in the sidebar lists changed files with
   tick boxes, then Commit (with ✨ Write Message, where the assistant drafts the
   message), Pull, Push and Discard (always asks first; new files go to the Trash
-  on the Mac, but are deleted for good on Windows and Linux).
+  on the Mac, but were deleted for good on Windows and Linux until 1.2.7).
 - Git, history and branches: File History (⌥⌘H) lists a document's commits, shows
   any older version or what changed since, and restores it (after asking; undo
   with ⌘Z). The Changes tab's branch menu switches branches or makes a new one,
@@ -443,7 +538,15 @@ Known issues:
 
 ## Build it yourself
 
-You need Rust 1.95 or later (from https://rustup.rs). Then, in this folder:
+You need Rust 1.95 or later (from https://rustup.rs) and, new in 1.2.7, a C
+compiler. If you can already build Rust programs, you probably have one:
+
+- **Mac:** Apple's Command Line Tools (`xcode-select --install`).
+- **Windows:** Visual Studio 2022 version 17.5 or later, or its Build Tools, with
+  "Desktop development with C++".
+- **Linux:** gcc or clang (on Ubuntu: `sudo apt install build-essential`).
+
+Then, in this folder:
 
 ```
 cargo run --release
@@ -457,8 +560,11 @@ On Linux, first install the packages listed under "System libraries" in
 
 The assistant is optional and uses the agents you install yourself: Claude Code
 through `npx @agentclientprotocol/claude-agent-acp`, GitHub Copilot through
-`copilot --acp`, or a local [Ollama](https://ollama.com) or oMLX server. Each
-signs itself in; MarkCraft never sees a key.
+`copilot --acp`, or a local [Ollama](https://ollama.com), oMLX or MTPLX server. The first two
+sign themselves in; MarkCraft never sees a key, and can't use a local server that
+requires one. oMLX and MTPLX both use port 8000 at first, so running both at once
+means starting one on another port and changing its Server address in the panel's
+settings.
 
 ## What's where
 
@@ -468,8 +574,10 @@ signs itself in; MarkCraft never sees a key.
 | `src/live.rs` | The formatted (live) view: Markdown styling that stays editable |
 | `src/highlight.rs` | Syntax colours for code blocks (127+ languages) |
 | `src/diagram.rs` | Mermaid diagrams (C4 too), drawn with the merman library |
-| `src/agent.rs`, `src/agent_panel.rs` | The AI assistant panel: Claude Code and Copilot over ACP, Ollama and oMLX over their local servers |
+| `src/agent.rs`, `src/agent_panel.rs` | The AI assistant panel: Claude Code and Copilot over ACP, Ollama, oMLX and MTPLX over their local servers |
+| `src/trash.rs` | Moves a file to the Trash or the Recycle Bin, or says why it can't |
 | `src/git.rs` | Git: branch, changed files, a file's history and older versions, commit, pull, push, discard, branches, init and clone |
+| `src/discard_gate.rs` | Keeps assistants from writing files while their changes are discarded |
 | `src/print.rs` | File ▸ Print: the system print dialog on the Mac, the PDF viewer on Windows and Linux |
 | `src/edit.rs` | Text changes behind the Paragraph and Format menus |
 | `src/menu.rs` | The commands and the native macOS menu bar |
@@ -479,7 +587,7 @@ signs itself in; MarkCraft never sees a key.
 | `src/question.rs` | Question and error boxes, and what Windows needs to show them |
 | `src/themes.rs` | Editor themes: built-in ones, custom .json themes and finding their fonts |
 | `src/spell.rs` | Spell checking with the Mac's spell checker |
-| `src/math.rs`, `vendor/mathjax` | Math, typeset by MathJax 4 running in the Boa JavaScript engine |
+| `src/math.rs`, `src/math_memory.rs`, `vendor/mathjax` | Math, typeset by MathJax 4 running in the QuickJS JavaScript engine |
 | `src/files.rs` | The sidebar's folder / article list |
 | `src/paste.rs` | Paste that keeps formatting (HTML / rich text to Markdown) |
 | `src/titlecase.rs` | Capitalize Title in APA, AP, Chicago, MLA, AMA, Bluebook, NYT and sentence case |
