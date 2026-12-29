@@ -47,3 +47,15 @@
 - Two different questions: `endings_due()` = a record is unsettled (the agent wrote something); `endings_to_put_back()` = leaving would change a file. Only the second may hold up a quit.
 - Put-back needs the file's exact bytes to be the agent's (`raw == d.last`); comparing texts blames the agent for another program's conversion.
 - Tests that fake a Mac quit take turns inside `put_off_for_test` / `keep_drafts_for_test` (macos_open.rs, `my_turn`); other tests can't take those flags.
+
+### 2026-12-28: Drafts and undecided assistant changes (1.2.6, not yet reviewed)
+- `App::for_test()` counts as a screenshot run, so `drafts_off` is true and `drafts_tick` used to return before Auto Save: tests of the tick passed without testing it. With `drafts.dir` set it now runs. Break the safeguard once to see the test fail.
+- `drafts_tick` (Auto Save) runs before `agent_poll` and `closing` in the same frame, so anything `logic` notices can be overwritten before it's asked about.
+- Tests can answer "Save changes?" through `drafts.answer`; `close_folder` only takes files that exist (it resolves paths).
+
+### 2026-12-28: 1.2.6 revision of signing, sign-out and line endings (r126/revision)
+- Start boxes with `message_box()` / `file_dialog()` on App, so the drafts are current when they open.
+- `agent_closing_unasked()` is for ends nobody was asked about; `agent_closing()` is for an ordinary close. Making the second behave like the first broke `a_change_that_still_waits_as_a_card_doesnt_hold_up_a_quit`: run the full suite, not just the targeted tests, before calling a change done.
+- Break each safeguard alone and see a test fail before trusting its test.
+- Windows harness: a window restored by another program can end up behind the runner's terminal, so clicks and keys go there. Check that MarkCraft is in front before typing, and keep a control without the sign-out.
+- To check that tests don't touch the real settings folder, run the test binary with HOME set to an empty folder and look for files there afterwards.

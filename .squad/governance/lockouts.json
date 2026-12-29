@@ -161,6 +161,130 @@
       "overrides": [],
       "updatedAt": "2026-12-28T19:07:21.729Z",
       "successor": "zoe"
+    },
+    {
+      "subject": "signing-prep-126",
+      "paths": [
+        "packaging/macos/build-dmg.sh",
+        ".github/workflows/installers.yml"
+      ],
+      "state": "cleared",
+      "lockedAuthors": [
+        "wash"
+      ],
+      "reviewer": "mal",
+      "reason": "Any secret set while another is missing must fail and name it; INSTALLERS.md and workflow comment must match",
+      "overrides": [],
+      "updatedAt": "2026-12-29T03:30:30.769Z",
+      "successor": "kaylee"
+    },
+    {
+      "subject": "line-endings-126",
+      "paths": [
+        "src/macos_open.rs",
+        "src/agent_panel.rs"
+      ],
+      "state": "cleared",
+      "lockedAuthors": [
+        "wash"
+      ],
+      "reviewer": "mal",
+      "reason": "Forced quit puts line endings back with a card waiting, tested with automatic edits on and off, never writing the editor's text",
+      "overrides": [],
+      "updatedAt": "2026-12-29T03:30:30.929Z",
+      "successor": "kaylee"
+    },
+    {
+      "subject": "drafts-quit-126",
+      "paths": [
+        "src/extras.rs"
+      ],
+      "state": "cleared",
+      "lockedAuthors": [
+        "kaylee",
+        "wash"
+      ],
+      "reviewer": "zoe",
+      "reason": "Zoe's A-E on 4950bab: reopened document never overwrites someone else's work unasked; unseen words dropped by automatic edits wait and are asked about after closing; Save As mid-turn keeps the old file's text; draft stays after Stop until the last look; test for agent_change_waits at extras.rs:1512",
+      "overrides": [],
+      "updatedAt": "2026-12-29T04:21:15.255Z",
+      "successor": "inara"
+    },
+    {
+      "subject": "texts-126",
+      "paths": [
+        "README.md",
+        "MECHANICS.md",
+        "INSTALLERS.md"
+      ],
+      "state": "cleared",
+      "lockedAuthors": [
+        "wash"
+      ],
+      "reviewer": "mal",
+      "reason": "Release texts too wide or wrong. Clears when Mal's exact replacements are in, word for word",
+      "overrides": [],
+      "updatedAt": "2026-12-29T04:36:20.250Z",
+      "successor": "kaylee"
+    },
+    {
+      "subject": "merge-126",
+      "paths": [
+        "src/**"
+      ],
+      "state": "cleared",
+      "lockedAuthors": [
+        "wash"
+      ],
+      "reviewer": "mal",
+      "reason": "G: at Windows sign-out, putting line endings back marks a waiting change as saved, so the draft with the person's text is removed. Clears when the change goes on waiting, with a failing-first test, tab open and closed",
+      "overrides": [],
+      "updatedAt": "2026-12-29T04:44:23.462Z",
+      "successor": "inara"
+    },
+    {
+      "subject": "equation-speedup-126",
+      "paths": [
+        "Cargo.toml",
+        ".github/workflows/test.yml",
+        "vendor/mathjax/build/faster.mjs"
+      ],
+      "state": "cleared",
+      "lockedAuthors": [
+        "inara"
+      ],
+      "reviewer": "mal",
+      "reason": "Remove the Cargo.toml test-profile optimization; CI files must match the user's decision on Windows",
+      "overrides": [],
+      "updatedAt": "2026-12-29T09:55:48.435Z",
+      "successor": "kaylee"
+    },
+    {
+      "subject": "windows-signout-126",
+      "paths": [
+        "src/question.rs",
+        "src/main.rs",
+        "src/extras.rs"
+      ],
+      "state": "cleared",
+      "lockedAuthors": [
+        "wash",
+        "kaylee",
+        "inara",
+        "zoe"
+      ],
+      "reviewer": "mal",
+      "reason": "J (rest of I): letters queued behind an arrow, Delete, shortcut or input-method key must be in the draft at the certain answer too, with a test, or the user accepts that limit; F: harness passes on the shipping merge. H is cleared",
+      "overrides": [
+        {
+          "author": "zoe",
+          "by": "user",
+          "reason": "User chose 'Let Zoe finish it' on 2026-12-29: lifted on this item until Mal approves it; point J",
+          "at": "2026-12-29T11:09:44.565Z"
+        }
+      ],
+      "updatedAt": "2026-12-29T11:53:05.352Z",
+      "successor": "zoe"
     }
   ]
 }
