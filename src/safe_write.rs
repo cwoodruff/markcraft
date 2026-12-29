@@ -753,7 +753,15 @@ fn is_our_own_data(text: &str, holds: Holds) -> bool {
             // (And when it was shown, if it was.)
             number(next("written=")) && lines.next().is_none_or(|l| number(l.strip_prefix("shown="))) && lines.next().is_none()
         }
-        Holds::Drafts => next("title=").is_some() && number(next("owner=")) && lines.next().is_none_or(|l| l.starts_with("path=")) && lines.next().is_none(),
+        Holds::Drafts => {
+            let start = next("title=").is_some() && number(next("owner="));
+            let mut line = lines.next();
+            if line.is_some_and(|l| l.starts_with("path=")) {
+                line = lines.next();
+            }
+            // (And that an assistant was at work on the file, if one was.)
+            start && line.is_none_or(|l| l == "assistant=1") && lines.next().is_none()
+        }
     }
 }
 
@@ -2422,8 +2430,10 @@ pub(crate) mod tests {
             let p = l.leave(text);
             assert_eq!((l.clear(Holds::Settings), p.exists(), l.drafts().len()), (0, false, 0), "{text}");
         }
-        let p = l.leave("title=a.md\nowner=12\npath=/x/a.md\n");
-        assert_eq!((l.clear(Holds::Drafts), p.exists(), l.drafts().len()), (0, false, 0));
+        for text in ["title=a.md\nowner=12\npath=/x/a.md\n", "title=a.md\nowner=12\npath=/x/a.md\nassistant=1\n"] {
+            let p = l.leave(text);
+            assert_eq!((l.clear(Holds::Drafts), p.exists(), l.drafts().len()), (0, false, 0), "{text}");
+        }
         // What isn't surely settings is kept, and so is the same text in a document's folder.
         for (holds, text) in [
             (Holds::Settings, "# Someone's document\n"),
