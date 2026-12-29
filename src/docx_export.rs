@@ -300,8 +300,10 @@ fn write_doc(doc: &Doc, title: &str, base: Option<&Path>, path: &Path) -> Result
         };
     }
     let _ = title;
-    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
-    docx.build().pack(file).map_err(|e| e.to_string())
+    // Built in memory first: a file that's already there stays until this one is complete.
+    let mut out = std::io::Cursor::new(Vec::new());
+    docx.build().pack(&mut out).map_err(|e| e.to_string())?;
+    crate::safe_write::write(path, out.into_inner()).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

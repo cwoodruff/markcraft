@@ -1409,7 +1409,7 @@ impl App {
                     rfd::FileDialog::new().add_filter("HTML", &["html"]).set_file_name(format!("{stem}.html")).save_file()
                 {
                     let html = export::to_html(&self.text, &stem);
-                    match std::fs::write(&p, html) {
+                    match safe_write::write(&p, html) {
                         Ok(()) => self.flash(ctx, "Exported as HTML"),
                         Err(e) => self.flash(ctx, format!("Export failed: {e}")),
                     }
@@ -1441,7 +1441,7 @@ impl App {
                         Cmd::ExportRtf => Ok(export_more::to_rtf(&self.text, base.as_deref()).into_bytes()),
                         _ => export_more::to_png(&self.text, base.as_deref()),
                     };
-                    match bytes.and_then(|b| std::fs::write(&p, b).map_err(|e| e.to_string())) {
+                    match bytes.and_then(|b| safe_write::write(&p, b).map_err(|e| e.to_string())) {
                         Ok(()) => self.flash(ctx, format!("Exported as {kind}")),
                         Err(e) => {
                             let _ = rfd::MessageDialog::new()
