@@ -16,7 +16,7 @@
 //! signs out of Windows (`sign_out`). Nothing is asked then: the drafts are kept.
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::time::Duration;
 
 /// Whether the person is signing out of Windows, or shutting it down.
@@ -33,6 +33,8 @@ thread_local! {
     static SIGN_OUT: Cell<SignOut> = const { Cell::new(SignOut::No) };
     /// Some input wasn't in the document yet when the last frame began.
     static WAITING: Cell<bool> = const { Cell::new(false) };
+    /// See `typed_ahead`.
+    static AHEAD: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
 pub fn sign_out() -> SignOut {
@@ -47,6 +49,77 @@ pub fn set_waiting(waiting: bool) {
 #[cfg(test)]
 pub fn sign_out_for_test(how: SignOut) {
     SIGN_OUT.set(how);
+}
+
+/// What a key types that winit is still at work on. It comes to the document
+/// later, the usual way; until then a draft has to have it.
+pub fn typed_ahead() -> String {
+    AHEAD.with_borrow(String::clone)
+}
+
+/// From the key's characters, as Windows gives them. Those that only do
+/// something, such as Backspace, have nothing to keep.
+fn set_typed_ahead(utf16: &[u16]) {
+    let text = char::decode_utf16(utf16.iter().copied()).flatten();
+    AHEAD.set(text.map(|c| if c == '\r' { '\n' } else { c }).filter(|&c| c == '\n' || !c.is_control()).collect());
+}
+
+#[cfg(test)]
+pub fn typed_ahead_for_test(text: &str) {
+    set_typed_ahead(&text.encode_utf16().collect::<Vec<_>>());
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Work {
+    Nothing,
+    /// winit handles a key. Part of that is a look at the next message, and
+    /// that's when Windows can deliver the sign-out.
+    Key,
+    Frames,
+}
+
+/// Lets winit finish a key before anything else is taken in: it loses the
+/// key's letter when it's given the next message in the middle of that.
+struct Order {
+    at: Cell<Work>,
+    /// A sign-out came in the middle of something, and is dealt with after it.
+    later: Cell<bool>,
+}
+
+impl Order {
+    const fn new() -> Order {
+        Order { at: Cell::new(Work::Nothing), later: Cell::new(false) }
+    }
+
+    /// `key` is winit's work on one; `sign_out` calls the function below.
+    fn key<T>(&self, key: impl FnOnce() -> T, sign_out: impl FnOnce()) -> T {
+        let before = self.at.replace(Work::Key);
+        let result = key();
+        self.at.set(before);
+        if before == Work::Nothing && self.later.take() {
+            sign_out();
+        }
+        result
+    }
+
+    /// `keys` hands winit all that were pressed. `frames` puts what winit has in
+    /// the document and the drafts; it's told whether a key is unfinished.
+    fn sign_out(&self, keys: impl Fn(), frames: impl Fn(bool)) {
+        let before = self.at.get();
+        loop {
+            match before {
+                Work::Nothing => keys(),
+                Work::Key => self.later.set(true),
+                Work::Frames => return self.later.set(true),
+            }
+            self.at.set(Work::Frames);
+            frames(before == Work::Key);
+            self.at.set(before);
+            if before == Work::Key || !self.later.take() {
+                return;
+            }
+        }
+    }
 }
 
 /// How long a question is on screen, and how long nothing is typed, before a key can answer it.
@@ -117,7 +190,7 @@ pub use win::{Running, watch};
 
 #[cfg(windows)]
 mod win {
-    use super::{Keys, SIGN_OUT, SignOut, WAITING};
+    use super::{Keys, Order, SIGN_OUT, SignOut, WAITING, set_typed_ahead};
     use eframe::egui;
     use eframe::wgpu::rwh;
     use std::cell::{Cell, RefCell};
@@ -146,11 +219,13 @@ mod win {
     const WM_ENDSESSION: u32 = 0x0016;
     const WM_KEYFIRST: u32 = 0x0100;
     const WM_KEYDOWN: u32 = 0x0100;
+    const WM_CHAR: u32 = 0x0102;
     const WM_DEADCHAR: u32 = 0x0103;
     const WM_KEYUP: u32 = 0x0101;
     const WM_SYSKEYUP: u32 = 0x0105;
     const WM_KEYLAST: u32 = 0x0109;
     const WM_LBUTTONDOWN: u32 = 0x0201;
+    const PM_NOREMOVE: u32 = 0;
     const PM_REMOVE: u32 = 1;
     const SW_SHOWNOACTIVATE: i32 = 4;
     const SW_SHOWMINNOACTIVE: i32 = 7;
@@ -206,6 +281,9 @@ mod win {
         static SKIPPED: Cell<bool> = const { Cell::new(false) };
         /// `take_in` is at work.
         static TAKING_IN: Cell<bool> = const { Cell::new(false) };
+        static ORDER: Order = const { Order::new() };
+        /// The characters winit was given for the last key.
+        static CHARS: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
         static KEYS: RefCell<Option<(Instant, Keys)>> = const { RefCell::new(None) };
     }
 
@@ -248,7 +326,7 @@ mod win {
         match message {
             // Always yes, and no question: the drafts have what isn't saved.
             WM_QUERYENDSESSION => {
-                if !RUNNING.get() && !TAKING_IN.get() {
+                if !RUNNING.get() {
                     SIGN_OUT.set(SignOut::Asked);
                     take_in(hwnd);
                 }
@@ -257,10 +335,11 @@ mod win {
             WM_ENDSESSION => {
                 SIGN_OUT.set(if wparam != 0 { SignOut::Certain } else { SignOut::No });
                 if wparam == 0 {
+                    ORDER.with(|o| o.later.set(false));
                     // Commands that waited can run now.
                     // SAFETY: only asks for a repaint.
                     unsafe { RedrawWindow(hwnd, std::ptr::null(), null_mut(), RDW_INTERNALPAINT) };
-                } else if !RUNNING.get() && !TAKING_IN.get() {
+                } else if !RUNNING.get() {
                     take_in(hwnd);
                 }
                 return 0;
@@ -270,7 +349,15 @@ mod win {
             _ => {}
         }
         // SAFETY: the message is passed on as it came.
-        unsafe { to_winit(hwnd, message, wparam, lparam) }
+        let winits = || unsafe { to_winit(hwnd, message, wparam, lparam) };
+        if !(WM_KEYFIRST..=WM_KEYLAST).contains(&message) {
+            return winits();
+        }
+        CHARS.with_borrow_mut(|c| match message {
+            WM_CHAR => c.extend(u16::try_from(wparam)),
+            _ => c.clear(),
+        });
+        ORDER.with(|o| o.key(winits, || take_in(hwnd)))
     }
 
     unsafe fn to_winit(hwnd: Hwnd, message: u32, wparam: usize, lparam: isize) -> isize {
@@ -284,14 +371,21 @@ mod win {
 
     /// Runs the window's next frames right now, until all that was typed is in
     /// the document, and the document in its draft (`App::logic` writes those,
-    /// at the start of a frame). Never while MarkCraft's code runs.
+    /// at the start of a frame). Never while MarkCraft's code runs. In the middle
+    /// of a key only the draft gets that key's letter now, and the rest is taken
+    /// in as soon as winit has finished the key.
     fn take_in(hwnd: Hwnd) {
-        TAKING_IN.set(true);
-        // SAFETY: the window is this thread's, and winit isn't at work: this
-        // comes from where it waits for messages. Keys go the way they always do.
+        let before = TAKING_IN.replace(true);
+        ORDER.with(|o| o.sign_out(|| take_keys(hwnd), |unfinished| run_frames(hwnd, unfinished)));
+        TAKING_IN.set(before);
+    }
+
+    /// Windows delivers a sign-out before keys that were pressed earlier.
+    /// (Without those pressed with Alt, which can open a menu.)
+    fn take_keys(hwnd: Hwnd) {
+        // SAFETY: the window is this thread's, and winit isn't at work (see
+        // `Order`). Keys go the way they always do.
         unsafe {
-            // Windows delivers this before keys that were pressed earlier.
-            // (Without those pressed with Alt, which can open a menu.)
             let mut msg: Msg = std::mem::zeroed();
             for _ in 0..1000 {
                 if PeekMessageW(&mut msg, hwnd, WM_KEYDOWN, WM_DEADCHAR, PM_REMOVE) == 0 {
@@ -303,6 +397,22 @@ mod win {
                 }
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    fn run_frames(hwnd: Hwnd, unfinished: bool) {
+        // SAFETY: the window is this thread's, and winit draws no other frame now.
+        unsafe {
+            if unfinished {
+                let mut chars = CHARS.with_borrow(Vec::clone);
+                // The next one is this key's too: Windows makes a key's
+                // characters when it's taken. It stays for winit.
+                let mut msg: Msg = std::mem::zeroed();
+                if PeekMessageW(&mut msg, hwnd, WM_CHAR, WM_CHAR, PM_NOREMOVE) != 0 && msg.message == WM_CHAR {
+                    chars.extend(u16::try_from(msg.wparam));
+                }
+                set_typed_ahead(&chars);
             }
             let frames = || {
                 for n in 1..=5 {
@@ -326,8 +436,8 @@ mod win {
                     SetWindowPlacement(hwnd, &before);
                 }
             }
+            set_typed_ahead(&[]);
         }
-        TAKING_IN.set(false);
     }
 
     /// Sees each message this thread takes while a box is open.
@@ -412,6 +522,128 @@ mod tests {
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
+    }
+
+    /// winit's window procedure as far as keys go (its keyboard.rs), and a
+    /// queue of messages. Windows asks to sign out at one look at it, and says
+    /// that it's certain at a later one.
+    struct Winit {
+        order: Order,
+        queue: RefCell<std::collections::VecDeque<Message>>,
+        /// The characters of a key that waits for more.
+        key: RefCell<Option<Vec<u16>>>,
+        chars: RefCell<Vec<u16>>,
+        document: RefCell<String>,
+        /// The keys taken from the queue so far.
+        typed: RefCell<Vec<Vec<u16>>>,
+        /// For each answer to Windows: what the drafts had, and `typed`.
+        answers: RefCell<Vec<(String, Vec<Vec<u16>>)>>,
+        looks: Cell<usize>,
+        asks: [usize; 2],
+    }
+
+    #[derive(Clone)]
+    enum Message {
+        Down(Vec<u16>),
+        Char(u16),
+    }
+
+    impl Winit {
+        /// Looks at the next message, which delivers the sign-out first.
+        fn look(&self) -> Option<Message> {
+            self.looks.set(self.looks.get() + 1);
+            if self.asks.contains(&self.looks.get()) {
+                let draft = RefCell::default();
+                self.sign_out(&draft);
+                self.answers.borrow_mut().push((draft.take(), self.typed.borrow().clone()));
+            }
+            self.queue.borrow().front().cloned()
+        }
+
+        fn sign_out(&self, draft: &RefCell<String>) {
+            let keys = || while self.take() {};
+            let frames = |unfinished: bool| {
+                let mut chars = self.chars.borrow().clone();
+                if let Some(Message::Char(c)) = self.queue.borrow().front() {
+                    chars.push(*c);
+                }
+                set_typed_ahead(if unfinished { &chars } else { &[] });
+                draft.replace(self.document.borrow().clone() + &typed_ahead());
+                set_typed_ahead(&[]);
+            };
+            self.order.sign_out(keys, frames);
+        }
+
+        fn take(&self) -> bool {
+            self.look();
+            let Some(message) = self.queue.borrow_mut().pop_front() else { return false };
+            if let Message::Down(chars) = &message {
+                self.typed.borrow_mut().push(chars.clone());
+                chars.iter().rev().for_each(|&c| self.queue.borrow_mut().push_front(Message::Char(c)));
+            }
+            match message {
+                Message::Down(_) => self.chars.borrow_mut().clear(),
+                Message::Char(c) => self.chars.borrow_mut().push(c),
+            }
+            self.order.key(|| self.handle(message), || self.sign_out(&RefCell::default()));
+            true
+        }
+
+        fn handle(&self, message: Message) {
+            match message {
+                Message::Down(_) => {
+                    let more = matches!(self.look(), Some(Message::Char(_)));
+                    self.key.replace(more.then(Vec::new));
+                }
+                Message::Char(c) => {
+                    let Some(()) = self.key.borrow_mut().as_mut().map(|k| k.push(c)) else { return };
+                    if !matches!(self.look(), Some(Message::Char(_))) {
+                        let chars = self.key.take().unwrap_or_default();
+                        self.document.borrow_mut().push_str(&String::from_utf16_lossy(&chars));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_sign_out_in_the_middle_of_a_key_loses_and_doubles_nothing() {
+        let mut wrong = Vec::new();
+        // One key can type several characters, or one that takes two units.
+        for keys in [&["a", "z", "z", "b"][..], &["a", "\u{1F600}", "b"], &["´x", "é", "", "a"]] {
+            let all = keys.concat();
+            for asks in (1..30).flat_map(|a| (a..30).map(move |b| [a, b])) {
+                let w = Winit {
+                    order: Order::new(),
+                    queue: RefCell::new(keys.iter().map(|k| Message::Down(k.encode_utf16().collect())).collect()),
+                    key: RefCell::default(),
+                    chars: RefCell::default(),
+                    document: RefCell::default(),
+                    typed: RefCell::default(),
+                    answers: RefCell::default(),
+                    looks: Cell::new(0),
+                    asks,
+                };
+                while w.take() {
+                    if !w.answers.borrow().is_empty() && !w.queue.borrow().is_empty() {
+                        wrong.push(format!("{keys:?}, {asks:?}: keys still wait after the one that was at work"));
+                    }
+                }
+                if *w.document.borrow() != all {
+                    wrong.push(format!("{keys:?}, {asks:?}: the document has {:?}", w.document.borrow()));
+                }
+                for (draft, typed) in w.answers.take() {
+                    // Of a key that types two, the second can't be seen before winit has the first.
+                    let short = typed.last().map_or(0, |k| k.len().saturating_sub(1));
+                    let typed = typed.concat();
+                    let is = |n: usize| draft == char::decode_utf16(typed[..typed.len() - n].iter().copied()).flatten().collect::<String>();
+                    if !is(0) && !(short > 0 && is(short)) {
+                        wrong.push(format!("{keys:?}, {asks:?}: the draft has {draft:?} of {:?}", String::from_utf16_lossy(&typed)));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]

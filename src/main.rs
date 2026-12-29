@@ -877,6 +877,20 @@ impl App {
         }
     }
 
+    /// Writes the drafts, with the letter of a key that isn't finished yet
+    /// (`question::typed_ahead`) where the editor will put it. Only the draft
+    /// has it: the document gets it from winit, once.
+    fn write_drafts_ahead(&mut self, ctx: &egui::Context) {
+        let ahead = question::typed_ahead();
+        let editor = self.last_cursor.filter(|c| !ahead.is_empty() && ctx.memory(|m| m.has_focus(c.0)));
+        let Some((_, at)) = editor else { return self.write_drafts() };
+        let at = self.text.char_indices().nth(at).map_or(self.text.len(), |(i, _)| i);
+        let with = [&self.text[..at], &ahead, &self.text[at..]].concat();
+        let text = std::mem::replace(&mut self.text, with);
+        self.write_drafts();
+        self.text = text;
+    }
+
     /// Whether the window is being drawn. When it isn't, eframe runs only
     /// `logic`, and egui still has the time of the last frame.
     fn drawn(&self, ctx: &egui::Context) -> bool {
@@ -3778,7 +3792,7 @@ impl eframe::App for App {
         question::set_waiting(self.last_input.1);
         if question::sign_out() != question::SignOut::No {
             self.agent_notice(ctx);
-            self.write_drafts();
+            self.write_drafts_ahead(ctx);
             if question::sign_out() == question::SignOut::Certain {
                 self.agent_closing_unasked();
             }
@@ -6165,6 +6179,45 @@ mod tests {
             sign_out_for_test(SignOut::No);
             frame(&mut app, 9, vec![]);
             assert_eq!((app.drafts.asked.len(), app.later.len()), (usize::from(how == "×"), 0), "{how}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Signing out in the middle of a key: its letter is in the draft at once,
+    /// and in the document only when it comes.
+    #[test]
+    fn the_letter_of_an_unfinished_key_is_in_the_draft_and_comes_once() {
+        use question::{SignOut, sign_out_for_test, typed_ahead_for_test};
+        let dir = std::env::temp_dir().join(format!("markcraft-unfinished-key-{}", std::process::id()));
+        // (The first has no changes yet.)
+        for (before, key, after) in [("one\ntwo\n", "z", "onez\ntwo\n"), ("oné\ntwo\n", "z", "onéz\ntwo\n"), ("one\ntwo\n", "\r", "one\n\ntwo\n"), ("one\ntwo\n", "\u{8}", "one\ntwo\n")] {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let (file, drafts) = (dir.join("a.md"), dir.join("Drafts"));
+            std::fs::write(&file, "one\ntwo\n").unwrap();
+            let ctx = egui::Context::default();
+            setup_fonts(&ctx, None, None, None);
+            let mut app = App::for_test();
+            app.spell_on = false;
+            app.load(&file);
+            app.text = before.into();
+            app.drafts.dir = Some(drafts.clone());
+            for i in 0..3 {
+                app.select_range(&ctx, 3, 3, true);
+                draw_frame(&mut app, &ctx, 1.0 + f64::from(i) / 60.0, vec![], false);
+            }
+            sign_out_for_test(SignOut::Asked);
+            typed_ahead_for_test(key);
+            draw_frame(&mut app, &ctx, 1.1, vec![], false);
+            let changed = |text: &str| if text == "one\ntwo\n" { vec![] } else { vec![text.to_string()] };
+            assert_eq!((app.text.as_str(), drafts_in(&drafts)), (before, changed(after)), "{key:?}: unfinished");
+            typed_ahead_for_test("");
+            if key == "z" {
+                draw_frame(&mut app, &ctx, 1.2, vec![egui::Event::Text(key.into())], false);
+                draw_frame(&mut app, &ctx, 1.3, vec![], false);
+                assert_eq!((app.text.as_str(), drafts_in(&drafts)), (after, changed(after)), "{key:?}: finished");
+            }
+            sign_out_for_test(SignOut::No);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
