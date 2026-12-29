@@ -90,8 +90,9 @@ including the "Open Anyway" step macOS asks for with each new version.
   your own as a small .json file).
 - **Export and print.** PDF, Word (.docx), HTML, EPUB, LaTeX, RTF and image
   export. Diagrams go in as pictures, except in LaTeX, which gets their Mermaid
-  text. File ▸ Print uses the system print dialog on the Mac; on Windows and
-  Linux it opens the pages in your PDF viewer, to print from there.
+  text (and a few cases listed under 1.2.7's known issues). File ▸ Print uses
+  the system print dialog on the Mac; on Windows and Linux it opens the pages in
+  your PDF viewer, to print from there.
 - **AI assistant (optional).** A panel on the right (⌘J) for Claude Code and
   GitHub Copilot (through the Agent Client Protocol) and local models in Ollama,
   oMLX and MTPLX. Send it your selection, the current section or the whole document.
@@ -178,6 +179,9 @@ Known issues:
 - Chemistry reactions with an arrow aren't drawn, as in 1.2.6:
   `\ce{2H2 + O2 -> 2H2O}` shows an error, and with text over the arrow, as in
   `\ce{A ->[x] B}`, there's a box in its place. Formulas such as `\ce{H2O}` work.
+- Some diagrams are exported as their Mermaid text instead of a picture: in HTML
+  and EPUB those inside a block quote, and in PDF, Word and RTF those inside a
+  footnote. Earlier versions do this too.
 - These are still open from 1.2.6, where you'll find the details:
   - On Windows, signing out, restarting or shutting down closes MarkCraft without
     asking and without saving. Your text is offered at the next start, but we've
