@@ -5581,6 +5581,23 @@ mod tests {
     /// Runs a frame of the visible window as eframe does. Returns whether it
     /// closes, and whether it asks to be closed next.
     fn draw_frame(app: &mut App, ctx: &egui::Context, time: f64, events: Vec<egui::Event>, close: bool) -> (bool, bool) {
+        let out = frame_output(app, ctx, time, events, close);
+        let sent = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+        (close && !sent.contains(&egui::ViewportCommand::CancelClose), sent.contains(&egui::ViewportCommand::Close))
+    }
+
+    /// Where the editor draws the place before character `at` of its text. (Not
+    /// the same everywhere: Windows and Linux have the menu bar above it.)
+    fn place_in_text(app: &mut App, ctx: &egui::Context, time: f64, at: usize) -> Pos2 {
+        let out = frame_output(app, ctx, time, vec![], false);
+        let found = out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == app.text => Some(t.pos + t.galley.pos_from_cursor(egui::text::CCursor::new(at)).center().to_vec2()),
+            _ => None,
+        });
+        found.expect("the text is drawn")
+    }
+
+    fn frame_output(app: &mut App, ctx: &egui::Context, time: f64, events: Vec<egui::Event>, close: bool) -> egui::FullOutput {
         let mut frame = eframe::Frame::_new_kittest();
         let mut raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 900.0))),
@@ -5598,8 +5615,7 @@ mod tests {
             eframe::App::ui(app, ui, &mut frame);
         });
         out.textures_delta.clear();
-        let sent = &out.viewport_output[&egui::ViewportId::ROOT].commands;
-        (close && !sent.contains(&egui::ViewportCommand::CancelClose), sent.contains(&egui::ViewportCommand::Close))
+        out
     }
 
     #[test]
@@ -5997,7 +6013,11 @@ mod tests {
             }
             let letters = || ["Q", "R"].map(|t| egui::Event::Text(t.into())).to_vec();
             // (The × only takes the main button; the rest of the tab takes the middle one.)
-            let at = Pos2::new(match how { "other tab's button" => 602.0, "middle click" => 200.0, "handed over behind a press" => 400.0, _ => 22.0 }, if how == "handed over behind a press" { 145.0 } else { 47.0 });
+            let mut at = Pos2::new(match how { "other tab's button" => 602.0, "middle click" => 200.0, _ => 22.0 }, 47.0);
+            if how == "handed over behind a press" {
+                // To the right of the last line's end.
+                at = place_in_text(&mut app, &ctx, 1.05, 4) + Vec2::new(200.0, 0.0);
+            }
             let button = |button, pressed| egui::Event::PointerButton { pos: at, button, pressed, modifiers: Modifiers::NONE };
             use egui::PointerButton::{Middle, Primary};
             for i in 0..2 {
@@ -6194,7 +6214,19 @@ mod tests {
     #[test]
     fn a_press_that_waits_does_what_it_would_have_done() {
         use egui::Event as E;
-        let (from, to) = (Pos2::new(160.0, 121.0), Pos2::new(240.0, 121.0));
+        let open = || {
+            let ctx = egui::Context::default();
+            setup_fonts(&ctx, None, None, None);
+            let mut app = App::for_test();
+            (app.spell_on, app.sidebar) = (false, false);
+            app.text = "alpha beta gamma delta\n".into();
+            (ctx, app)
+        };
+        let (ctx, mut app) = open();
+        for i in 0..3 {
+            draw_frame(&mut app, &ctx, f64::from(i) / 60.0, vec![], false);
+        }
+        let [from, to] = [2, 13].map(|at| place_in_text(&mut app, &ctx, 0.1, at));
         let shift = |down| {
             let key = E::Key { key: egui::Key::ShiftLeft, physical_key: None, pressed: down, repeat: false, modifiers: Modifiers::NONE };
             [key, E::ModifiersChanged(if down { Modifiers::SHIFT } else { Modifiers::NONE })]
@@ -6214,11 +6246,7 @@ mod tests {
             ("letter and Shift", with_q, extend),
         ] {
             let run = |together: bool| {
-                let ctx = egui::Context::default();
-                setup_fonts(&ctx, None, None, None);
-                let mut app = App::for_test();
-                (app.spell_on, app.sidebar) = (false, false);
-                app.text = "alpha beta gamma delta\n".into();
+                let (ctx, mut app) = open();
                 let mut frames = rest.clone();
                 if together {
                     frames[0].splice(0..0, before.clone());
