@@ -831,6 +831,9 @@ pub struct Drafts {
     /// with the file's text from before. Until its turn is over and no change
     /// of it waits, they keep their draft, and closing MarkCraft asks about them.
     pub closed: Vec<crate::Doc>,
+    /// Those that came back without their file, which has something else by
+    /// now: their draft id, and the file's name.
+    apart: Vec<(u64, String)>,
     /// The text's fingerprint last frame and when it last changed (Auto Save waits for a pause).
     last_hash: u64,
     pub last_edit: f64,
@@ -859,6 +862,9 @@ pub struct Drafts {
     pub answer: Option<crate::Answer>,
     #[cfg(test)]
     pub asked: Vec<String>,
+    /// A test's answer to where an untitled document is saved.
+    #[cfg(test)]
+    pub save_as: Option<PathBuf>,
     /// When each document's folder was last looked through for text that an
     /// interrupted save left there, and how many were found (see clear_leftovers).
     cleared: HashMap<PathBuf, std::time::Instant>,
@@ -1302,13 +1308,21 @@ impl App {
     }
 
     /// Added to a question about unsaved changes: which of the tabs `of`
-    /// couldn't be saved, and why.
+    /// couldn't be saved, and why, and which came back without their file.
     pub(crate) fn save_problems(&self, of: std::ops::Range<usize>) -> String {
-        let list: Vec<String> = of
-            .filter(|&i| if i == self.active { self.dirty() } else { self.docs[i].dirty() })
-            .filter_map(|i| self.save_problem(i))
-            .collect();
-        if list.is_empty() { String::new() } else { format!("\n\nCouldn't be saved so far:\n{}", list.join("\n")) }
+        let unsaved: Vec<usize> = of.filter(|&i| if i == self.active { self.dirty() } else { self.docs[i].dirty() }).collect();
+        let mut said = String::new();
+        for &i in &unsaved {
+            let (id, untitled) = if i == self.active { (self.draft_id, self.path.is_none()) } else { (self.docs[i].draft_id, self.docs[i].path.is_none()) };
+            if let Some((_, name)) = self.drafts.apart.iter().find(|a| untitled && a.0 == id) {
+                said += &format!("\n\n“{name}” was changed again or removed after the assistant changed it. Your text from before is open as an untitled document. Saving that asks where to put it.");
+            }
+        }
+        let list: Vec<String> = unsaved.into_iter().filter_map(|i| self.save_problem(i)).collect();
+        if !list.is_empty() {
+            said += &format!("\n\nCouldn't be saved so far:\n{}", list.join("\n"));
+        }
+        said
     }
 
     /// Tab `i` is saved: Auto Save starts afresh with it.
@@ -1438,10 +1452,36 @@ impl App {
         self.drafts.closed.push(doc);
     }
 
+    /// The text of document `id`, if it was closed in the middle of a turn.
+    pub(crate) fn closed_text(&self, id: u64) -> Option<&str> {
+        self.drafts.closed.iter().find(|d| id != 0 && d.draft_id == id).map(|d| d.text.as_str())
+    }
+
+    /// The document in front is now saved as `to`. While an assistant is at
+    /// work on the file it had, or its change to that waits, the text from
+    /// before is kept as if a document with that file had been closed.
+    pub(crate) fn draft_left_behind(&mut self, to: &Path) {
+        let Some(old) = self.path.clone().filter(|p| !crate::same_file(p, to) && self.closed_at(p).is_none()) else { return };
+        let text = match self.agent_text_before(&old) {
+            Some(before) => before,
+            None if self.agent_works_on(&old) => self.saved_text.clone(),
+            None => return,
+        };
+        let id = new_draft_id();
+        if let Some(endings) = self.endings.get(&self.draft_id).cloned() {
+            self.endings.insert(id, endings);
+        }
+        // (A tab for a moment, as that's what gets a draft.)
+        self.docs.push(crate::Doc { text: text.clone(), saved_text: text, path: Some(old), cursor: 0, draft_id: id });
+        self.write_drafts();
+        self.drafts.closed.extend(self.docs.pop());
+    }
+
     /// The id for a document opened from `path` with `text`: its earlier one if
     /// it was closed in the middle of a turn that hasn't changed it.
     pub(crate) fn draft_id_again(&mut self, path: &Path, text: &str) -> u64 {
-        match self.closed_at(path).filter(|&k| self.drafts.closed[k].text == text) {
+        // (Not if the turn's document has another file now: see draft_left_behind.)
+        match self.closed_at(path).filter(|&k| self.drafts.closed[k].text == text && self.agent_turn_is_for(self.drafts.closed[k].draft_id)) {
             Some(k) => self.drafts.closed.remove(k).draft_id,
             None => 0,
         }
@@ -1449,16 +1489,24 @@ impl App {
 
     /// Before closing asks anything: looks at what assistants changed, and
     /// opens the documents again that were closed before a change to their
-    /// file that still waits. They're asked about like any other.
+    /// file that still waits. They're asked about like any other. When the file
+    /// no longer has the assistant's version, someone else's work may be in it:
+    /// then the document comes back untitled, so that nothing writes it there.
     pub(crate) fn closed_come_back(&mut self, ctx: &egui::Context) {
         self.agent_notice(ctx);
         for mut d in std::mem::take(&mut self.drafts.closed) {
             let path = d.path.clone().unwrap_or_default();
-            d.saved_text = std::fs::read_to_string(&path).map(|raw| crate::line_endings::plain(&raw).into_owned()).unwrap_or_default();
+            let now = std::fs::read_to_string(&path).map(|raw| crate::line_endings::plain(&raw).into_owned());
+            let theirs = now.as_ref().is_ok_and(|now| self.agent_version(&path, now));
+            d.saved_text = now.unwrap_or_default();
             let open = (0..self.docs.len()).find(|&i| self.agent_file(i).is_some_and(|p| crate::same_file(p, &path)));
             let edited = open.is_some_and(|i| if i == self.active { self.dirty() } else { self.docs[i].dirty() });
             if !d.dirty() || edited || !self.agent_change_waits(&path) {
                 self.drafts.closed.push(d);
+            } else if !theirs {
+                self.drafts.apart.push((d.draft_id, path.file_name().unwrap_or_default().to_string_lossy().into()));
+                (d.path, d.saved_text) = (None, String::new());
+                self.docs.push(d);
             } else if let Some(i) = open {
                 // Opened again since, and it shows the assistant's version.
                 self.draft_gone(i);

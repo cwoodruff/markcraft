@@ -586,9 +586,12 @@ impl Due {
 
 /// Whether a session's change to this file waits as a card.
 fn change_waits(items: &[Item], aim: &Aim, path: &Path) -> bool {
-    items.iter().enumerate().any(|(k, i)| {
-        matches!(i, Item::Edit(Edit { state: EditState::Waiting, disk_before: Some((p, _)), .. }) if agent::same_file(p, path)) && !aim.edits.get(&k).is_some_and(|m| m.saved_since)
-    })
+    items.iter().enumerate().any(|(k, i)| matches!(i, Item::Edit(e) if waits_at(k, e, aim, path)))
+}
+
+/// Whether change `k` is one to this file, and waits.
+fn waits_at(k: usize, e: &Edit, aim: &Aim, path: &Path) -> bool {
+    e.state == EditState::Waiting && e.disk_before.as_ref().is_some_and(|(p, _)| agent::same_file(p, path)) && !aim.edits.get(&k).is_some_and(|m| m.saved_since)
 }
 
 /// Whether a session's agent can still be working. After Stop, or when the
@@ -752,7 +755,7 @@ impl App {
     /// Whether `text` could drop words the person wrote in document `id`.
     fn agent_drops(&self, id: u64, text: &str) -> bool {
         let aim = &self.agent.aim;
-        self.agent_doc(id).is_some_and(|(now, _)| {
+        self.agent_doc(id).map(|d| d.0).or_else(|| self.closed_text(id)).is_some_and(|now| {
             drops_words(aim.knows.get(&id).map(String::as_str), now, text) || aim.knew.get(&id).is_some_and(|knew| from_earlier(knew, now, text))
         })
     }
@@ -768,7 +771,9 @@ impl App {
 
     /// What's said when an automatic change waits as a card after all.
     fn agent_held_back(&self, id: u64) -> String {
-        let Some(i) = self.agent_tab(id) else { return String::new() };
+        let Some(i) = self.agent_tab(id) else {
+            return "The document was closed with changes the assistant may not have seen, so its change waits. The file has the assistant's version. Reject puts your text back.".into();
+        };
         let unsaved = if i == self.active { self.dirty() } else { self.docs[i].dirty() };
         format!(
             "“{}” has {} the assistant may not have seen, so its change wasn't put in automatically.",
@@ -1512,7 +1517,9 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
         let mut say = self.agent_held_back(id);
         // Until it's in the document, the document shows as unsaved.
         self.agent_on_disk(id, &path, &now);
-        if self.agent.settings.auto_edits || trusted {
+        if (self.agent.settings.auto_edits || trusted) && open.is_none() && drops {
+            self.agent.items.push(Item::Error(say));
+        } else if self.agent.settings.auto_edits || trusted {
             let Some(text) = &open else {
                 self.agent.items.push(Item::Error(format!(
                     "The document this change was made for has been closed, so nothing was changed.\nThe assistant's version is in the file on disk:\n{}",
@@ -1565,8 +1572,7 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
 
     /// The same for a file, whether it's open or not.
     pub(crate) fn agent_change_waits(&self, path: &Path) -> bool {
-        let a = &self.agent;
-        a.sessions.iter().map(|s| (&s.items, &s.aim)).chain([(&a.items, &a.aim)]).any(|(items, aim)| change_waits(items, aim, path))
+        self.agent_waiting(path).next().is_some()
     }
 
     /// Whether this file hasn't had its last look yet: an agent is at work on
@@ -1581,15 +1587,41 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
         self.agent_file(i).is_some_and(|p| self.agent_works_on(p))
     }
 
-    /// The same for a file, whether it's open or not.
+    /// The same for a file, whether it's open or not. An agent that was
+    /// stopped can still write it, until the end of its turn is heard.
     pub(crate) fn agent_works_on(&self, path: &Path) -> bool {
         let a = &self.agent;
         let shown = (&a.conn, a.connected, &a.status, &a.watch);
+        let there = |conn: &Option<agent::Conn>, connected, status: &str| conn.is_some() && (connected || status.starts_with("Starting"));
         a.sessions
             .iter()
             .map(|s| (&s.conn, s.connected, &s.status, &s.watch))
             .chain([shown])
-            .any(|(conn, connected, status, watch)| at_work(conn, connected, status) && watch.as_ref().is_some_and(|w| agent::same_file(&w.path, path)))
+            .any(|(conn, connected, status, watch)| there(conn, connected, status) && watch.as_ref().is_some_and(|w| agent::same_file(&w.path, path)))
+    }
+
+    /// Whether `text` is an assistant's version of this file that still waits.
+    pub(crate) fn agent_version(&self, path: &Path, text: &str) -> bool {
+        self.agent_waiting(path).any(|e| *plain(&e.text) == *text)
+    }
+
+    /// The text this file had before the first change to it that still waits.
+    pub(crate) fn agent_text_before(&self, path: &Path) -> Option<String> {
+        self.agent_waiting(path).find_map(|e| Some(plain(&e.disk_before.as_ref()?.1).into_owned()))
+    }
+
+    fn agent_waiting<'a>(&'a self, path: &'a Path) -> impl Iterator<Item = &'a Edit> {
+        let a = &self.agent;
+        let all = a.sessions.iter().map(|s| (&s.items, &s.aim)).chain([(&a.items, &a.aim)]);
+        all.flat_map(|(items, aim)| items.iter().enumerate().map(move |(k, i)| (k, i, aim))).filter_map(move |(k, i, aim)| match i {
+            Item::Edit(e) if waits_at(k, e, aim, path) => Some(e),
+            _ => None,
+        })
+    }
+
+    /// Whether an agent's turn is about document `id`, and may change its file.
+    pub(crate) fn agent_turn_is_for(&self, id: u64) -> bool {
+        self.agent.sessions.iter().map(|s| &s.watch).chain([&self.agent.watch]).flatten().any(|w| w.doc == id)
     }
 
     /// The file of tab `i`.
@@ -1756,6 +1788,18 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
                 let _ = reply.send(r);
             }
         }
+    }
+
+    /// The turn ends as it should, after a last look at the file.
+    #[cfg(test)]
+    pub(crate) fn turn_done(&mut self, ctx: &egui::Context) {
+        self.agent_notice(ctx);
+        self.agent_event(ctx, Ev::Done("end_turn".into()));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn turn_stopped(&mut self) {
+        self.agent_stop();
     }
 
     /// Draws the panel (when it's open).

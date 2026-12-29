@@ -1063,6 +1063,7 @@ impl App {
     /// Writes the document in front to this file, which becomes its own.
     fn write_to(&mut self, p: &Path) -> std::io::Result<()> {
         self.write_doc(self.active, p)?;
+        self.draft_left_behind(p);
         self.saved_text = self.text.clone();
         self.save_worked(self.active);
         self.saved_in_folder_of(p);
@@ -1116,6 +1117,10 @@ impl App {
         let mut d = rfd::FileDialog::new().add_filter("Markdown", &["md", "markdown"]).set_file_name("Untitled.md");
         if let Some(dir) = self.path.as_ref().and_then(|p| p.parent()).or(self.folder.as_deref()) {
             d = d.set_directory(dir);
+        }
+        #[cfg(test)]
+        if self.drafts.answer.is_some() {
+            return self.drafts.save_as.clone().is_some_and(|p| self.save_to(p));
         }
         match d.save_file() {
             Some(p) => self.save_to(p),
@@ -5927,6 +5932,181 @@ mod tests {
             assert_eq!((app.drafts.asked.len(), app.docs.len()), (1, 1), "{how}: {:?}", app.drafts.asked);
             assert_eq!(std::fs::read_to_string(&file).unwrap(), want, "{how}");
             assert!(drafts_in(&dir.join("Drafts")).is_empty(), "{how}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// The window is asked to close: whether it does, and what was asked.
+    fn close_window(app: &mut App, ctx: &egui::Context, time: f64) -> (bool, String) {
+        app.drafts.asked.clear();
+        let (closed, next) = draw_frame(app, ctx, time, vec![], true);
+        assert!(app.drafts.asked.len() < 2, "{:?}", app.drafts.asked);
+        (closed || next, app.drafts.asked.concat())
+    }
+
+    #[test]
+    fn a_change_that_waits_after_the_turn_keeps_a_closed_documents_draft() {
+        let (dir, ctx, mut app) = asked_beside_b("left-done", "mine\n");
+        let (file, drafts) = (dir.join("a.md"), dir.join("Drafts"));
+        app.drafts.answer = Some(Answer::Save);
+        leave(&mut app, &ctx, &dir, "tab");
+        std::fs::write(&file, "the assistant's\n").unwrap();
+        app.turn_done(&ctx);
+        assert!(!app.agent_watches(&file), "the turn ended properly");
+        for time in [1.0, 60.0] {
+            draw_frame(&mut app, &ctx, time, vec![], false);
+            app.write_drafts();
+            assert_eq!(drafts_in(&drafts), ["mine\n"]);
+        }
+        let (closes, asked) = close_window(&mut app, &ctx, 120.0);
+        assert!(closes && asked.contains(&undecided_question(&["a.md".into()], "Save All")), "{asked}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_closed_document_never_goes_over_what_someone_else_wrote_in_its_file() {
+        for now in [Some("someone else's\n"), None] {
+            for (answer, to) in [(Answer::Cancel, None), (Answer::Save, None), (Answer::Save, Some("mine.md")), (Answer::DontSave, None)] {
+                for opened in [false, true] {
+                    if opened && now.is_none() {
+                        continue;
+                    }
+                    let what = format!("{now:?}, {answer:?} {to:?}, opened again {opened}");
+                    let (dir, ctx, mut app) = asked_beside_b("left-foreign", "mine\r\n");
+                    let (file, drafts) = (dir.join("a.md"), dir.join("Drafts"));
+                    app.auto_save = true;
+                    app.drafts.answer = Some(answer);
+                    app.drafts.save_as = to.map(|f| dir.join(f));
+                    leave(&mut app, &ctx, &dir, "tab");
+                    std::fs::write(&file, "the assistant's\r\n").unwrap();
+                    app.turn_done(&ctx);
+                    match now {
+                        Some(text) => std::fs::write(&file, text).unwrap(),
+                        None => std::fs::remove_file(&file).unwrap(),
+                    }
+                    if opened {
+                        app.open_file(&ctx, &file);
+                    }
+                    let left = |time: &str| assert_eq!(std::fs::read_to_string(&file).ok().as_deref(), now, "{what}: {time}");
+                    let (closes, asked) = close_window(&mut app, &ctx, 100.0);
+                    left("asked");
+                    assert!(asked.contains("“a.md” was changed again or removed after the assistant changed it."), "{what}: {asked}");
+                    assert!(!asked.contains("replaces its version"), "{what}: {asked}");
+                    assert_eq!(closes, answer == Answer::DontSave || to.is_some(), "{what}");
+                    if let Some(to) = to {
+                        assert_eq!(std::fs::read_to_string(dir.join(to)).unwrap(), "mine\r\n", "{what}");
+                    }
+                    if !closes {
+                        // Auto Save, also once it's edited; its text is safe in the draft.
+                        for time in [200.0, 220.0, 240.0] {
+                            // (It waits for a pause after the last change.)
+                            draw_frame(&mut app, &ctx, time, vec![], false);
+                            draw_frame(&mut app, &ctx, time + 10.0, vec![], false);
+                            left("Auto Save");
+                            assert!(drafts_in(&drafts).iter().any(|t| t.starts_with("mine\r\n")), "{what}");
+                            let i = (0..app.docs.len()).find(|&i| app.tab_info(i).1).unwrap();
+                            app.switch_tab(&ctx, i);
+                            app.text.push_str("more\n");
+                        }
+                        let (_, asked) = close_window(&mut app, &ctx, 300.0);
+                        left("asked again");
+                        assert!(asked.contains("“a.md” was changed again"), "{what}: {asked}");
+                    }
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_automatic_change_without_words_saved_before_closing_waits() {
+        for (answer, want) in [(Answer::Cancel, "the assistant's\n"), (Answer::DontSave, "the assistant's\n"), (Answer::Save, "mine, and new words\n")] {
+            let (dir, ctx, mut app) = asked_beside_b("left-auto", "mine\n");
+            let (file, drafts) = (dir.join("a.md"), dir.join("Drafts"));
+            app.agent.settings.auto_edits = true;
+            app.drafts.answer = Some(answer);
+            app.text = "mine, and new words\n".into();
+            assert!(app.save());
+            leave(&mut app, &ctx, &dir, "tab");
+            std::fs::write(&file, "the assistant's\n").unwrap();
+            app.turn_done(&ctx);
+            assert!(app.agent_change_waits(&file), "{answer:?}");
+            app.write_drafts();
+            assert_eq!(drafts_in(&drafts), ["mine, and new words\n"], "{answer:?}");
+            let (closes, asked) = close_window(&mut app, &ctx, 100.0);
+            assert_eq!(closes, answer != Answer::Cancel);
+            assert!(asked.contains(&undecided_question(&["a.md".into()], "Save All")), "{answer:?}: {asked}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), want, "{answer:?}");
+            assert_eq!(drafts_in(&drafts).len(), usize::from(answer == Answer::Cancel));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn the_file_a_document_had_before_save_as_is_asked_about_like_a_closed_one() {
+        for how in ["before the change", "after it", "opened again before the change"] {
+            for answer in [Answer::Cancel, Answer::DontSave, Answer::Save] {
+                let what = format!("{how}, {answer:?}");
+                let (dir, ctx, mut app) = asked_beside_b("save-as", "original\r\n");
+                let (file, drafts) = (dir.join("a.md"), dir.join("Drafts"));
+                app.drafts.answer = Some(answer);
+                app.text = "edited\n".into();
+                let change = |app: &mut App| {
+                    std::fs::write(&file, "the assistant's\r\n").unwrap();
+                    app.turn_done(&ctx);
+                };
+                if how == "after it" {
+                    change(&mut app);
+                }
+                assert!(app.save_to(dir.join("c.md")));
+                assert_eq!(drafts_in(&drafts), ["original\r\n"], "{what}");
+                if how == "opened again before the change" {
+                    app.open_file(&ctx, &file);
+                }
+                if how != "after it" {
+                    change(&mut app);
+                }
+                let (closes, asked) = close_window(&mut app, &ctx, 100.0);
+                assert_eq!(closes, answer != Answer::Cancel, "{what}");
+                assert!(asked.contains("The assistant changed "), "{what}: {asked}");
+                let want = if answer == Answer::Save { "original\r\n" } else { "the assistant's\r\n" };
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), want, "{what}");
+                assert_eq!(std::fs::read_to_string(dir.join("c.md")).unwrap(), "edited\r\n", "{what}");
+                assert_eq!(drafts_in(&drafts), if answer == Answer::Cancel { &["original\r\n"][..] } else { &[] }, "{what}");
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+        // A turn that changes nothing leaves nothing.
+        let (dir, ctx, mut app) = asked_beside_b("save-as-same", "original\n");
+        app.drafts.answer = Some(Answer::Cancel);
+        assert!(app.save_to(dir.join("c.md")));
+        app.turn_done(&ctx);
+        app.write_drafts();
+        assert_eq!((close_window(&mut app, &ctx, 100.0), drafts_in(&dir.join("Drafts")).len()), ((true, String::new()), 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stopped_assistants_last_write_to_a_closed_document_is_asked_about() {
+        for stopped_first in [false, true] {
+            let (dir, ctx, mut app) = asked_beside_b("left-stopped", "mine\n");
+            let (file, drafts) = (dir.join("a.md"), dir.join("Drafts"));
+            app.drafts.answer = Some(Answer::Save);
+            if stopped_first {
+                app.turn_stopped();
+            }
+            leave(&mut app, &ctx, &dir, "tab");
+            app.turn_stopped();
+            app.write_drafts();
+            assert_eq!(drafts_in(&drafts), ["mine\n"], "{stopped_first}");
+            std::fs::write(&file, "the assistant's\n").unwrap();
+            app.turn_done(&ctx);
+            app.write_drafts();
+            assert_eq!(drafts_in(&drafts), ["mine\n"], "{stopped_first}");
+            let (closes, asked) = close_window(&mut app, &ctx, 100.0);
+            assert!(closes && asked.contains(&undecided_question(&["a.md".into()], "Save All")), "{asked}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine\n");
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
