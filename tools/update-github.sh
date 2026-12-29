@@ -89,7 +89,7 @@ if [ "$RELEASE" = 1 ]; then
     git push -q origin "$TAG"
     echo "    GitHub now runs the tests on Mac, Windows and Linux. If they all pass, it"
     echo "    builds the installers; they appear on the repository's Releases page about"
-    echo "    15 minutes after the tests finish. If a test fails, nothing is published:"
+    echo "    half an hour after the tests finish. If a test fails, nothing is published:"
     echo "    the repository's Actions tab shows which one."
 fi
 
