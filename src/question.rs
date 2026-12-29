@@ -11,9 +11,43 @@
 //! - Someone who goes on typing mustn't answer a question they haven't seen
 //!   ("n" is Don't Save). See `Keys`.
 //! - MarkCraft's window owns the box, so it can't end up behind it.
+//!
+//! The same place, in front of winit's window procedure, hears that the person
+//! signs out of Windows (`sign_out`). Nothing is asked then: the drafts are kept.
 #![cfg_attr(not(windows), allow(dead_code))]
 
+use std::cell::Cell;
 use std::time::Duration;
+
+/// Whether the person is signing out of Windows, or shutting it down.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SignOut {
+    No,
+    /// Windows asks whether it may. It can still be cancelled.
+    Asked,
+    /// It's certain, and MarkCraft is about to be ended.
+    Certain,
+}
+
+thread_local! {
+    static SIGN_OUT: Cell<SignOut> = const { Cell::new(SignOut::No) };
+    /// Some input wasn't in the document yet when the last frame began.
+    static WAITING: Cell<bool> = const { Cell::new(false) };
+}
+
+pub fn sign_out() -> SignOut {
+    SIGN_OUT.get()
+}
+
+/// Told in every frame, by `App::logic`.
+pub fn set_waiting(waiting: bool) {
+    WAITING.set(waiting);
+}
+
+#[cfg(test)]
+pub fn sign_out_for_test(how: SignOut) {
+    SIGN_OUT.set(how);
+}
 
 /// How long a question is on screen, and how long nothing is typed, before a key can answer it.
 const CALM: Duration = Duration::from_millis(500);
@@ -68,7 +102,7 @@ pub use win::{Running, watch};
 
 #[cfg(windows)]
 mod win {
-    use super::Keys;
+    use super::{Keys, SIGN_OUT, SignOut, WAITING};
     use eframe::egui;
     use eframe::wgpu::rwh;
     use std::cell::{Cell, RefCell};
@@ -92,10 +126,20 @@ mod win {
 
     const WM_NULL: u32 = 0;
     const WM_PAINT: u32 = 0x000F;
+    const WM_QUERYENDSESSION: u32 = 0x0011;
+    const WM_QUIT: u32 = 0x0012;
+    const WM_ENDSESSION: u32 = 0x0016;
     const WM_KEYFIRST: u32 = 0x0100;
+    const WM_KEYDOWN: u32 = 0x0100;
+    const WM_DEADCHAR: u32 = 0x0103;
     const WM_KEYUP: u32 = 0x0101;
     const WM_SYSKEYUP: u32 = 0x0105;
     const WM_KEYLAST: u32 = 0x0109;
+    const WM_LBUTTONDOWN: u32 = 0x0201;
+    const PM_REMOVE: u32 = 1;
+    const SW_SHOWNOACTIVATE: i32 = 4;
+    const SW_SHOWMINNOACTIVE: i32 = 7;
+    const RDW_INTERNALPAINT: u32 = 2;
     const GWLP_WNDPROC: i32 = -4;
     const GA_ROOT: u32 = 2;
     const WH_GETMESSAGE: i32 = 3;
@@ -105,12 +149,18 @@ mod win {
         fn CallNextHookEx(hook: *mut c_void, code: i32, wparam: usize, lparam: isize) -> isize;
         fn CallWindowProcW(proc: isize, hwnd: Hwnd, message: u32, wparam: usize, lparam: isize) -> isize;
         fn DefWindowProcW(hwnd: Hwnd, message: u32, wparam: usize, lparam: isize) -> isize;
+        fn DispatchMessageW(msg: *const Msg) -> isize;
         fn GetAncestor(hwnd: Hwnd, what: u32) -> Hwnd;
         fn GetClassNameW(hwnd: Hwnd, name: *mut u16, len: i32) -> i32;
         fn IsIconic(hwnd: Hwnd) -> i32;
         fn IsWindowVisible(hwnd: Hwnd) -> i32;
+        fn PeekMessageW(msg: *mut Msg, hwnd: Hwnd, first: u32, last: u32, how: u32) -> i32;
+        fn PostQuitMessage(code: i32);
+        fn RedrawWindow(hwnd: Hwnd, rect: *const c_void, region: *mut c_void, how: u32) -> i32;
         fn SetWindowLongPtrW(hwnd: Hwnd, what: i32, value: isize) -> isize;
         fn SetWindowsHookExW(what: i32, hook: unsafe extern "system" fn(i32, usize, isize) -> isize, module: *mut c_void, thread: u32) -> *mut c_void;
+        fn ShowWindow(hwnd: Hwnd, how: i32) -> i32;
+        fn TranslateMessage(msg: *const Msg) -> i32;
         fn UnhookWindowsHookEx(hook: *mut c_void) -> i32;
     }
     #[link(name = "kernel32")]
@@ -126,6 +176,8 @@ mod win {
         static RUNNING: Cell<bool> = const { Cell::new(false) };
         /// A repaint was asked for while MarkCraft's code ran.
         static SKIPPED: Cell<bool> = const { Cell::new(false) };
+        /// `take_in` is at work.
+        static TAKING_IN: Cell<bool> = const { Cell::new(false) };
         static KEYS: RefCell<Option<(Instant, Keys)>> = const { RefCell::new(None) };
     }
 
@@ -165,12 +217,82 @@ mod win {
             // SAFETY: the message is passed on as it came.
             return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
         }
+        match message {
+            // Always yes, and no question: the drafts have what isn't saved.
+            WM_QUERYENDSESSION => {
+                if !RUNNING.get() && !TAKING_IN.get() {
+                    SIGN_OUT.set(SignOut::Asked);
+                    take_in(hwnd);
+                }
+                return 1;
+            }
+            WM_ENDSESSION => {
+                SIGN_OUT.set(if wparam != 0 { SignOut::Certain } else { SignOut::No });
+                if wparam == 0 {
+                    // Commands that waited can run now.
+                    // SAFETY: only asks for a repaint.
+                    unsafe { RedrawWindow(hwnd, std::ptr::null(), null_mut(), RDW_INTERNALPAINT) };
+                } else if !RUNNING.get() && !TAKING_IN.get() {
+                    take_in(hwnd);
+                }
+                return 0;
+            }
+            // Someone is at work in the window, so nobody is signing out (any more).
+            WM_KEYDOWN | WM_LBUTTONDOWN if !TAKING_IN.get() => SIGN_OUT.set(SignOut::No),
+            _ => {}
+        }
+        // SAFETY: the message is passed on as it came.
+        unsafe { to_winit(hwnd, message, wparam, lparam) }
+    }
+
+    unsafe fn to_winit(hwnd: Hwnd, message: u32, wparam: usize, lparam: isize) -> isize {
         // Not set only while `watch` is still putting this in place.
         // SAFETY: as above, and `before` is what Windows gave us to call.
         match WINITS.get() {
             Some(&before) => unsafe { CallWindowProcW(before, hwnd, message, wparam, lparam) },
             None => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
         }
+    }
+
+    /// Runs the window's next frames right now, until all that was typed is in
+    /// the document, and the document in its draft (`App::logic` writes those,
+    /// at the start of a frame). Never while MarkCraft's code runs.
+    fn take_in(hwnd: Hwnd) {
+        TAKING_IN.set(true);
+        // SAFETY: the window is this thread's, and winit isn't at work: this
+        // comes from where it waits for messages. Keys go the way they always do.
+        unsafe {
+            // Windows delivers this before keys that were pressed earlier.
+            // (Without those pressed with Alt, which can open a menu.)
+            let mut msg: Msg = std::mem::zeroed();
+            for _ in 0..1000 {
+                if PeekMessageW(&mut msg, hwnd, WM_KEYDOWN, WM_DEADCHAR, PM_REMOVE) == 0 {
+                    break;
+                }
+                if msg.message == WM_QUIT {
+                    PostQuitMessage(msg.wparam as i32);
+                    break;
+                }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            let frames = || {
+                for n in 1..=5 {
+                    to_winit(hwnd, WM_PAINT, 0, 0);
+                    if n > 1 && !WAITING.get() {
+                        break;
+                    }
+                }
+            };
+            frames();
+            // A minimized window takes nothing in.
+            if WAITING.get() && IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                frames();
+                ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+            }
+        }
+        TAKING_IN.set(false);
     }
 
     /// Sees each message this thread takes while a box is open.
@@ -226,6 +348,10 @@ mod win {
     }
 
     pub fn show(mut dialog: rfd::MessageDialog) -> rfd::MessageDialogResult {
+        // Signing out isn't held up by a question.
+        if SIGN_OUT.get() != SignOut::No {
+            return rfd::MessageDialogResult::Cancel;
+        }
         // A box would be minimized along with its owner.
         let window = WINDOW.get();
         // SAFETY: only looks at the window.

@@ -41,6 +41,8 @@ pub struct Panel {
     sessions: Vec<Session>,
     /// Asking before deleting the shown session.
     confirm_delete: bool,
+    /// The last look before deleting it found a change nobody knew of yet.
+    delete_found: bool,
     /// The new name being typed for the shown session.
     pub(crate) renaming: Option<String>,
     /// What the next message sends instead of the Send choice (set by the
@@ -102,13 +104,12 @@ struct Made {
 /// Whether putting in `new` could drop words the person wrote that the agent
 /// hasn't seen. `known` is the text the agent has for certain, `now` the
 /// document's. When the person only added something in one place since, and
-/// it's still in `new` next to the same word, nothing is lost. When unsure, yes.
+/// it's still in `new` at the same place (see [`kept_in_place`]), nothing is
+/// lost. When unsure, yes.
 ///
 /// Known limits:
 /// - MarkCraft can't see an agent read the file on disk. One that was given
 ///   the whole text here and then works from an older file anyway isn't noticed.
-/// - A short word can be mistaken for the same word elsewhere, when the word
-///   next to it is the same too.
 /// - Words added in several places always ask, even when all are kept.
 fn drops_words(known: Option<&str>, now: &str, new: &str) -> bool {
     let (now, new) = (&*plain(now), &*plain(new));
@@ -136,31 +137,114 @@ fn drops_words(known: Option<&str>, now: &str, new: &str) -> bool {
         };
         return lines(known) != lines(now);
     }
-    // In whole words, and with the word before or after.
-    let word_start = |t: &str| t.rfind(char::is_whitespace).map_or(0, |i| i + t[i..].chars().next().map_or(0, char::len_utf8));
-    let word_end = |t: &str| t.find(char::is_whitespace).unwrap_or(t.len());
-    let start = word_start(&now[..from + added.len() - added.trim_start().len()]);
+    let start = from + added.len() - added.trim_start().len();
     let end = from + added.trim_end().len();
-    let end = end + word_end(&now[end..]);
-    let (before, rest) = (now[..start].trim_end(), now[end..].trim_start());
-    // Where a text has these words (not as part of longer ones).
-    let places = |t: &str, words: &str| -> Vec<usize> {
-        let alone = |a: Option<char>, b: Option<char>| !(a.is_some_and(char::is_alphanumeric) && b.is_some_and(char::is_alphanumeric));
-        t.match_indices(words)
-            .map(|(i, _)| i)
-            .filter(|&i| alone(t[..i].chars().next_back(), words.chars().next()) && alone(words.chars().next_back(), t[i + words.len()..].chars().next()))
-            .collect()
+    !kept_in_place(now, start..end, new)
+}
+
+/// More comparisons than this take too long: then [`drops_words`] asks.
+const MOST_COMPARED: usize = 4_000_000;
+
+/// Whether `new` still has the words `added` of `now` where they were: beside
+/// the same word, with both texts lined up word by word. The same words
+/// elsewhere are others, and so are they when `new` fits `now` as well without.
+fn kept_in_place(now: &str, added: std::ops::Range<usize>, new: &str) -> bool {
+    // Words, and each other sign by itself, as numbers that are quick to compare.
+    let mut numbers = HashMap::new();
+    let mut parts = |t| -> (Vec<usize>, Vec<std::ops::Range<usize>>) {
+        words_and_signs(t)
+            .into_iter()
+            .map(|r| {
+                let n = numbers.len();
+                (*numbers.entry(t[r.clone()].to_string()).or_insert(n), r)
+            })
+            .unzip()
     };
-    let kept = |words: &str| places(new, words).len() >= places(now, words).len();
-    let words = &now[start..end];
-    let with_before = if before.is_empty() { places(new.trim_start(), words).first() == Some(&0) } else { kept(&now[word_start(before)..end]) };
-    let with_after = if rest.is_empty() {
-        let t = new.trim_end();
-        places(t, words).last().is_some_and(|i| i + words.len() == t.len())
-    } else {
-        kept(&now[start..now.len() - rest.len() + word_end(rest)])
+    let ((a, at_a), (b, at_b)) = (parts(now), parts(new));
+    // (A letter added counts as its whole word.)
+    let (s, e) = (at_a.partition_point(|r| r.end <= added.start), at_a.partition_point(|r| r.start < added.end));
+    // What both texts begin and end with.
+    let first = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let last = a[first..].iter().rev().zip(b[first..].iter().rev()).take_while(|(x, y)| x == y).count();
+    if e <= first && (s > 0 || e < first) || s >= a.len() - last && (e < a.len() || s > a.len() - last) {
+        return true;
+    }
+    // The rest is lined up, with the added words and their neighbours in it.
+    let (first, last) = (first.min(s.saturating_sub(1)), last.min((a.len() - e).saturating_sub(1)));
+    let (at_a, at_b) = (&at_a[first..a.len() - last], &at_b[first..b.len() - last]);
+    let (a, b) = (&a[first..a.len() - last], &b[first..b.len() - last]);
+    let (s, e, k) = (s - first, e - first, e - s);
+    if a.len().saturating_mul(b.len()) > MOST_COMPARED {
+        return false;
+    }
+    // How many words the first `i` of `a` and the first `j` of `b` have in
+    // common, in order; and the same from `i` and `j` on.
+    let mut row = vec![0; b.len() + 1];
+    let (mut to_neighbour, mut to_added) = (Vec::new(), row.clone());
+    for (i, x) in a.iter().enumerate() {
+        if i + 1 == s {
+            to_neighbour = row.clone();
+        }
+        let mut corner = 0;
+        for (j, y) in b.iter().enumerate() {
+            let up = row[j + 1];
+            row[j + 1] = if x == y { corner + 1 } else { up.max(row[j]) };
+            corner = up;
+        }
+        if i + 1 == s {
+            to_added = row.clone();
+        }
+    }
+    let most = row[b.len()];
+    let mut from_added = vec![0; b.len() + 1];
+    let mut from_neighbour = Vec::new();
+    for i in (e..a.len()).rev() {
+        if i == e {
+            from_neighbour = from_added.clone();
+        }
+        let mut corner = 0;
+        for j in (0..b.len()).rev() {
+            let down = from_added[j];
+            from_added[j] = if a[i] == b[j] { corner + 1 } else { down.max(from_added[j + 1]) };
+            corner = down;
+        }
+    }
+    if (0..=b.len()).any(|j| to_added[j] + from_added[j] == most) {
+        return false;
+    }
+    // Where a text begins or ends there is no word: whole lines there count.
+    let lines = |t: &str| -> Vec<String> { t.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect() };
+    let whole = |t: &str, r: std::ops::Range<usize>| {
+        let blank = |t: &str| t.trim_matches([' ', '\t']).to_string();
+        let (before, after) = (blank(&t[..r.start]), blank(&t[r.end..]));
+        (before.is_empty() || before.ends_with('\n')) && (after.is_empty() || after.starts_with('\n'))
     };
-    !(with_before || with_after)
+    let same_lines = |j: usize| {
+        let (x, y) = (at_a[s].start..at_a[e - 1].end, at_b[j].start..at_b[j + k - 1].end);
+        whole(now, x.clone()) && whole(new, y.clone()) && lines(&now[x]) == lines(&new[y])
+    };
+    (0..(b.len() + 1).saturating_sub(k)).filter(|&j| a[s..e] == b[j..j + k]).any(|j| {
+        let next = j + k;
+        s > 0 && j > 0 && a[s - 1] == b[j - 1] && to_neighbour[j - 1] + 1 + k + from_added[next] == most
+            || e < a.len() && next < b.len() && a[e] == b[next] && to_added[j] + k + 1 + from_neighbour[next + 1] == most
+            || s == 0 && j == 0 && k + from_added[next] == most && same_lines(j)
+            || e == a.len() && next == b.len() && to_added[j] + k == most && same_lines(j)
+    })
+}
+
+/// Where the words of `t` are, and every other sign that isn't a space.
+fn words_and_signs(t: &str) -> Vec<std::ops::Range<usize>> {
+    let mut list: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut in_word = false;
+    for (i, c) in t.char_indices().filter(|(_, c)| !c.is_whitespace()) {
+        let end = i + c.len_utf8();
+        match list.last_mut().filter(|r| in_word && c.is_alphanumeric() && r.end == i) {
+            Some(r) => r.end = end,
+            None => list.push(i..end),
+        }
+        in_word = c.is_alphanumeric();
+    }
+    list
 }
 
 /// Whether `new` looks made from what the agent remembers of an earlier
@@ -578,6 +662,7 @@ impl Default for Panel {
             active: 0,
             sessions: Vec::new(),
             confirm_delete: false,
+            delete_found: false,
             renaming: None,
             scope_once: None,
             prompt_once: None,
@@ -1235,6 +1320,72 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
         self.agent_settle(true);
     }
 
+    /// Deletes the shown session, after a last look at what its agent did. A
+    /// change found only now first has to be known about: then nothing is
+    /// deleted yet, and the question says so. Whether it's deleted.
+    fn agent_delete_session(&mut self, ctx: &egui::Context) -> bool {
+        if let Some(c) = &self.agent.conn {
+            c.stop();
+        }
+        self.agent_close_waiting();
+        let known = self.agent_waiting_files().len();
+        if let Some(w) = self.agent.watch.as_mut() {
+            w.modified = None;
+        }
+        self.agent_watch_now(ctx);
+        let found = self.agent_waiting_files().len() > known;
+        self.agent.confirm_delete = found;
+        self.agent.delete_found = found;
+        if found {
+            return false;
+        }
+        self.agent.watch = None;
+        self.agent.delete_session();
+        // (Now, so that its note is in a session that stays.)
+        self.agent_settle(true);
+        self.agent.save_sessions();
+        true
+    }
+
+    /// The shown session's changes to files that wait: each one's document
+    /// and file.
+    fn agent_waiting_files(&self) -> Vec<(u64, &Path)> {
+        let a = &self.agent;
+        let mut list = Vec::new();
+        for (k, i) in a.items.iter().enumerate() {
+            let Item::Edit(Edit { state: EditState::Waiting, disk_before: Some((p, _)), .. }) = i else { continue };
+            if let Some(m) = a.aim.edits.get(&k).filter(|m| !m.saved_since) {
+                list.push((m.doc, p.as_path()));
+            }
+        }
+        list
+    }
+
+    /// What deleting the shown session leaves behind: the assistant's version
+    /// in the files of changes that wait.
+    fn agent_delete_leaves(&self) -> String {
+        let mut said: Vec<String> = Vec::new();
+        for (id, path) in self.agent_waiting_files() {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let open = self.agent_doc(id).and_then(|d| d.1).is_some_and(|p| agent::same_file(p, path));
+            let line = if open { format!("“{name}” keeps the assistant's version {}.", self.agent_until_saved(id)) } else { format!("“{name}” keeps the assistant's version.") };
+            if !said.contains(&line) {
+                said.push(line);
+            }
+        }
+        if self.agent.delete_found && !said.is_empty() {
+            said.insert(0, "The assistant changed the file just before it was stopped. Cancel to look at the change first.".into());
+        }
+        said.join("\n")
+    }
+
+    /// How long the file of document `id` has the assistant's version.
+    fn agent_until_saved(&self, id: u64) -> &'static str {
+        // (Auto Save doesn't try a text again that it couldn't save.)
+        let auto_save = self.auto_save && self.agent_tab(id).is_some_and(|i| self.save_problem(i).is_none());
+        if auto_save { "until Auto Save writes your text to it" } else { "until you save yours" }
+    }
+
     /// The window closes: puts back what line endings still can be. What
     /// can't be written stays as it is.
     pub(crate) fn agent_closing(&mut self) {
@@ -1247,7 +1398,7 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
 
     /// Notes what agents did to their files since the last check, for the line
     /// endings only. (While the window isn't drawn, nothing is checked.)
-    pub(crate) fn agent_look(&mut self) {
+    fn agent_look(&mut self) {
         let a = &mut self.agent;
         let watches: Vec<_> = a.sessions.iter().map(|s| &s.watch).chain([&a.watch]).flatten().collect();
         for d in a.due.iter_mut().filter(|d| watches.iter().any(|w| agent::same_file(&w.path, &d.path))) {
@@ -1374,9 +1525,7 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
                 return;
             }
             if self.agent_doc(id).and_then(|d| d.1).is_some_and(|p| agent::same_file(p, &path)) {
-                // (Auto Save doesn't try a text again that it couldn't save.)
-                let auto_save = self.auto_save && self.agent_tab(id).is_some_and(|i| self.save_problem(i).is_none());
-                say += if auto_save { " The file has the assistant's version until Auto Save writes your text to it." } else { " The file has the assistant's version until you save yours." };
+                say += &format!(" The file has the assistant's version {}.", self.agent_until_saved(id));
             }
             self.agent.items.push(Item::Error(format!("{say} {ACCEPT_REPLACES}")));
         }
@@ -1690,9 +1839,9 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
             }
             if ui.add(secondary("Delete", &p).min_size(Vec2::new(54.0, 22.0))).on_hover_text("Delete this session").clicked() {
                 if self.agent.items.is_empty() {
-                    self.agent.delete_session();
-                    self.agent.save_sessions();
+                    self.agent_delete_session(&ctx);
                 } else {
+                    self.agent.delete_found = false;
                     self.agent.confirm_delete = true;
                 }
             }
@@ -2054,6 +2203,11 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
             .show(ctx, |ui| {
                 ui.set_max_width(320.0);
                 ui.label(format!("“{}” and its conversation will be removed{}.", self.agent.name, if self.agent.busy { ", and its agent stopped" } else { "" }));
+                let leaves = self.agent_delete_leaves();
+                if !leaves.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(leaves);
+                }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui.button("Delete").clicked() {
@@ -2067,8 +2221,7 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
         if let Some(yes) = choice {
             self.agent.confirm_delete = false;
             if yes {
-                self.agent.delete_session();
-                self.agent.save_sessions();
+                self.agent_delete_session(ctx);
             }
         }
     }
@@ -3361,6 +3514,14 @@ mod tests {
             ("", "mine\n", "other\n", true),
             ("héé\n", "héé ünd\n", "héé ünd é\n", false),
             ("a\r\n", "a\n", "b\r\n", false),
+            // The same two words, but added elsewhere.
+            ("it is here. it is there\n", "it is not here. it is there\n", "it is here. it is not there\n", true),
+            // The word added is the one next to it once more.
+            ("very good\n", "very very good\n", "very good, very\n", true),
+            // At the end of a sentence that is another now.
+            ("a cat sat\n", "a cat sat down\n", "a cat fell down\n", true),
+            // Still where it was, among other changes.
+            ("it is here. it is there\n", "it is not here. it is there\n", "it is not here. It was not there\n", false),
         ] {
             assert_eq!(drops_words(Some(known), now, new), drops, "{known:?} {now:?} {new:?}");
         }
@@ -4001,7 +4162,7 @@ read -r l; printf '%s\n' '{{"id":101,"method":"fs/write_text_file","params":{{"p
 
     #[test]
     fn line_endings_are_put_back_when_a_turn_is_cut_short() {
-        for how in ["tab closed", "tab reused", "session deleted", "stopped, no answer", "connection lost", "quit"] {
+        for how in ["tab closed", "tab reused", "session deleted", "deleted at once", "stopped, no answer", "connection lost", "quit"] {
             println!("{how}");
             let (dir, ctx, mut app) = asked_about("cut-short", "a\r\nb\r\n", true);
             let a = dir.join("a.md");
@@ -4019,16 +4180,26 @@ read -r l; printf '%s\n' '{{"id":101,"method":"fs/write_text_file","params":{{"p
                     app.agent.delete_session();
                     app.agent_poll(&ctx);
                 }
+                "deleted at once" => {
+                    // Before its last write is noticed.
+                    std::fs::write(&a, "a\nat last, better\n").unwrap();
+                    assert!(app.agent_delete_session(&ctx));
+                    assert_eq!((app.text.as_str(), app.unsaved_count()), ("a\nat last, better\n", 0));
+                    assert_eq!(has(&a), "a\r\nat last, better\r\n");
+                }
                 "stopped, no answer" => app.agent_stop(),
                 "connection lost" => app.agent_event(&ctx, Ev::Status { connected: false, note: "Claude Code stopped.".into() }),
                 _ => app.agent.stop_all(),
             }
             // (The others are seen to on the next frame.)
-            if how != "stopped, no answer" && how != "session deleted" {
+            let deleted = how == "session deleted" || how == "deleted at once";
+            if how != "stopped, no answer" && !deleted {
                 app.agent_settle(false);
             }
-            assert_eq!(has(&a), "a\r\nbetter\r\n");
-            assert_eq!(app.agent.items.iter().skip(if how == "session deleted" { 0 } else { first }).filter(|i| matches!(i, Item::Note(_))).count(), 1);
+            if how != "deleted at once" {
+                assert_eq!(has(&a), "a\r\nbetter\r\n");
+            }
+            assert_eq!(app.agent.items.iter().skip(if deleted { 0 } else { first }).filter(|i| matches!(i, Item::Note(_))).count(), 1);
             if how == "stopped, no answer" {
                 // It writes once more all the same, then says it has stopped.
                 write_file(&ctx, &mut app, &a, "a\nbest\n");
@@ -4041,11 +4212,25 @@ read -r l; printf '%s\n' '{{"id":101,"method":"fs/write_text_file","params":{{"p
                 assert!(app.save());
                 assert!(has(&a).ends_with("t\r\nmine\r\n") || has(&a).ends_with("r\r\nmine\r\n"));
             }
-            if how == "session deleted" || how == "stopped, no answer" {
+            if deleted || how == "stopped, no answer" {
                 assert!(app.agent.due.is_empty(), "nothing left to do");
             }
             let _ = std::fs::remove_dir_all(&dir);
         }
+        // A last write that has to be decided is said first. The person's text
+        // isn't written, and the file gets its line endings back all the same.
+        let (dir, ctx, mut app) = asked_about("cut-short", "a\r\nb\r\n", false);
+        let a = dir.join("a.md");
+        app.text.push_str("mine\n");
+        std::fs::write(&a, "a\nbetter\n").unwrap();
+        assert!(!app.agent_delete_session(&ctx));
+        assert!(app.agent.confirm_delete && app.agent_undecided(0));
+        let said = app.agent_delete_leaves();
+        assert!(said.contains("just before it was stopped") && said.contains("“a.md” keeps the assistant's version until"), "{said}");
+        assert!(app.agent_delete_session(&ctx));
+        assert!(!app.agent.confirm_delete && !app.agent_undecided(0));
+        assert_eq!((has(&a).as_str(), app.text.as_str(), app.unsaved_count()), ("a\r\nbetter\r\n", "a\nb\nmine\n", 1));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4698,6 +4883,22 @@ read -r l; printf '%s\n' '{{"id":101,"method":"fs/write_text_file","params":{{"p
                     let _ = std::fs::remove_dir_all(&dir);
                 }
             }
+        }
+        // With unsaved text that the window never came to ask about: 10 s
+        // later the quit goes through.
+        for seen in [true, false] {
+            let (dir, ctx, mut app, raw) = leaving("quit-forced", seen, true);
+            let a = dir.join("a.md");
+            app.text.push_str("mine\n");
+            let text = app.text.clone();
+            crate::macos_open::forced_for_test();
+            crate::macos_open::keep_drafts_for_test();
+            let mut window = eframe::Frame::_new_kittest();
+            let _ = ctx.run_logic(&raw, |ctx| eframe::App::logic(&mut app, ctx, &mut window));
+            assert_eq!(has(&a), "a\r\nbetter\r\n", "seen {seen}");
+            let drafts: Vec<PathBuf> = std::fs::read_dir(dir.join("Drafts")).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "md")).collect();
+            assert_eq!(drafts.iter().map(|p| plain(&has(p)).into_owned()).collect::<Vec<_>>(), [text], "kept, and not in the file");
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
