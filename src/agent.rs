@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::discard_gate::{Gate, Known};
 use crate::line_endings::{Endings, plain};
 
 // ------------------------------------------------------------------ settings
@@ -497,8 +498,10 @@ pub enum Ev {
     Step { id: String, title: String, status: String },
     /// Its plan: (step, status) pairs.
     Plan(Vec<(String, String)>),
-    /// It wants to do something that may need the person's OK.
-    Ask { title: String, edit: bool, diff: Option<(String, String)>, choices: Vec<Choice>, reply: Sender<Option<String>> },
+    /// It wants to do something that may need the person's OK. `files`: what an
+    /// edit is to, as far as it says. `outdated`: a file's changes were
+    /// discarded since it read that.
+    Ask { title: String, edit: bool, files: Vec<PathBuf>, outdated: bool, diff: Option<(String, String)>, choices: Vec<Choice>, reply: Sender<Option<String>> },
     /// It reads the document (gets the live text, saved or not).
     ReadDoc { reply: Sender<String> },
     /// The same, but the agent gets only part of it, or nothing.
@@ -555,7 +558,8 @@ pub struct DocInfo {
     pub path: PathBuf,
 }
 
-pub fn connect(def: &AgentDef, cwd: PathBuf, doc: DocInfo, ctx: eframe::egui::Context) -> Conn {
+/// `gate`: what keeps it from writing files that are being discarded.
+pub fn connect(def: &AgentDef, cwd: PathBuf, doc: DocInfo, ctx: eframe::egui::Context, gate: Arc<Gate>) -> Conn {
     let (tx, crx) = mpsc::channel();
     let (etx, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -564,7 +568,7 @@ pub fn connect(def: &AgentDef, cwd: PathBuf, doc: DocInfo, ctx: eframe::egui::Co
     let wd = cwd.clone();
     let waker = Waker { tx: etx, ctx };
     std::thread::spawn(move || match d.kind {
-        Kind::Acp => acp_run(d, wd, doc, crx, waker, c),
+        Kind::Acp => acp_run(d, wd, doc, crx, waker, c, gate),
         Kind::Local => local_run(d, crx, waker, c),
     });
     Conn { tx, rx, cancel, def: def.clone(), cwd }
@@ -651,7 +655,7 @@ pub fn find_program(name: &str) -> Option<PathBuf> {
 // ------------------------------------------------------------------ ACP
 
 /// Runs one ACP agent: starts it, opens a session, then serves prompts.
-fn acp_run(def: AgentDef, cwd: PathBuf, doc: DocInfo, rx: Receiver<Cmd>, w: Waker, cancel: Arc<AtomicBool>) {
+fn acp_run(def: AgentDef, cwd: PathBuf, doc: DocInfo, rx: Receiver<Cmd>, w: Waker, cancel: Arc<AtomicBool>, gate: Arc<Gate>) {
     let Some(prog) = find_program(&def.command) else {
         w.status(false, format!("{} isn't installed (couldn't find the program \"{}\").", def.name, def.command));
         return;
@@ -672,7 +676,7 @@ fn acp_run(def: AgentDef, cwd: PathBuf, doc: DocInfo, rx: Receiver<Cmd>, w: Wake
             return;
         }
     };
-    let rpc = Rpc::new(&mut child, w.clone(), doc, cancel.clone());
+    let rpc = Rpc::new(&mut child, w.clone(), doc, cancel.clone(), gate);
     let init = rpc.call(
         "initialize",
         json!({
@@ -742,7 +746,7 @@ struct Rpc {
 }
 
 impl Rpc {
-    fn new(child: &mut Child, w: Waker, doc: DocInfo, cancel: Arc<AtomicBool>) -> Rpc {
+    fn new(child: &mut Child, w: Waker, doc: DocInfo, cancel: Arc<AtomicBool>, gate: Arc<Gate>) -> Rpc {
         let stdin = Arc::new(Mutex::new(child.stdin.take().expect("stdin")));
         let stdout = child.stdout.take().expect("stdout");
         let pending: Arc<Mutex<HashMap<u64, Sender<Result<Value, String>>>>> = Arc::default();
@@ -753,7 +757,7 @@ impl Rpc {
         }
         let (p, a, out) = (pending.clone(), alive.clone(), stdin.clone());
         std::thread::spawn(move || {
-            let mut served = Served { w, doc, out, cancel, approved_edits: 0, diffs: HashMap::new() };
+            let mut served = Served { w, doc, out, cancel, approved_edits: 0, proposed: HashMap::new(), known: Known::new(gate) };
             for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else { break };
                 let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
@@ -840,9 +844,11 @@ struct Served {
     cancel: Arc<AtomicBool>,
     /// Edits the person (or auto-accept) approved that haven't been written yet.
     approved_edits: u32,
-    /// The change each step proposes (old, new), when it said, by step id:
-    /// some agents leave it out of the question that follows.
-    diffs: HashMap<String, (String, String)>,
+    /// The change each step proposes (old, new) and the files it's to, when it
+    /// said, by step id: some agents leave them out of the question that follows.
+    proposed: HashMap<String, (Option<(String, String)>, Vec<PathBuf>)>,
+    /// Which files it read before their changes were discarded.
+    known: Known,
 }
 
 /// The first (old, new) diff in an ACP content list.
@@ -850,6 +856,18 @@ fn diff_in(content: &Value) -> Option<(String, String)> {
     content.as_array()?.iter().find(|c| c["type"] == "diff").map(|c| {
         (c["oldText"].as_str().unwrap_or("").to_string(), c["newText"].as_str().unwrap_or("").to_string())
     })
+}
+
+/// The files a step or question of an agent is about, as far as it says.
+fn files_in(tool: &Value) -> Vec<PathBuf> {
+    let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    let mut named: Vec<Value> = list(&tool["locations"]).iter().map(|l| l["path"].clone()).collect();
+    named.extend(list(&tool["content"]).iter().filter(|c| c["type"] == "diff").map(|c| c["path"].clone()));
+    named.extend(["file_path", "path", "abs_path", "filePath", "notebook_path"].map(|k| tool["rawInput"][k].clone()));
+    let mut files: Vec<PathBuf> = named.iter().filter_map(Value::as_str).filter(|p| !p.is_empty()).map(PathBuf::from).collect();
+    files.sort();
+    files.dedup();
+    files
 }
 
 impl Served {
@@ -872,8 +890,15 @@ impl Served {
                 self.w.send(Ev::Thought(text_of(&u["content"])));
             }
             "tool_call" | "tool_call_update" => {
-                if let Some(d) = diff_in(&u["content"]) {
-                    self.diffs.insert(s("toolCallId"), d);
+                let (diff, files) = (diff_in(&u["content"]), files_in(u));
+                if diff.is_some() || !files.is_empty() {
+                    let was = self.proposed.entry(s("toolCallId")).or_default();
+                    if diff.is_some() {
+                        was.0 = diff;
+                    }
+                    if !files.is_empty() {
+                        was.1 = files;
+                    }
                 }
                 let title = s("title");
                 self.w.send(Ev::Step { id: s("toolCallId"), title, status: s("status") });
@@ -901,6 +926,8 @@ impl Served {
                 let path = p["path"].as_str().unwrap_or("");
                 let line = p["line"].as_u64().map(|l| l.max(1) as usize);
                 let limit = p["limit"].as_u64().map(|l| l as usize);
+                let now = self.known.now();
+                self.known.knows(Path::new(path), now);
                 let text = if self.is_doc(path) {
                     let (tx, rx) = mpsc::channel();
                     self.w.send(if line.is_some() || limit.is_some() { Ev::ReadPart { reply: tx } } else { Ev::ReadDoc { reply: tx } });
@@ -929,31 +956,48 @@ impl Served {
                     Ok(Value::Null)
                 } else {
                     // Another file: written to disk, with the same OK as edits.
+                    // (An OK from before its changes were discarded doesn't count.)
+                    let file = PathBuf::from(&path);
+                    if let Some(why) = self.known.refused(&file, &self.cancel) {
+                        return Err(why);
+                    }
+                    let outdated = self.known.outdated(&file);
+                    let now = self.known.now();
                     let old = std::fs::read_to_string(&path).unwrap_or_default();
                     // (A file without lines has no line endings to keep.)
                     let content = if old.contains('\n') { Endings::of(&old).apply(&plain(&content)).into_owned() } else { content };
-                    if !approved {
+                    if !approved || outdated {
                         let (tx, rx) = mpsc::channel();
                         let choices = vec![
                             Choice { id: "allow".into(), name: "Accept".into(), kind: "allow_once".into() },
                             Choice { id: "reject".into(), name: "Reject".into(), kind: "reject_once".into() },
                         ];
-                        self.w.send(Ev::Ask { title: format!("Write {path}"), edit: true, diff: Some((old, content.clone())), choices, reply: tx });
+                        self.w.send(Ev::Ask { title: format!("Write {path}"), edit: true, files: vec![file.clone()], outdated, diff: Some((old, content.clone())), choices, reply: tx });
                         if rx.recv().ok().flatten().as_deref() != Some("allow") {
                             return Err("The person rejected this change.".into());
                         }
+                        self.known.knows(&file, now);
                     }
-                    if let Some(d) = PathBuf::from(&path).parent() {
+                    let _writing = self.known.write(&file, &self.cancel)?;
+                    if let Some(d) = file.parent() {
                         let _ = std::fs::create_dir_all(d);
                     }
-                    crate::safe_write::write(std::path::Path::new(&path), content).map_err(|e| e.to_string())?;
+                    crate::safe_write::write(&file, content).map_err(|e| e.to_string())?;
                     Ok(Value::Null)
                 }
             }
             "session/request_permission" => {
                 let tc = &p["toolCall"];
                 let title = tc["title"].as_str().unwrap_or("The agent wants to do something").to_string();
-                let diff = diff_in(&tc["content"]).or_else(|| tc["toolCallId"].as_str().and_then(|id| self.diffs.get(id).cloned()));
+                let earlier = tc["toolCallId"].as_str().and_then(|id| self.proposed.get(id));
+                let diff = diff_in(&tc["content"]).or_else(|| earlier?.0.clone());
+                let mut files = files_in(tc);
+                if let Some(e) = earlier.filter(|_| files.is_empty()) {
+                    files.clone_from(&e.1);
+                }
+                // (Relative to where the agent runs: its document's folder.)
+                let folder = self.doc.path.parent().unwrap_or(Path::new("")).to_path_buf();
+                files.iter_mut().for_each(|f| *f = folder.join(&*f));
                 let edit = tc["kind"] == "edit" || diff.is_some();
                 let choices: Vec<Choice> = p["options"]
                     .as_array()
@@ -971,11 +1015,14 @@ impl Served {
                     return Ok(json!({ "outcome": { "outcome": "cancelled" } }));
                 }
                 let (tx, rx) = mpsc::channel();
-                self.w.send(Ev::Ask { title, edit, diff, choices: choices.clone(), reply: tx });
+                let outdated = edit && files.iter().any(|f| self.known.outdated(f));
+                let now = self.known.now();
+                self.w.send(Ev::Ask { title, edit, files: files.clone(), outdated, diff, choices: choices.clone(), reply: tx });
                 match rx.recv().ok().flatten() {
                     Some(id) => {
                         if edit && choices.iter().any(|c| c.id == id && c.kind.starts_with("allow")) {
                             self.approved_edits += 1;
+                            files.iter().for_each(|f| self.known.knows(f, now));
                         }
                         Ok(json!({ "outcome": { "outcome": "selected", "optionId": id } }))
                     }
@@ -1593,7 +1640,8 @@ pub(crate) mod tests {
             out: Arc::new(Mutex::new(child.stdin.take().unwrap())),
             cancel: Default::default(),
             approved_edits: 0,
-            diffs: HashMap::new(),
+            proposed: HashMap::new(),
+            known: Known::default(),
         };
         let path = dir.join("other.md");
         for (raw, sent, want) in [
@@ -1616,6 +1664,118 @@ pub(crate) mod tests {
             served.request("fs/write_text_file", &json!({ "path": path, "content": sent })).unwrap();
             assert_eq!(std::fs::read_to_string(&path).unwrap(), want);
         }
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A connection writes other files on its own thread. It doesn't while
+    /// they're discarded, and what was agreed to before that doesn't count
+    /// after it: it's asked again, and says that it's from before.
+    #[test]
+    fn a_connection_doesnt_write_back_a_discarded_file() {
+        let dir = std::env::temp_dir().join(format!("markcraft-write-discarded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // (Any program will do: nothing is sent to it.)
+        let mut child = Command::new(std::env::current_exe().unwrap()).arg("--list").stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let (gate, cancel) = (Arc::<Gate>::default(), Arc::<AtomicBool>::default());
+        let mut served = Served {
+            w: Waker { tx, ctx: Default::default() },
+            doc: DocInfo { path: dir.join("doc.md") },
+            out: Arc::new(Mutex::new(child.stdin.take().unwrap())),
+            cancel: cancel.clone(),
+            approved_edits: 0,
+            proposed: HashMap::new(),
+            known: Known::new(gate.clone()),
+        };
+        let c = dir.join("c.md");
+        let has = || std::fs::read_to_string(&c).unwrap();
+        let what = crate::ToDiscard::new(vec![crate::tests::change(&c, crate::git::Kind::Modified)]);
+        let discard = |during: &mut dyn FnMut()| {
+            assert!(gate.begin(&what));
+            std::fs::write(&c, "committed").unwrap();
+            during();
+            gate.end(std::slice::from_ref(&c));
+        };
+        let write = json!({ "path": c, "content": "theirs" });
+        // Answers the next question after `first`; whether it was from before.
+        let answer = |rx: Receiver<Ev>, yes: bool, first: Box<dyn FnOnce() + Send>| {
+            std::thread::spawn(move || {
+                let Ok(Ev::Ask { reply, files, outdated, edit, .. }) = rx.recv_timeout(std::time::Duration::from_secs(20)) else { panic!("it asks") };
+                assert!(edit && files.len() == 1);
+                first();
+                let _ = reply.send(Some(if yes { "allow" } else { "reject" }.into()));
+                (outdated, rx)
+            })
+        };
+        std::fs::write(&c, "edited").unwrap();
+
+        // During the discard: refused, whatever was approved, and nobody is asked.
+        discard(&mut || {
+            served.approved_edits = 1;
+            assert!(served.request("fs/write_text_file", &write).unwrap_err().contains("discarding"));
+        });
+        assert!(rx.try_recv().is_err());
+        assert_eq!(has(), "committed");
+
+        // After it, an OK from before doesn't count. Nor does a No make the next one count.
+        let mut rx = rx;
+        for yes in [false, true] {
+            served.approved_edits = 1;
+            let person = answer(rx, yes, Box::new(|| {}));
+            assert_eq!(served.request("fs/write_text_file", &write).is_ok(), yes);
+            let outdated;
+            (outdated, rx) = person.join().unwrap();
+            assert!(outdated);
+            assert_eq!(has(), if yes { "theirs" } else { "committed" });
+        }
+        served.approved_edits = 1;
+        served.request("fs/write_text_file", &write).unwrap();
+
+        // The same goes for a question of its own, which names the file by its step.
+        discard(&mut || {});
+        served.update(&json!({ "sessionUpdate": "tool_call", "toolCallId": "1", "title": "Edit", "locations": [{ "path": c }] }));
+        assert!(matches!(rx.recv(), Ok(Ev::Step { .. })));
+        let permission = json!({ "toolCall": { "toolCallId": "1", "title": "Edit", "kind": "edit" }, "options": [{ "optionId": "allow", "name": "Yes", "kind": "allow_once" }] });
+        let person = answer(rx, true, Box::new(|| {}));
+        served.request("session/request_permission", &permission).unwrap();
+        let (outdated, rx) = person.join().unwrap();
+        assert!(outdated);
+
+        // It has read it again: then it counts.
+        discard(&mut || {});
+        served.request("fs/read_text_file", &json!({ "path": c })).unwrap();
+        served.request("fs/write_text_file", &write).unwrap();
+        assert_eq!(has(), "theirs");
+
+        // A discard between the question and the answer.
+        let (g, w, f) = (gate.clone(), what.clone(), c.clone());
+        let person = answer(rx, true, Box::new(move || {
+            assert!(g.begin(&w));
+            std::fs::write(&f, "committed").unwrap();
+            g.end(&[f]);
+        }));
+        assert!(served.request("fs/write_text_file", &write).unwrap_err().contains("discarded"));
+        let (_, rx) = person.join().unwrap();
+        assert_eq!(has(), "committed");
+
+        // Nor does one begin in the middle of a write.
+        let writing = served.known.write(&dir.join("c.md"), &AtomicBool::new(false));
+        assert!(writing.is_err(), "it doesn't know what's there now");
+        served.request("fs/read_text_file", &json!({ "path": c })).unwrap();
+        let writing = served.known.write(&c, &AtomicBool::new(false)).unwrap();
+        assert!(!gate.begin(&what) && gate.writing() == [c.clone()]);
+        drop(writing);
+        assert!(gate.begin(&what));
+        gate.end(&[]);
+
+        // Stopped: nothing is written any more, and nobody is asked.
+        cancel.store(true, Ordering::Relaxed);
+        served.approved_edits = 1;
+        assert!(served.request("fs/write_text_file", &write).unwrap_err().contains("stopped"));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(has(), "committed");
         let _ = child.wait();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1937,7 +2097,7 @@ pub(crate) mod tests {
     /// What the panel says after connecting to `url` as `name`.
     fn said(name: &str, url: &str) -> (bool, String) {
         let def = AgentDef { name: name.into(), url: url.into(), ..default_agents().pop().unwrap() };
-        let conn = connect(&def, PathBuf::new(), DocInfo { path: PathBuf::new() }, Default::default());
+        let conn = connect(&def, PathBuf::new(), DocInfo { path: PathBuf::new() }, Default::default(), Default::default());
         loop {
             match conn.rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap() {
                 Ev::Status { note, .. } if note.starts_with("Looking") => assert!(note.contains(url), "{note}"),
@@ -2066,7 +2226,7 @@ pub(crate) mod tests {
 
     fn chat_with(url: &str) -> Conn {
         let def = AgentDef { url: url.into(), model: "q".into(), ..default_agents().pop().unwrap() };
-        connect(&def, PathBuf::new(), DocInfo { path: PathBuf::new() }, Default::default())
+        connect(&def, PathBuf::new(), DocInfo { path: PathBuf::new() }, Default::default(), Default::default())
     }
 
     /// Sends a message, answers the tools, and gives how the turn ended.
@@ -2190,7 +2350,7 @@ pub(crate) mod tests {
         }
         // A saved address MarkCraft can't use says why.
         let def = AgentDef { url: "https://localhost:8000/v1".into(), ..default_agents().pop().unwrap() };
-        let conn = connect(&def, PathBuf::new(), DocInfo { path: PathBuf::new() }, Default::default());
+        let conn = connect(&def, PathBuf::new(), DocInfo { path: PathBuf::new() }, Default::default(), Default::default());
         assert!(matches!(conn.rx.recv().unwrap(), Ev::Status { connected: false, note } if note.contains("https")));
         conn.tx.send(Cmd::Prompt("x".into())).unwrap();
         assert!(matches!(conn.rx.recv().unwrap(), Ev::Error(e) if e.contains("https")));
@@ -2211,7 +2371,7 @@ pub fn cli_test(name: &str, message: &str) -> i32 {
     let path = dir.join("Notes.md");
     let mut doc = "# Notes\n\nTeh quick brown fox jumpd over the lazy dog.\n".to_string();
     let _ = std::fs::write(&path, &doc);
-    let conn = connect(&def, dir.clone(), DocInfo { path: path.clone() }, eframe::egui::Context::default());
+    let conn = connect(&def, dir.clone(), DocInfo { path: path.clone() }, eframe::egui::Context::default(), Default::default());
     let prompt = format!("{message}\n\n---\nFrom MarkCraft: the open document is \"Notes.md\" at {}. To change it, edit that file.\nThe whole document:\n~~~~~markdown\n{doc}~~~~~\n", path.display());
     let mut sent = false;
     let started = std::time::Instant::now();

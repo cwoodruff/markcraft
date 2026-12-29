@@ -120,7 +120,12 @@ The newest release is always on the
   longer overwrites a new file that has the old name of one it puts back.
 - **Discard** can't start while the assistant is working on one of the files, or
   its change there waits for Accept or Reject: the question says which file, and
-  what to do. Reject no longer brings back a file that was discarded.
+  what to do. Reject no longer brings back a file that was discarded. While
+  Discard runs, the assistant can't change its files through MarkCraft. If
+  something else writes one of them meanwhile, MarkCraft says which. Escape now
+  closes the question.
+- After **Stop**, nothing the assistant still sends goes into your document, also
+  with *auto-accept document edits* on.
 - Assistant: **MTPLX** is now in the list, for models on your own computer. It's
   added once to a list you already have. The **Server address** box (the panel's
   settings) now takes a short address such as `localhost:8001`, has a **Use
@@ -515,6 +520,7 @@ settings.
 | `src/agent.rs`, `src/agent_panel.rs` | The AI assistant panel: Claude Code and Copilot over ACP, Ollama, oMLX and MTPLX over their local servers |
 | `src/trash.rs` | Moves a file to the Trash or the Recycle Bin, or says why it can't |
 | `src/git.rs` | Git: branch, changed files, a file's history and older versions, commit, pull, push, discard, branches, init and clone |
+| `src/discard_gate.rs` | Keeps assistants from writing files while their changes are discarded |
 | `src/print.rs` | File ▸ Print: the system print dialog on the Mac, the PDF viewer on Windows and Linux |
 | `src/edit.rs` | Text changes behind the Paragraph and Format menus |
 | `src/menu.rs` | The commands and the native macOS menu bar |

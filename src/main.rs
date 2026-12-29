@@ -10,6 +10,7 @@ mod agent;
 mod agent_panel;
 mod default_app;
 mod diagram;
+mod discard_gate;
 mod docmodel;
 mod docx_export;
 mod files;
@@ -4143,8 +4144,42 @@ impl ToDiscard {
     /// Which of its files a document's path `p` is, however it leads there. (Not
     /// the file a discarded link leads to: only the link goes.)
     fn file_at(&self, p: &Path) -> Option<&Touched> {
-        let (at, target) = (real_place(p), p.canonicalize().ok());
-        self.files.iter().find(|f| f.place == at || target.as_ref() == Some(&f.place) || f.folder && at.starts_with(&f.place))
+        let place = Place::of(p);
+        self.files.iter().find(|f| f.is(&place))
+    }
+}
+
+/// Where a path is, and what it leads to if it's a link.
+struct Place(PathBuf, Option<PathBuf>);
+
+impl Place {
+    fn of(p: &Path) -> Place {
+        Place(real_place(p), p.canonicalize().ok())
+    }
+}
+
+impl Touched {
+    fn is(&self, p: &Place) -> bool {
+        self.has(&p.0) || p.1.as_ref() == Some(&self.place)
+    }
+
+    /// Whether that's what is at `place`.
+    fn has(&self, place: &Path) -> bool {
+        self.place == place || self.folder && place.starts_with(&self.place)
+    }
+
+    /// Its name in the repository.
+    fn name(&self, changes: &[git::Change]) -> String {
+        let c = changes.iter().find(|c| c.path == self.change);
+        let rel = c.and_then(|c| if self.fate == Fate::Returns { c.from.as_ref() } else { Some(&c.rel) });
+        rel.cloned().unwrap_or_else(|| self.place.display().to_string())
+    }
+
+    /// Changes when something writes, makes or removes the file.
+    fn stamp(&self) -> Option<(Option<std::time::SystemTime>, u64)> {
+        let m = self.place.symlink_metadata().ok()?;
+        // (A folder's own time says little about what's in it.)
+        Some(if self.folder { (None, 0) } else { (m.modified().ok(), m.len()) })
     }
 }
 
@@ -4157,6 +4192,52 @@ struct Discard {
     open: Vec<(u64, PathBuf, Touched, String, bool)>,
     /// The changes that were discarded, once it's done (not those it left alone).
     done: Mutex<Vec<PathBuf>>,
+    /// What each of `what.files` was like right after that, and whether it
+    /// wasn't as git left it even then.
+    after: Mutex<Vec<Look>>,
+}
+
+type Look = (Option<(Option<std::time::SystemTime>, u64)>, bool);
+
+impl Discard {
+    fn done(&self) -> Vec<PathBuf> {
+        self.done.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Looks at the files right after git and the Trash are done with them.
+    /// `all`: nothing went wrong. (Otherwise that's said already, and an old
+    /// name that couldn't come back isn't someone else's doing.)
+    fn look(&self, all: bool) {
+        let files = &self.what.files;
+        let stamps: Vec<_> = files.iter().map(Touched::stamp).collect();
+        // `rel` is the end of `path`, so this is the repository's folder.
+        let root = self.what.changes.first().and_then(|c| c.path.ancestors().nth(Path::new(&c.rel).components().count()));
+        let changed: Vec<PathBuf> = root.and_then(git::read).map(|r| r.changes.iter().map(|c| real_place(&c.path)).collect()).unwrap_or_default();
+        let look = |(f, stamp): (&Touched, _)| (stamp, (all || f.fate != Fate::Returns) && changed.iter().any(|p| f.has(p)));
+        *self.after.lock().unwrap_or_else(|e| e.into_inner()) = files.iter().zip(stamps).map(look).collect();
+    }
+
+    /// The discarded files that aren't as git left them any more: what a
+    /// program writes by itself can't be kept from it.
+    fn written_again(&self) -> Vec<&Touched> {
+        let (done, after) = (self.done(), self.after.lock().unwrap_or_else(|e| e.into_inner()));
+        let again = |f: &Touched, (stamp, changed): &Look| {
+            let now = f.stamp();
+            (*changed || now != *stamp) && (now.is_some() || f.fate != Fate::Leaves)
+        };
+        self.what.files.iter().zip(after.iter()).filter(|(f, look)| done.contains(&f.change) && again(f, look)).map(|(f, _)| f).collect()
+    }
+}
+
+/// What's said when these changes were discarded. (Of those whose file was
+/// written again, something else is.)
+fn discarded(changes: &[git::Change], again: &[&Touched]) -> String {
+    match changes.iter().filter(|c| !again.iter().any(|f| f.change == c.path)).count() {
+        0 => String::new(),
+        1 if changes.len() == 1 => "Changes discarded.".into(),
+        1 => "Changes to 1 file discarded.".into(),
+        n => format!("Changes to {n} files discarded."),
+    }
 }
 
 /// Where `p` is, without links in the folders before it. It may be a link
@@ -4189,6 +4270,16 @@ impl App {
         self.git_ui.busy = Some((label.to_string(), job, rx));
     }
 
+    /// Waits until the git action under way has its result, which `git_poll`
+    /// still finds afterwards.
+    #[cfg(test)]
+    pub(crate) fn wait_for_git(&mut self) {
+        let Some((_, _, rx)) = &mut self.git_ui.busy else { return };
+        let (tx, again) = std::sync::mpsc::channel();
+        tx.send(rx.recv().unwrap()).unwrap();
+        *rx = again;
+    }
+
     /// Picks up a finished git action.
     fn git_poll(&mut self, ctx: &egui::Context) {
         let Some((_, job, rx)) = &self.git_ui.busy else { return };
@@ -4205,10 +4296,30 @@ impl App {
         self.git_ui.busy = None;
         self.git.refresh();
         if let GitJob::Discard(d) = &job {
+            self.agent.gate.end(&d.done());
             self.agent_discarded(d);
         }
         // Also after an error: it may be about some of the files only.
-        let kept = if let GitJob::Discard(d) = &job { self.reload_from_disk(Some(d)) } else { Vec::new() };
+        let mut kept = if let GitJob::Discard(d) = &job { self.reload_from_disk(Some(d)) } else { Vec::new() };
+        // (After reading them: what's written later is noticed as usual.)
+        let again = if let GitJob::Discard(d) = &job { d.written_again() } else { Vec::new() };
+        let result = match (&job, result) {
+            (GitJob::Discard(d), Ok(_)) => Ok(discarded(&d.what.changes, &again)),
+            (_, result) => result,
+        };
+        if let (GitJob::Discard(d), false) = (&job, again.is_empty()) {
+            let mut lines: Vec<String> = again.iter().take(5).map(|f| {
+                let name = f.name(&d.what.changes);
+                match f.fate {
+                    Fate::Leaves => format!("“{name}” is there again: an assistant or another program made it after it was discarded. Choose Discard again if you don't want it."),
+                    _ => format!("“{name}” isn't as it was in the last commit: an assistant or another program changed it during the discard. Choose Discard again if you don't want what it has now."),
+                }
+            }).collect();
+            if again.len() > 5 {
+                lines.push(format!("…and {} more", again.len() - 5));
+            }
+            kept.splice(0..0, lines);
+        }
         match result {
             Ok(text) => {
                 match &job {
@@ -4234,13 +4345,15 @@ impl App {
                         return;
                     }
                 }
-                self.git_ui.status = Some((text, false));
+                self.git_ui.status = Some((text, !again.is_empty()));
             }
             Err(e) => self.git_ui.status = Some((e, true)),
         }
         if let Some((said, _)) = &mut self.git_ui.status {
             for line in kept {
-                *said += "\n";
+                if !said.is_empty() {
+                    *said += "\n";
+                }
                 *said += &line;
             }
         }
@@ -4251,7 +4364,7 @@ impl App {
     /// it also drops unsaved text, but only what the person agreed to: what was
     /// typed since stays, and what this returns says where.
     fn reload_from_disk(&mut self, discard: Option<&Discard>) -> Vec<String> {
-        let done = discard.map(|d| d.done.lock().unwrap_or_else(|e| e.into_inner()).clone()).unwrap_or_default();
+        let done = discard.map(Discard::done).unwrap_or_default();
         let (names, mut kept) = (self.tab_labels(), Vec::new());
         for i in 0..self.docs.len() {
             let Some(p) = self.agent_file(i).map(Path::to_path_buf) else { continue };
@@ -4303,8 +4416,8 @@ impl App {
                 let and = match self.auto_save {
                     // Not in the tab: a deleted file has come back, say.
                     _ if before == *saved => "keeps that text.",
-                    true => "still has the discarded changes too. Auto Save puts them back in the file.",
-                    false => "still has the discarded changes too. Saving it puts them back in the file.",
+                    true => "may still have the discarded changes too. Auto Save writes what the tab has to the file.",
+                    false => "may still have the discarded changes too. Saving it writes what the tab has to the file.",
                 };
                 kept.push(format!("“{}” was changed meanwhile, so its tab {and}", names[i]));
             }
@@ -4340,10 +4453,12 @@ impl App {
     }
 
     /// Discards these changes in the background, as `work` does it. The person
-    /// agreed to that with the text the documents have now.
-    fn discard_start(&mut self, ctx: &egui::Context, what: ToDiscard, work: impl FnOnce(&[git::Change]) -> Result<(), git::NotDiscarded> + Send + 'static) {
-        if self.git_ui.busy.is_some() {
-            return;
+    /// agreed to that with the text the documents have now. False if it doesn't
+    /// start: something else is under way, or an assistant is writing one of
+    /// the files at this moment.
+    fn discard_start(&mut self, ctx: &egui::Context, what: ToDiscard, work: impl FnOnce(&[git::Change]) -> Result<(), git::NotDiscarded> + Send + 'static) -> bool {
+        if self.git_ui.busy.is_some() || !self.agent.gate.begin(&what) {
+            return false;
         }
         let mut open = Vec::new();
         for i in 0..self.docs.len() {
@@ -4357,15 +4472,16 @@ impl App {
             }
             open.push((*id, p, file, text, dirty));
         }
-        let job = Arc::new(Discard { what, open, done: Mutex::default() });
+        let job = Arc::new(Discard { what, open, done: Mutex::default(), after: Mutex::default() });
         self.git_start(ctx, "Discarding…", GitJob::Discard(Arc::clone(&job)), move || {
             let list = &job.what.changes;
             let result = work(list);
             let kept = result.as_ref().map_or_else(|e| &e.kept[..], |_| &[]);
             *job.done.lock().unwrap() = list.iter().map(|c| c.path.clone()).filter(|p| !kept.contains(p)).collect();
-            let n = list.len();
-            result.map(|_| if n == 1 { "Changes discarded.".to_string() } else { format!("Changes to {n} files discarded.") }).map_err(|e| e.why)
+            job.look(result.is_ok());
+            result.map(|_| String::new()).map_err(|e| e.why) // (see `discarded`)
         });
+        true
     }
 
     /// Saves open documents that have unsaved changes in these files (so the
@@ -5010,6 +5126,10 @@ impl App {
             also.push(format!("Unsaved changes to {names} are thrown away too."));
         }
         let in_the_way = self.agent_in_the_way(&what);
+        // The list scrolls when it's long, so that the title and the buttons
+        // are always in the window.
+        let most = (ctx.content_rect().height() - 190.0).max(60.0);
+        let orange = |line: &str| egui::RichText::new(line).size(12.0).color(Color32::from_rgb(0xc2, 0x5b, 0x12));
         egui::Window::new("Discard Changes?")
             .id(Id::new("discard-window"))
             .collapsible(false)
@@ -5017,21 +5137,26 @@ impl App {
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.set_max_width(380.0);
-                let what = if list.len() == 1 { format!("“{}”", list[0].rel) } else { format!("{} files", list.len()) };
-                ui.label(format!("The changes to {what} since the last commit will be thrown away. This can't be undone."));
-                for line in also {
-                    ui.label(egui::RichText::new(line).size(12.0));
-                }
-                if list.len() > 1 {
-                    for c in list.iter().take(8) {
-                        ui.label(egui::RichText::new(format!("  {}  {}", c.kind.letter(), c.rel)).size(12.0).monospace());
+                egui::ScrollArea::vertical().id_salt("discard-list").max_height(most).show(ui, |ui| {
+                    let what = if list.len() == 1 { format!("“{}”", list[0].rel) } else { format!("{} files", list.len()) };
+                    ui.label(format!("The changes to {what} since the last commit will be thrown away. This can't be undone."));
+                    for line in &in_the_way {
+                        ui.label(orange(line));
                     }
-                    if list.len() > 8 {
-                        ui.label(egui::RichText::new(format!("  …and {} more", list.len() - 8)).size(12.0));
+                    for line in also {
+                        ui.label(egui::RichText::new(line).size(12.0));
                     }
-                }
-                for line in &in_the_way {
-                    ui.label(egui::RichText::new(line).size(12.0).color(Color32::from_rgb(0xc2, 0x5b, 0x12)));
+                    if list.len() > 1 {
+                        for c in list.iter().take(8) {
+                            ui.label(egui::RichText::new(format!("  {}  {}", c.kind.letter(), c.rel)).size(12.0).monospace());
+                        }
+                        if list.len() > 8 {
+                            ui.label(egui::RichText::new(format!("  …and {} more", list.len() - 8)).size(12.0));
+                        }
+                    }
+                });
+                if !in_the_way.is_empty() && list.len() > 1 {
+                    ui.label(orange("To discard only the others, choose Cancel and untick what's named here."));
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -5044,6 +5169,9 @@ impl App {
                     }
                 });
             });
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            choice = Some(false);
+        }
         if choice == Some(true) {
             // An assistant may have changed a file since the last check. Then
             // the question stays, and says so.
@@ -5057,7 +5185,10 @@ impl App {
             self.git_ui.confirm_discard = None;
             if yes {
                 if let Some(root) = self.git.repo.as_ref().map(|r| r.root.clone()) {
-                    self.discard_start(ctx, what, move |list| git::discard(&root, list));
+                    if !self.discard_start(ctx, what.clone(), move |list| git::discard(&root, list)) {
+                        // An assistant began to write just now: the question says so.
+                        self.git_ui.confirm_discard = Some(what);
+                    }
                 }
             }
         }
@@ -5838,9 +5969,13 @@ mod tests {
     }
 
     pub(crate) fn frame_output(app: &mut App, ctx: &egui::Context, time: f64, events: Vec<egui::Event>, close: bool) -> egui::FullOutput {
+        frame_sized(app, ctx, Vec2::new(1200.0, 900.0), time, events, close)
+    }
+
+    pub(crate) fn frame_sized(app: &mut App, ctx: &egui::Context, size: Vec2, time: f64, events: Vec<egui::Event>, close: bool) -> egui::FullOutput {
         let mut frame = eframe::Frame::_new_kittest();
         let mut raw = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 900.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
             time: Some(time),
             events,
             focused: true,
@@ -7506,12 +7641,13 @@ mod tests {
     /// by the time this returns. `git_poll` takes up its end after `finish`.
     pub(crate) fn half_discarded(app: &mut App, ctx: &egui::Context, list: Vec<git::Change>, halfway: impl FnOnce() + Send + 'static, kept: Vec<PathBuf>) -> std::sync::mpsc::Sender<()> {
         let ((there, is_there), (go_on, wait)) = (channel(), channel());
-        app.discard_start(ctx, ToDiscard::new(list), move |_| {
+        let started = app.discard_start(ctx, ToDiscard::new(list), move |_| {
             halfway();
             there.send(()).unwrap();
             let _ = wait.recv();
             if kept.is_empty() { Ok(()) } else { Err(git::NotDiscarded { kept, why: "some stay".into() }) }
         });
+        assert!(started);
         is_there.recv().unwrap();
         go_on
     }
@@ -7607,8 +7743,8 @@ mod tests {
                 (true, ..) => "some stay",
                 (_, false, ..) => "Changes discarded.",
                 (_, _, true, _) => "Changes discarded.\nWhat was typed in “a.md” meanwhile is kept in an untitled document.",
-                (.., true) => "Changes discarded.\n“a.md” was changed meanwhile, so its tab still has the discarded changes too. Auto Save puts them back in the file.",
-                (.., false) => "Changes discarded.\n“a.md” was changed meanwhile, so its tab still has the discarded changes too. Saving it puts them back in the file.",
+                (.., true) => "Changes discarded.\n“a.md” was changed meanwhile, so its tab may still have the discarded changes too. Auto Save writes what the tab has to the file.",
+                (.., false) => "Changes discarded.\n“a.md” was changed meanwhile, so its tab may still have the discarded changes too. Saving it writes what the tab has to the file.",
             };
             assert_eq!(app.git_ui.status.as_ref().unwrap().0, said, "{what}");
         }
@@ -7642,8 +7778,8 @@ mod tests {
         assert_eq!(
             app.git_ui.status.as_ref().unwrap().0,
             "Changes to 4 files discarded.\n\
-             “a.md” was changed meanwhile, so its tab still has the discarded changes too. Saving it puts them back in the file.\n\
-             “b.md” was changed meanwhile, so its tab still has the discarded changes too. Saving it puts them back in the file.\n\
+             “a.md” was changed meanwhile, so its tab may still have the discarded changes too. Saving it writes what the tab has to the file.\n\
+             “b.md” was changed meanwhile, so its tab may still have the discarded changes too. Saving it writes what the tab has to the file.\n\
              “deleted.md” was changed meanwhile, so its tab keeps that text."
         );
         let _ = std::fs::remove_dir_all(&dir);

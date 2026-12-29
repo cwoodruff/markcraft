@@ -1438,6 +1438,15 @@ impl App {
         }
     }
 
+    /// These files were discarded: the texts kept from documents of theirs that
+    /// were closed during a turn (what the files had then) went with that.
+    pub(crate) fn closed_discarded(&mut self, hit: &dyn Fn(&Path) -> bool) {
+        let (gone, stay) = std::mem::take(&mut self.drafts.closed).into_iter().partition(|d| d.path.as_ref().is_some_and(|p| hit(p)));
+        self.drafts.closed = stay;
+        let gone: Vec<crate::Doc> = gone;
+        gone.iter().for_each(|d| self.draft_remove(d.draft_id));
+    }
+
     fn closed_at(&self, path: &Path) -> Option<usize> {
         self.drafts.closed.iter().position(|d| d.path.as_ref().is_some_and(|p| crate::same_file(p, path)))
     }

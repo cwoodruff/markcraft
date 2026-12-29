@@ -4,6 +4,7 @@
 //! with the two auto-accept settings.
 
 use crate::agent::{self, Choice, DiffLine, Ev, Kind, Scope};
+use crate::discard_gate::{DISCARDING, Gate};
 use crate::App;
 use crate::line_endings::{Endings, plain};
 use eframe::egui::{self, Align, Color32, CornerRadius, FontId, Key, Layout, RichText, Stroke, Vec2};
@@ -70,6 +71,8 @@ pub struct Panel {
     /// Texts the assistant replaced in background tabs (by draft id), so that
     /// the change can be undone once the tab is in front.
     pub(crate) undo: Vec<(u64, String)>,
+    /// Keeps every connection from writing files that are being discarded.
+    pub(crate) gate: std::sync::Arc<Gate>,
 }
 
 /// Which documents a session's changes are for. A document is known by its
@@ -109,6 +112,8 @@ struct Made {
     passage: bool,
     /// The document was saved since: the file no longer has this change.
     saved_since: bool,
+    /// Reject couldn't put the file back.
+    failed: bool,
 }
 
 /// Whether putting in `new` could drop words the person wrote that the agent
@@ -715,6 +720,18 @@ fn waits_at(k: usize, e: &Edit, aim: &Aim, path: &Path) -> bool {
     e.state == EditState::Waiting && e.disk_before.as_ref().is_some_and(|(p, _)| agent::same_file(p, path)) && !aim.edits.get(&k).is_some_and(|m| m.saved_since)
 }
 
+/// A conversation, shown or not, for what's about all of them.
+struct Talk<'a> {
+    name: &'a str,
+    /// Its assistant is in the middle of a turn. (One that was stopped or lost
+    /// isn't, or it could be in the way of something for good.)
+    working: bool,
+    acp: bool,
+    watch: &'a Option<Watch>,
+    items: &'a [Item],
+    aim: &'a Aim,
+}
+
 /// Whether a session's agent can still be working. After Stop, or when the
 /// connection was lost, the end of the turn may never be heard.
 fn at_work(conn: &Option<agent::Conn>, connected: bool, status: &str) -> bool {
@@ -737,6 +754,8 @@ enum Item {
 struct Ask {
     title: String,
     edit: bool,
+    /// The files an edit is to, as far as the agent said.
+    files: Vec<PathBuf>,
     diff: Option<Vec<DiffLine>>,
     choices: Vec<Choice>,
     answer: Option<String>,
@@ -798,6 +817,7 @@ impl Default for Panel {
             rename_fresh: false,
             aim: Aim::default(),
             undo: Vec::new(),
+            gate: Default::default(),
         };
         p.load_sessions();
         p
@@ -856,6 +876,10 @@ impl App {
         let Some(i) = self.agent_tab(id) else {
             return Err("The document this change was made for has been closed, so nothing was changed.".into());
         };
+        // Every text of an assistant's that gets into a tab comes through here.
+        if self.agent_file(i).is_some_and(|p| self.being_discarded(i, p)) {
+            return Err(DISCARDING.into());
+        }
         let now = if i == self.active { &self.text } else { &self.docs[i].text };
         if now != text && !from.contains(&now.as_str()) {
             let name = if i == self.active { self.doc_name() } else { self.docs[i].title() };
@@ -969,7 +993,7 @@ impl App {
         self.agent.status = format!("Starting {}…", def.name);
         let doc = agent::DocInfo { path: self.agent_doc_path() };
         self.agent.aim.conn = (doc.path.clone(), self.agent_front_id());
-        self.agent.conn = Some(agent::connect(&def, cwd, doc, ctx.clone()));
+        self.agent.conn = Some(agent::connect(&def, cwd, doc, ctx.clone(), self.agent.gate.clone()));
     }
 
     /// The part of the document sent with a message.
@@ -1272,9 +1296,10 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
         };
         let e = match e {
             Ev::Step { id, title, status } => Ev::Step { id, title: tidy(title), status },
-            Ev::Ask { title, edit, diff, choices, reply } => Ev::Ask { title: tidy(title), edit, diff, choices, reply },
+            Ev::Ask { title, edit, files, outdated, diff, choices, reply } => Ev::Ask { title: tidy(title), edit, files, outdated, diff, choices, reply },
             other => other,
         };
+        let stopped = self.agent.conn.as_ref().is_some_and(|c| c.cancel.load(std::sync::atomic::Ordering::Relaxed));
         let items = &mut self.agent.items;
         match e {
             Ev::Status { connected, note } => {
@@ -1326,8 +1351,25 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
                 Some(Item::Plan(old)) => *old = p,
                 _ => items.push(Item::Plan(p)),
             },
-            Ev::Ask { title, edit, diff, choices, reply } => {
-                let auto = if edit { auto_edits } else { auto_commands };
+            Ev::Ask { title, edit, files, outdated, diff, choices, reply } => {
+                if stopped {
+                    let _ = reply.send(None); // nobody is asked any more
+                    return;
+                }
+                if edit && files.iter().any(|f| self.discard_touches(f)) {
+                    let _ = reply.send(choices.iter().find(|c| c.kind == "reject_once").map(|c| c.id.clone()));
+                    self.agent_refused(&files[0]);
+                    return;
+                }
+                // (The turn's own document was sent along with the message.)
+                let outdated = outdated && files.iter().any(|f| !self.agent.watch.as_ref().is_some_and(|w| agent::same_file(&w.path, f)));
+                // If it doesn't say which file, it may be one that's being discarded.
+                let held = outdated || edit && files.is_empty() && self.discarding();
+                let auto = if edit { auto_edits && !held } else { auto_commands };
+                let items = &mut self.agent.items;
+                if outdated {
+                    items.push(Item::Note("This file's changes were discarded after the assistant read it. Its version may have them, so it waits for your answer.".into()));
+                }
                 if let (true, Some(w)) = (edit, self.agent.watch.as_mut()) {
                     w.trusted = auto;
                 }
@@ -1339,7 +1381,7 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
                     }
                 } else {
                     let diff = diff.map(|(a, b)| agent::diff(&a, &b));
-                    items.push(Item::Ask(Ask { title, edit, diff, choices, answer: None, reply: Some(Reply::Agent(reply)) }));
+                    items.push(Item::Ask(Ask { title, edit, files, diff, choices, answer: None, reply: Some(Reply::Agent(reply)) }));
                 }
             }
             Ev::ReadDoc { .. } | Ev::ReadPart { .. } => {
@@ -1366,7 +1408,18 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
                     Ev::EditDoc { base, text, reply } => (text, false, Some(base), reply),
                     _ => return,
                 };
+                if stopped {
+                    // Nobody is asked any more, and nothing goes in unasked.
+                    let _ = reply.send(Err(STOPPED.into()));
+                    return;
+                }
                 let id = self.agent_aim();
+                let file = self.agent_tab(id).and_then(|i| self.agent_file(i).filter(|p| self.being_discarded(i, p)));
+                if let Some(file) = file.map(Path::to_path_buf) {
+                    let _ = reply.send(Err(DISCARDING.into()));
+                    self.agent_refused(&file);
+                    return;
+                }
                 let open = self.agent_doc(id).map(|d| d.0.to_string());
                 // The text it was made from. One passage of the live text
                 // keeps all the rest, whatever the agent has seen of it.
@@ -1375,17 +1428,12 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
                 let seen = passage.or_else(|| self.agent.aim.seen.get(&id).cloned()).unwrap_or_default();
                 let auto = approved || auto_edits;
                 if let Some(base) = open.filter(|now| !auto || (drops && *now == seen)) {
-                    if self.agent.conn.as_ref().is_some_and(|c| c.cancel.load(std::sync::atomic::Ordering::Relaxed)) {
-                        // Stopped: nobody is asked any more.
-                        let _ = reply.send(Err(STOPPED.into()));
-                        return;
-                    }
                     if auto {
                         let say = format!("{} {ACCEPT_REPLACES}", self.agent_held_back(id));
                         self.agent.items.push(Item::Error(say));
                     }
                     let lines = agent::diff(&base, &text);
-                    self.agent.aim.edits.insert(self.agent.items.len(), Made { doc: id, base, drops, passage: passage_only, saved_since: false });
+                    self.agent.aim.edits.insert(self.agent.items.len(), Made { doc: id, base, drops, passage: passage_only, saved_since: false, failed: false });
                     self.agent.items.push(Item::Edit(Edit { lines, text, state: EditState::Waiting, reply: Some(reply), disk_before: None }));
                 } else {
                     let r = self.agent_change(ctx, id, &[&seen], &text, passage_only);
@@ -1407,7 +1455,7 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
                         Choice { id: "allow".into(), name: "Allow".into(), kind: "allow_once".into() },
                         Choice { id: "reject".into(), name: "Don't allow".into(), kind: "reject_once".into() },
                     ];
-                    items.push(Item::Ask(Ask { title, edit: false, diff: None, choices, answer: None, reply: Some(Reply::Action { what, arg, reply }) }));
+                    items.push(Item::Ask(Ask { title, edit: false, files: Vec::new(), diff: None, choices, answer: None, reply: Some(Reply::Action { what, arg, reply }) }));
                 }
             }
             Ev::Done(reason) => {
@@ -1691,47 +1739,118 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
         self.set_endings(i, endings);
     }
 
-    /// Why these changes can't be discarded yet, a line for each file: an
-    /// assistant is at work on it, in any conversation, or its change waits.
-    /// One that was stopped or lost doesn't count, or it could be in the way
-    /// for good.
-    pub(crate) fn agent_in_the_way(&self, what: &crate::ToDiscard) -> Vec<String> {
+    /// Says that an assistant wanted to change a file that's being discarded.
+    fn agent_refused(&mut self, file: &Path) {
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        self.agent.items.push(Item::Note(format!("The assistant wanted to change “{name}” while its changes were being discarded, so that was refused.")));
+    }
+
+    fn agent_talks(&self) -> Vec<Talk<'_>> {
         let a = &self.agent;
-        let shown = (&a.name, a.busy && at_work(&a.conn, a.connected, &a.status), &a.watch, &a.items, &a.aim);
-        let all = a.sessions.iter().map(|s| (&s.name, s.busy && at_work(&s.conn, s.connected, &s.status), &s.watch, &s.items, &s.aim)).chain([shown]);
+        let talk = |name, busy: bool, conn: &Option<agent::Conn>, connected, status: &str, watch, items, aim| {
+            let acp = conn.as_ref().is_some_and(|c| c.def.kind == Kind::Acp);
+            Talk { name, working: busy && at_work(conn, connected, status), acp, watch, items, aim }
+        };
+        // (The shown one's slot is empty.)
+        let mut all: Vec<Talk> = a.sessions.iter().map(|s| talk(&s.name, s.busy, &s.conn, s.connected, &s.status, &s.watch, &s.items, &s.aim)).collect();
+        let shown = talk(&a.name, a.busy, &a.conn, a.connected, &a.status, &a.watch, &a.items, &a.aim);
+        match all.get_mut(a.active) {
+            Some(slot) => *slot = shown,
+            None => all.push(shown),
+        }
+        all
+    }
+
+    /// The files that answering card `k` of a conversation can write, now or
+    /// with the next save. `None`: it doesn't wait. An edit that doesn't say
+    /// which file it's to has none.
+    fn agent_card_files<'a>(&'a self, talk: &Talk<'a>, k: usize) -> Option<Vec<&'a Path>> {
+        match &talk.items[k] {
+            Item::Edit(e) if e.state == EditState::Waiting => {
+                // Reject writes the file it was made in; Accept the document,
+                // which may have another file by now.
+                let doc = talk.aim.edits.get(&k).and_then(|m| self.agent_doc(m.doc)?.1);
+                Some(e.disk_before.as_ref().map(|d| d.0.as_path()).into_iter().chain(doc).collect())
+            }
+            Item::Ask(a) if a.edit && a.answer.is_none() => Some(a.files.iter().map(PathBuf::as_path).collect()),
+            _ => None,
+        }
+    }
+
+    /// Why these changes can't be discarded yet, a line for each reason: an
+    /// assistant is at work on one of the files and may write it, in any
+    /// conversation, or something about it waits for the person's answer.
+    pub(crate) fn agent_in_the_way(&self, what: &crate::ToDiscard) -> Vec<String> {
+        let name = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let hit = |p: &Path| what.file_at(p).is_some();
         let mut said: Vec<String> = Vec::new();
-        for (talk, working, watch, items, aim) in all {
-            // (A local model has no watch: it's given the document.)
-            let open = self.agent_tab(aim.turn).and_then(|i| self.agent_file(i));
-            let at = watch.as_ref().map(|w| w.path.as_path()).into_iter().chain(open).filter(|_| working).map(|p| (p, true));
-            let waits = items.iter().enumerate().filter_map(|(k, i)| match i {
-                Item::Edit(e) => e.disk_before.as_ref().map(|d| d.0.as_path()).filter(|p| waits_at(k, e, aim, p)).map(|p| (p, false)),
-                _ => None,
-            });
-            for (p, at_it) in at.chain(waits).filter(|(p, _)| what.file_at(p).is_some()) {
-                let name = p.file_name().unwrap_or_default().to_string_lossy();
-                let line = match at_it {
-                    true => format!("An assistant is working on “{name}” (conversation “{talk}”). Wait until it's done, or choose Stop in the assistant panel."),
-                    false => format!("An assistant's change to “{name}” waits for your answer (conversation “{talk}”). Choose Accept or Reject in the assistant panel first."),
-                };
-                if !said.contains(&line) {
+        for p in self.agent.gate.writing().iter().filter(|p| hit(p)) {
+            said.push(format!("An assistant is writing “{}” at this moment.", name(p)));
+        }
+        for t in self.agent_talks() {
+            let talk = t.name;
+            if t.working {
+                // (A local model has no watch: it's given the document.)
+                let doc = |id| self.agent_tab(id).and_then(|i| self.agent_file(i));
+                let now: Vec<&Path> = t.watch.as_ref().map(|w| w.path.as_path()).into_iter().chain(doc(t.aim.turn)).filter(|p| hit(p)).collect();
+                // The document an ACP connection was opened for stays its own.
+                let first = [Some(t.aim.conn.0.as_path()), doc(t.aim.conn.1)].into_iter().flatten().filter(|p| t.acp && hit(p));
+                for p in &now {
+                    said.push(format!("An assistant is working on “{}” (conversation “{talk}”). Wait until it's done, or choose Stop in the assistant panel.", name(p)));
+                }
+                for p in first.filter(|p| !now.iter().any(|n| agent::same_file(n, p))) {
+                    said.push(format!("An assistant is working, and can also change “{}”, which its conversation “{talk}” began with. Wait until it's done, or choose Stop in the assistant panel.", name(p)));
+                }
+            }
+            for k in 0..t.items.len() {
+                let Some(files) = self.agent_card_files(&t, k) else { continue };
+                if matches!(t.items[k], Item::Ask(_)) && files.is_empty() {
+                    said.push(format!("An assistant wants to edit a file and doesn't say which (conversation “{talk}”). Answer it in the assistant panel first."));
+                }
+                for p in files.into_iter().filter(|p| hit(p)) {
+                    let mut line = format!("An assistant's change to “{}” waits for your answer (conversation “{talk}”). Choose Accept or Reject in the assistant panel first.", name(p));
+                    let failed = t.aim.edits.get(&k).is_some_and(|m| m.failed);
+                    if matches!(t.items[k], Item::Edit(_)) && (failed || p.metadata().is_ok_and(|m| m.permissions().readonly())) {
+                        line += " The file can't be written right now. If neither works, delete the conversation.";
+                    }
                     said.push(line);
                 }
             }
         }
-        if !said.is_empty() && what.changes.len() > 1 {
-            said.push("To discard only the others, choose Cancel and untick what's named here.".into());
-        }
+        let mut once = std::collections::HashSet::new();
+        said.retain(|line| once.insert(line.clone()));
         said
     }
 
     /// Files were discarded: what was noted about them before counts no more.
     /// What git put back is no change of an assistant's, and nothing is put
-    /// back in its place, nor where a new file was.
+    /// back in its place, nor where a new file was. (What connections still
+    /// have of them: see [`crate::discard_gate`].)
     pub(crate) fn agent_discarded(&mut self, discard: &crate::Discard) {
-        let done = discard.done.lock().unwrap_or_else(|e| e.into_inner());
+        let done = discard.done();
         let hit = |p: &Path| discard.what.file_at(p).is_some_and(|f| done.contains(&f.change));
+        // (Nothing should wait: it doesn't begin then, and what comes meanwhile is refused.)
+        let mut old: Vec<(usize, usize)> = Vec::new();
+        for (n, t) in self.agent_talks().iter().enumerate() {
+            old.extend((0..t.items.len()).filter(|&k| self.agent_card_files(t, k).is_some_and(|f| f.iter().any(|p| hit(p)))).map(|k| (n, k)));
+        }
         let a = &mut self.agent;
+        for (n, k) in old {
+            let items = if n == a.active { &mut a.items } else { &mut a.sessions[n].items };
+            match &mut items[k] {
+                Item::Edit(e) => {
+                    e.state = EditState::Rejected;
+                    if let Some(r) = e.reply.take() {
+                        let _ = r.send(Err(DISCARDING.into()));
+                    }
+                }
+                Item::Ask(q) => {
+                    q.reply = None;
+                    q.answer = Some("No longer needed".into());
+                }
+                _ => {}
+            }
+        }
         a.due.retain_mut(|d| {
             if !hit(&d.path) {
                 return true;
@@ -1739,7 +1858,7 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
             let now = std::fs::read_to_string(&d.path).ok();
             now.map(|raw| *d = Due::new(d.path.clone(), d.doc, raw)).is_some()
         });
-        for (watch, items) in a.sessions.iter_mut().map(|s| (&mut s.watch, &mut s.items)).chain([(&mut a.watch, &mut a.items)]) {
+        for watch in a.sessions.iter_mut().map(|s| &mut s.watch).chain([&mut a.watch]) {
             // (An assistant that was stopped may still write.)
             if let Some(w) = watch.as_mut().filter(|w| hit(&w.path)) {
                 match std::fs::read_to_string(&w.path) {
@@ -1747,14 +1866,8 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
                     Err(_) => *watch = None,
                 }
             }
-            for i in items {
-                if let Item::Edit(e) = i {
-                    if e.state == EditState::Waiting && e.disk_before.as_ref().is_some_and(|d| hit(&d.0)) {
-                        e.state = EditState::Rejected;
-                    }
-                }
-            }
         }
+        self.closed_discarded(&hit);
     }
 
     fn agent_watch_now(&mut self, ctx: &egui::Context) {
@@ -1811,7 +1924,7 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
         let lines = agent::diff(&base, &now);
         // What Reject puts back doesn't have line endings from a step before.
         let before = self.agent.due_at(&path).map_or_else(|| before.clone(), |d| d.with_endings(&before));
-        self.agent.aim.edits.insert(self.agent.items.len(), Made { doc: id, base, drops, passage: false, saved_since: false });
+        self.agent.aim.edits.insert(self.agent.items.len(), Made { doc: id, base, drops, passage: false, saved_since: false, failed: false });
         self.agent.items.push(Item::Edit(Edit { lines, text: now, state: EditState::Waiting, reply: None, disk_before: Some((path, before)) }));
         self.write_drafts();
     }
@@ -1941,6 +2054,11 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
             return;
         }
         let (proposed, disk) = (e.text.clone(), e.disk_before.clone());
+        // (It no longer counts once that's done.)
+        if let Some((path, _)) = disk.as_ref().filter(|d| self.discard_touches(&d.0)) {
+            self.agent_refused(path);
+            return;
+        }
         let made = self.agent.aim.edits.get(&k).cloned().unwrap_or_default();
         let saved_since = made.saved_since;
         // Accept: only in the document it was made for. If that can't be
@@ -1985,6 +2103,9 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
             let on_disk = if put_back.is_ok() { before.clone() } else { std::fs::read_to_string(&path).unwrap_or(proposed) };
             self.agent_file_has(&path, &on_disk);
             if let Err(err) = put_back {
+                if let Some(m) = self.agent.aim.edits.get_mut(&k) {
+                    m.failed = true;
+                }
                 // Said here, so Auto Save doesn't try and say it again.
                 for i in 0..self.docs.len() {
                     let p = if i == self.active { &self.path } else { &self.docs[i].path };
@@ -6292,5 +6413,294 @@ read -r l; printf '%s\n' '{{"id":101,"method":"fs/write_text_file","params":{{"p
             assert_eq!(app.agent_action(&ctx, "save_document", ""), Ok("Saved.".into()));
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// a.md has text in it that isn't committed, and the assistant was asked
+    /// about it. It's connected, and does nothing by itself.
+    fn asked_about_edited(name: &str, auto: bool) -> (PathBuf, egui::Context, App, (std::sync::mpsc::Receiver<agent::Cmd>, Sender<Ev>)) {
+        let (dir, ctx, mut app) = asked_about_a(name, true, auto);
+        std::fs::write(dir.join("a.md"), EDITED).unwrap();
+        app.load(&dir.join("a.md"));
+        ask(&ctx, &mut app, true, auto);
+        crate::setup_fonts(&ctx, None, None, None);
+        (app.spell_on, app.sidebar, app.agent.settings.open, app.agent.name) = (false, false, false, "Tidy up".into());
+        let keep = stays_at_work(&mut app);
+        (dir, ctx, app, keep)
+    }
+
+    const EDITED: &str = "committed\nDISCARDED\n";
+    const THEIRS: &str = "committed\nDISCARDED\nassistant\n";
+
+    /// Discards the changes to `file`, and `meanwhile` happens before the end.
+    fn discard_while(app: &mut App, ctx: &egui::Context, file: &Path, meanwhile: impl FnOnce(&mut App)) {
+        use crate::{git::Kind::Modified, tests::{change, finish, half_discarded}};
+        let f = file.to_path_buf();
+        let go_on = half_discarded(app, ctx, vec![change(file, Modified)], move || std::fs::write(f, "committed\n").unwrap(), vec![]);
+        meanwhile(app);
+        finish(app, ctx, go_on);
+    }
+
+    /// The assistant asks to edit these files.
+    fn wants_to_edit(ctx: &egui::Context, app: &mut App, files: &[PathBuf], outdated: bool) -> std::sync::mpsc::Receiver<Option<String>> {
+        let (reply, answer) = std::sync::mpsc::channel();
+        let choice = |id: &str, kind: &str| Choice { id: id.into(), name: id.into(), kind: kind.into() };
+        app.agent_event(ctx, Ev::Ask { title: "Write it".into(), edit: true, files: files.to_vec(), outdated, diff: None, choices: vec![choice("yes", "allow_once"), choice("no", "reject_once")], reply });
+        answer
+    }
+
+    /// Whatever waits about a file is in the way of its discard: a question
+    /// about a file that isn't the conversation's, a change that's only
+    /// proposed, and a question that doesn't say which file. Any answer ends
+    /// that, and so does Stop.
+    #[test]
+    fn a_discard_waits_for_every_answer_about_its_files() {
+        for (what, how) in ["another file", "proposed", "no file named"].into_iter().flat_map(|w| ["no", "stop"].map(|h| (w, h))) {
+            println!("{what}, {how}");
+            let (dir, ctx, mut app, _keep) = asked_about_edited("waits-any", false);
+            let c = dir.join("c.md");
+            std::fs::write(&c, EDITED).unwrap();
+            let about = if what == "proposed" { dir.join("a.md") } else { c.clone() };
+            let mut time = 0.0;
+            assert!(click_discard(&mut app, &ctx, &mut time, &[c.clone()]).0);
+            let answer = match what {
+                "proposed" => {
+                    let _ = send(&ctx, &mut app, write(THEIRS, false));
+                    // Its turn is over, or the connection was lost, but the card is there.
+                    app.agent.busy = false;
+                    None
+                }
+                _ => Some(wants_to_edit(&ctx, &mut app, if what == "another file" { std::slice::from_ref(&c) } else { &[] }, false)),
+            };
+            let (goes, said) = click_discard(&mut app, &ctx, &mut time, &[about.clone()]);
+            assert!(!goes, "{said}");
+            assert!(said.contains(if what == "no file named" { "doesn't say which (conversation “Tidy up”)" } else { "waits for your answer (conversation “Tidy up”)" }), "{said}");
+            let k = app.agent.items.len() - 1;
+            match (how, &answer) {
+                ("stop", _) => app.agent_stop(),
+                (_, Some(answer)) => {
+                    app.agent_ask_decide(k, &Choice { id: "no".into(), name: "Reject".into(), kind: "reject_once".into() });
+                    assert_eq!(answer.recv(), Ok(Some("no".into())));
+                }
+                _ => app.agent_edit_decide(&ctx, k, false),
+            }
+            let (goes, said) = click_discard(&mut app, &ctx, &mut time, &[about]);
+            assert!(goes, "{said}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A conversation that began with a.md is about b.md now. Its connection
+    /// still writes a.md, so that isn't discarded while it works.
+    #[test]
+    fn a_discard_waits_for_the_document_a_connection_began_with() {
+        let (dir, ctx, mut app, _keep) = asked_about_edited("began-with", true);
+        let a = dir.join("a.md");
+        done(&ctx, &mut app);
+        to_b(&ctx, &mut app);
+        app.agent_say(&ctx, "And this one");
+        let _keep = stays_at_work(&mut app);
+        assert!(app.agent.aim.turn == app.draft_id && app.agent.aim.conn.0 == a);
+        let mut time = 0.0;
+        let (goes, said) = click_discard(&mut app, &ctx, &mut time, &[a.clone()]);
+        assert!(!goes && said.contains("can also change “a.md”"), "{said}");
+        // Also if it had begun: nothing gets in, and nothing comes back.
+        discard_while(&mut app, &ctx, &a, |app| {
+            let (_, answer) = send(&ctx, app, write(THEIRS, false));
+            assert_eq!(answer.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected));
+        });
+        let said = &app.agent.items;
+        assert!(said.iter().any(|i| matches!(i, Item::Note(n) if n.contains("“a.md” while its changes were being discarded"))));
+        app.auto_save_now();
+        assert_eq!((a_tab(&app, &dir).text.as_str(), has(&a).as_str()), ("committed\n", "committed\n"));
+        app.agent_stop();
+        assert!(click_discard(&mut app, &ctx, &mut time, &[a]).0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// After Stop nothing goes in any more, whatever was turned on or approved,
+    /// and nobody is asked: not during a discard, and not after it.
+    #[test]
+    fn a_stopped_assistant_changes_nothing_through_markcraft() {
+        for auto in [true, false] {
+            for approved in [true, false] {
+                println!("auto {auto}, approved {approved}");
+                let (dir, ctx, mut app, _keep) = asked_about_edited("stopped", auto);
+                let a = dir.join("a.md");
+                app.agent_stop();
+                let late = |app: &mut App| {
+                    let n = app.agent.items.len();
+                    assert_eq!(send(&ctx, app, write(THEIRS, approved)).0, Some(false));
+                    assert_eq!(wants_to_edit(&ctx, app, &[a.clone()], false).recv(), Ok(None));
+                    assert_eq!(app.agent.items.len(), n, "nothing is asked or said");
+                };
+                late(&mut app);
+                assert_eq!(app.text, EDITED);
+                discard_while(&mut app, &ctx, &a, late);
+                late(&mut app);
+                app.auto_save_now();
+                assert_eq!((app.text.as_str(), has(&a).as_str()), ("committed\n", "committed\n"));
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    /// What an assistant asks about a file during its discard is refused. An
+    /// edit made from what it had before that is never let through unasked.
+    #[test]
+    fn an_edit_from_before_a_discard_isnt_accepted_automatically() {
+        let (dir, ctx, mut app, _keep) = asked_about_edited("outdated", true);
+        let c = dir.join("c.md");
+        let waits = |app: &App| matches!(app.agent.items.last(), Some(Item::Ask(a)) if a.answer.is_none());
+        assert_eq!(wants_to_edit(&ctx, &mut app, &[c.clone()], false).recv(), Ok(Some("yes".into())));
+        discard_while(&mut app, &ctx, &c, |app| {
+            assert_eq!(wants_to_edit(&ctx, app, &[c.clone()], false).recv(), Ok(Some("no".into())));
+            assert_eq!(wants_to_edit(&ctx, app, &[dir.join("d.md")], false).recv(), Ok(Some("yes".into())), "another file");
+            assert!(!waits(app));
+            let _answer = wants_to_edit(&ctx, app, &[], false);
+            assert!(waits(app), "it may be that file");
+        });
+        let _answer = wants_to_edit(&ctx, &mut app, &[c.clone()], true);
+        assert!(waits(&app));
+        // The document of the turn was sent with the message.
+        assert_eq!(wants_to_edit(&ctx, &mut app, &[dir.join("a.md")], true).recv(), Ok(Some("yes".into())));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A program that writes the file by itself can't be kept from it. Then
+    /// it's said, instead of that the changes were discarded.
+    #[test]
+    fn a_file_written_again_during_a_discard_is_named() {
+        for (new, when) in [false, true].into_iter().flat_map(|n| ["before git's last look", "after it", "never"].map(|w| (n, w))) {
+            println!("new {new}, written {when}");
+            let (dir, ctx, mut app, _keep) = asked_about_edited("again", false);
+            let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap().status.success());
+            let a = dir.join("a.md");
+            git(&["init", "-q"]);
+            git(&["config", "core.autocrlf", "false"]);
+            std::fs::write(&a, "committed\n").unwrap();
+            git(&["add", if new { "b.md" } else { "." }]);
+            git(&["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "x"]);
+            std::fs::write(&a, EDITED).unwrap();
+            app.agent_stop();
+            let list = vec![crate::tests::change(&a, if new { crate::git::Kind::New } else { crate::git::Kind::Modified })];
+            let (root, f) = (dir.clone(), a.clone());
+            app.discard_start(&ctx, crate::ToDiscard::new(list), move |list| {
+                // (Not into the person's Trash.)
+                if new { std::fs::remove_file(&f).unwrap() } else { crate::git::discard(&root, list).unwrap() }
+                if when.starts_with("before") {
+                    std::fs::write(&f, THEIRS).unwrap();
+                }
+                Ok(())
+            });
+            app.wait_for_git();
+            if when.starts_with("after") {
+                std::fs::write(&a, THEIRS).unwrap();
+            }
+            while app.discarding() {
+                app.git_poll(&ctx);
+            }
+            let (said, bad) = app.git_ui.status.clone().unwrap();
+            if when == "never" {
+                assert_eq!((said.as_str(), bad), ("Changes discarded.", false));
+                assert_eq!(app.text, if new { EDITED } else { "committed\n" });
+            } else {
+                assert!(bad && !said.contains("Changes discarded"), "{said}");
+                assert!(said.contains(if new { "“a.md” is there again" } else { "“a.md” isn't as it was in the last commit" }), "{said}");
+                assert_eq!((app.text.as_str(), has(&a).as_str()), (THEIRS, THEIRS), "the tab shows what the file has");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// However much is in the way, the title and the buttons stay in the
+    /// smallest window, and Escape is Cancel.
+    #[test]
+    fn the_discard_question_fits_the_smallest_window() {
+        for n in [1, 3, 14] {
+            println!("{n}");
+            let (dir, ctx, mut app, _keep) = asked_about_edited("fits", false);
+            app.agent_stop();
+            app.agent.name = "A conversation with a long name, as they often have".into();
+            let files: Vec<PathBuf> = (0..n).map(|i| dir.join(format!("chapter-{i}-with-a-long-name.md"))).collect();
+            for f in &files {
+                std::fs::write(f, "x\n").unwrap();
+                app.agent.items.push(Item::Edit(Edit { lines: vec![], text: "x\n".into(), state: EditState::Waiting, reply: None, disk_before: Some((f.clone(), "y\n".into())) }));
+            }
+            app.git_ui.confirm_discard = Some(crate::ToDiscard::new(files.iter().map(|f| crate::tests::change(f, crate::git::Kind::Modified)).collect()));
+            let size = Vec2::new(560.0, 380.0);
+            let mut time = 0.0;
+            let mut frame = |app: &mut App, events| {
+                time += 0.1;
+                crate::tests::frame_sized(app, &ctx, size, time, events, false)
+            };
+            for _ in 0..5 {
+                frame(&mut app, vec![]);
+            }
+            let out = frame(&mut app, vec![]);
+            let inside = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            for want in ["Discard Changes?", "Discard", "Cancel"] {
+                let seen = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == want && {
+                    let r = t.galley.rect.translate(t.pos.to_vec2());
+                    inside.contains_rect(r) && s.clip_rect.contains_rect(r)
+                }));
+                assert!(seen, "{want}");
+            }
+            let first = out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text().contains("chapter-0-with-a-long-name.md” waits") => Some((t.pos.y, s.clip_rect)),
+                _ => None,
+            });
+            assert!(first.is_some_and(|(y, clip)| clip.y_range().contains(y + 10.0)), "the first reason is seen: {first:?}");
+            let key = |pressed| egui::Event::Key { key: Key::Escape, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+            frame(&mut app, vec![key(true), key(false)]);
+            assert!(app.git_ui.confirm_discard.is_none() && !app.discarding(), "Escape");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Accept and Reject can both be impossible: the document was edited, and
+    /// its file can't be written. The question says the way out, and it works.
+    #[test]
+    fn a_change_that_cant_be_decided_doesnt_keep_a_file_from_being_discarded() {
+        let (dir, ctx, mut app, _keep) = asked_about_edited("undecidable", false);
+        let a = dir.join("a.md");
+        write_file(&ctx, &mut app, &a, "better\n");
+        done(&ctx, &mut app);
+        app.text.push_str("mine\n");
+        let k = last_change(&app);
+        let mut time = 0.0;
+        assert!(!click_discard(&mut app, &ctx, &mut time, &[a.clone()]).1.contains("delete the conversation"));
+        let mut rights = std::fs::metadata(&a).unwrap().permissions();
+        rights.set_readonly(true);
+        std::fs::set_permissions(&a, rights).unwrap();
+        app.agent_edit_decide(&ctx, k, true);
+        app.agent_edit_decide(&ctx, k, false);
+        assert!(*state(&app, k) == EditState::Waiting);
+        let (goes, said) = click_discard(&mut app, &ctx, &mut time, &[a.clone()]);
+        assert!(!goes && said.contains("If neither works, delete the conversation"), "{said}");
+        assert!(app.agent_delete_session(&ctx));
+        assert!(click_discard(&mut app, &ctx, &mut time, &[a.clone()]).0);
+        #[allow(clippy::permissions_set_readonly_false)]
+        {
+            let mut rights = std::fs::metadata(&a).unwrap().permissions();
+            rights.set_readonly(false); // (or Windows won't delete it)
+            std::fs::set_permissions(&a, rights).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A document closed during a turn keeps its text for when the change is
+    /// decided. If the file is discarded first, that text went with it.
+    #[test]
+    fn a_closed_documents_discarded_text_doesnt_come_back() {
+        let (dir, ctx, mut app, _keep) = asked_about_edited("closed", false);
+        let a = dir.join("a.md");
+        app.close_tab(&ctx, 0);
+        assert_eq!(app.drafts.closed.len(), 1);
+        app.agent_stop();
+        discard_while(&mut app, &ctx, &a, |_| {});
+        write_file(&ctx, &mut app, &a, "late\n");
+        app.closed_come_back(&ctx);
+        assert_eq!((app.docs.len(), app.drafts.closed.len()), (1, 0));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
