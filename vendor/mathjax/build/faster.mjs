@@ -565,7 +565,7 @@ import { defined } from '../Token.js';`],
 
 /** The edits above, plus the loops over arrays that every file has. */
 export const faster = {
-  name: 'faster-in-boa',
+  name: 'faster',
   setup(build) {
     const left = new Set(edits);
     const found = {};

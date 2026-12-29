@@ -119,10 +119,13 @@ New:
   address. oMLX and MTPLX both start at port 8000. To run them together, start
   one on another port and change its address here. If the wrong one answers and
   says what it is, MarkCraft tells you.
-- Equations are drawn about four times as fast, and the first one in a document
-  appears sooner, measured on one Mac. They look the same. Deeply nested ones
-  that used to fail are drawn now, and a message about a mistake in an equation
-  no longer ends in "(unknown at ...)".
+- Equations are drawn about five times as fast, and the first one after you
+  start MarkCraft appears sooner. We measured this with 20 short equations on
+  GitHub's Mac, Windows and Linux computers. They look the same.
+- Equations can be nested much deeper. One that's still too deep, or needs too
+  much memory, shows a message; the others are still drawn, and macros you
+  defined with `\newcommand` or `\def` keep working. A message about a mistake in
+  an equation no longer ends in "(unknown at ...)".
 
 Fixed in Discard:
 - New files now go to the Recycle Bin on Windows and to the Trash on Linux, as
@@ -172,6 +175,9 @@ Known issues:
 - If you go back to 1.2.6 and edit the list of assistants by hand there, a
   conversation can have a different assistant once you return to 1.2.7, so check
   its name before you send.
+- Chemistry reactions with an arrow aren't drawn, as in 1.2.6:
+  `\ce{2H2 + O2 -> 2H2O}` shows an error, and with text over the arrow, as in
+  `\ce{A ->[x] B}`, there's a box in its place. Formulas such as `\ce{H2O}` work.
 - These are still open from 1.2.6, where you'll find the details:
   - On Windows, signing out, restarting or shutting down closes MarkCraft without
     asking and without saving. Your text is offered at the next start, but we've
@@ -532,7 +538,7 @@ You need Rust 1.95 or later (from https://rustup.rs) and, new in 1.2.7, a C
 compiler. If you can already build Rust programs, you probably have one:
 
 - **Mac:** Apple's Command Line Tools (`xcode-select --install`).
-- **Windows:** Visual Studio 2022 (17.5 or later) or its Build Tools, with
+- **Windows:** Visual Studio 2022 version 17.5 or later, or its Build Tools, with
   "Desktop development with C++".
 - **Linux:** gcc or clang (on Ubuntu: `sudo apt install build-essential`).
 
