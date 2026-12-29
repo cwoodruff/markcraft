@@ -3125,6 +3125,7 @@ dependencies = [
  "rfd",
  "serde_json",
  "ureq",
+ "url",
  "winit",
  "winresource",
  "zip",

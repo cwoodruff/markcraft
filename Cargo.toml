@@ -31,6 +31,7 @@ pulldown-cmark = { version = "0.13", default-features = false }
 rfd = "0.18.0"
 serde_json = "1"
 ureq = { version = "2", default-features = false }
+url = "2"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

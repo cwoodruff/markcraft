@@ -1,5 +1,5 @@
 //! The AI agent panel on the right of the window: pick an agent (Claude
-//! Code, GitHub Copilot, Ollama, oMLX), chat about the open document, and
+//! Code, GitHub Copilot, Ollama, oMLX, MTPLX), chat about the open document, and
 //! accept or reject its edits and commands, or let them through on their own
 //! with the two auto-accept settings.
 
@@ -32,6 +32,8 @@ pub struct Panel {
     due: Vec<Due>,
     /// The command / server address being edited in the settings.
     edit_line: Option<(usize, String)>,
+    /// Why the typed server address of an agent can't be used.
+    address_no: Option<(usize, String)>,
     /// Try connecting again then (after starting Ollama).
     retry_at: Option<Instant>,
     /// The session shown (its fields are the ones above) and its name.
@@ -394,6 +396,23 @@ impl Panel {
         self.show(next);
     }
 
+    /// Takes a typed server address for agent `k`. True if it's a new one;
+    /// one that can't be used stays in the box, with the reason.
+    fn set_address(&mut self, k: usize, typed: &str) -> bool {
+        match agent::normalize(typed) {
+            Ok(url) => {
+                (self.edit_line, self.address_no) = (None, None);
+                let new = self.settings.agents[k].url != url;
+                self.settings.agents[k].url = url;
+                new
+            }
+            Err(why) => {
+                self.address_no = Some((k, why));
+                false
+            }
+        }
+    }
+
     /// Names the shown session (an empty name leaves it as it was). A session
     /// the person named keeps its name when the first message is sent.
     ///
@@ -673,6 +692,7 @@ impl Default for Panel {
             watch: None,
             due: Vec::new(),
             edit_line: None,
+            address_no: None,
             retry_at: None,
             name: NEW_SESSION.into(),
             active: 0,
@@ -1980,6 +2000,10 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
             ui.painter().circle_filled(r.center(), 4.0, dot);
             ui.label(RichText::new(&self.agent.status).size(11.5).color(p.muted));
         });
+        if let Some(file) = &self.agent.settings.unreadable {
+            let text = format!("MarkCraft can't read its assistant settings, so it uses the usual ones and doesn't save changes to them. Repair or move this file, then restart MarkCraft: {}", file.display());
+            ui.label(RichText::new(text).size(11.0).color(Color32::from_rgb(0xc2, 0x5b, 0x12)));
+        }
         // Ollama installed but not running: offer to start it.
         let cur = &self.agent.settings.agents[self.agent.settings.selected];
         if cur.kind == Kind::Local && !self.agent.connected && cur.name.to_lowercase().contains("ollama") && self.agent.status.contains("isn't running") {
@@ -2067,22 +2091,42 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
                 if r.changed() {
                     self.agent.edit_line = Some((sel, line.clone()));
                 }
-                if (r.lost_focus() || ui.input(|i| i.key_pressed(Key::Enter))) && line.trim() != current && !line.trim().is_empty() {
-                    let a = &mut self.agent.settings.agents[sel];
-                    match a.kind {
-                        Kind::Acp => {
-                            let mut parts = line.split_whitespace().map(String::from);
-                            a.command = parts.next().unwrap_or_default();
-                            a.args = parts.collect();
-                        }
-                        Kind::Local => a.url = line.trim().to_string(),
+                if r.changed() {
+                    self.agent.address_no = None;
+                }
+                let entered = (r.lost_focus() || ui.input(|i| i.key_pressed(Key::Enter))) && line.trim() != current;
+                if entered && def.kind == Kind::Local {
+                    if self.agent.set_address(sel, &line) {
+                        reconnect = true;
+                        save = true;
                     }
+                } else if entered && !line.trim().is_empty() {
+                    let a = &mut self.agent.settings.agents[sel];
+                    let mut parts = line.split_whitespace().map(String::from);
+                    a.command = parts.next().unwrap_or_default();
+                    a.args = parts.collect();
                     self.agent.edit_line = None;
                     reconnect = true;
                     save = true;
                 }
-                if ui.small_button("Reconnect").clicked() {
-                    reconnect = true;
+                ui.horizontal(|ui| {
+                    if ui.small_button("Reconnect").clicked() {
+                        reconnect = true;
+                    }
+                    if let Some(url) = agent::default_url(&def.name).filter(|_| def.kind == Kind::Local) {
+                        let there = def.url == url && self.agent.edit_line.as_ref().is_none_or(|(k, _)| *k != sel);
+                        if ui.add_enabled(!there, egui::Button::new("Use default").small()).on_hover_text(&url).clicked() && self.agent.set_address(sel, &url) {
+                            reconnect = true;
+                            save = true;
+                        }
+                    }
+                });
+                // (Below the buttons, so they don't move away from a click.)
+                let orange = Color32::from_rgb(0xc2, 0x5b, 0x12);
+                if let Some((_, why)) = self.agent.address_no.as_ref().filter(|(k, _)| *k == sel) {
+                    ui.label(RichText::new(why).size(11.0).color(orange));
+                } else if def.kind == Kind::Local && agent::on_another_computer(&def.url) {
+                    ui.label(RichText::new("This address is on another computer. What you send, your document too, goes there without encryption.").size(11.0).color(orange));
                 }
             });
         }
@@ -3009,6 +3053,26 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&a).unwrap(), "typed again\n");
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn a_typed_address_is_used_only_if_it_can_be() {
+        agent::NO_SAVE.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut p = Panel::default();
+        let url = |p: &Panel| p.settings.agents[4].url.clone();
+        assert!(p.set_address(4, "localhost:8001"));
+        assert_eq!((url(&p).as_str(), &p.edit_line), ("http://localhost:8001/v1", &None));
+        // Refused: the old one stays in use, and what was typed can be corrected.
+        p.edit_line = Some((4, "https://localhost".into()));
+        assert!(!p.set_address(4, "https://localhost"));
+        assert_eq!(url(&p), "http://localhost:8001/v1");
+        assert!(p.edit_line.is_some() && p.address_no.as_ref().is_some_and(|(k, why)| *k == 4 && why.contains("https")));
+        // The same address again changes nothing.
+        assert!(!p.set_address(4, "localhost:8001/"));
+        assert!(p.edit_line.is_none() && p.address_no.is_none());
+        assert!(p.set_address(4, &agent::default_url("MTPLX").unwrap()));
+        assert_eq!(url(&p), "http://localhost:8000/v1");
+        assert_eq!(p.settings.agents[3].url, "http://localhost:8000/v1");
     }
 
     #[test]
