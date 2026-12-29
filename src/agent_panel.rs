@@ -102,13 +102,12 @@ struct Made {
 /// Whether putting in `new` could drop words the person wrote that the agent
 /// hasn't seen. `known` is the text the agent has for certain, `now` the
 /// document's. When the person only added something in one place since, and
-/// it's still in `new` next to the same word, nothing is lost. When unsure, yes.
+/// it's still in `new` at the same place (see [`kept_in_place`]), nothing is
+/// lost. When unsure, yes.
 ///
 /// Known limits:
 /// - MarkCraft can't see an agent read the file on disk. One that was given
 ///   the whole text here and then works from an older file anyway isn't noticed.
-/// - A short word can be mistaken for the same word elsewhere, when the word
-///   next to it is the same too.
 /// - Words added in several places always ask, even when all are kept.
 fn drops_words(known: Option<&str>, now: &str, new: &str) -> bool {
     let (now, new) = (&*plain(now), &*plain(new));
@@ -136,31 +135,114 @@ fn drops_words(known: Option<&str>, now: &str, new: &str) -> bool {
         };
         return lines(known) != lines(now);
     }
-    // In whole words, and with the word before or after.
-    let word_start = |t: &str| t.rfind(char::is_whitespace).map_or(0, |i| i + t[i..].chars().next().map_or(0, char::len_utf8));
-    let word_end = |t: &str| t.find(char::is_whitespace).unwrap_or(t.len());
-    let start = word_start(&now[..from + added.len() - added.trim_start().len()]);
+    let start = from + added.len() - added.trim_start().len();
     let end = from + added.trim_end().len();
-    let end = end + word_end(&now[end..]);
-    let (before, rest) = (now[..start].trim_end(), now[end..].trim_start());
-    // Where a text has these words (not as part of longer ones).
-    let places = |t: &str, words: &str| -> Vec<usize> {
-        let alone = |a: Option<char>, b: Option<char>| !(a.is_some_and(char::is_alphanumeric) && b.is_some_and(char::is_alphanumeric));
-        t.match_indices(words)
-            .map(|(i, _)| i)
-            .filter(|&i| alone(t[..i].chars().next_back(), words.chars().next()) && alone(words.chars().next_back(), t[i + words.len()..].chars().next()))
-            .collect()
+    !kept_in_place(now, start..end, new)
+}
+
+/// More comparisons than this take too long: then [`drops_words`] asks.
+const MOST_COMPARED: usize = 4_000_000;
+
+/// Whether `new` still has the words `added` of `now` where they were: beside
+/// the same word, with both texts lined up word by word. The same words
+/// elsewhere are others, and so are they when `new` fits `now` as well without.
+fn kept_in_place(now: &str, added: std::ops::Range<usize>, new: &str) -> bool {
+    // Words, and each other sign by itself, as numbers that are quick to compare.
+    let mut numbers = HashMap::new();
+    let mut parts = |t| -> (Vec<usize>, Vec<std::ops::Range<usize>>) {
+        words_and_signs(t)
+            .into_iter()
+            .map(|r| {
+                let n = numbers.len();
+                (*numbers.entry(t[r.clone()].to_string()).or_insert(n), r)
+            })
+            .unzip()
     };
-    let kept = |words: &str| places(new, words).len() >= places(now, words).len();
-    let words = &now[start..end];
-    let with_before = if before.is_empty() { places(new.trim_start(), words).first() == Some(&0) } else { kept(&now[word_start(before)..end]) };
-    let with_after = if rest.is_empty() {
-        let t = new.trim_end();
-        places(t, words).last().is_some_and(|i| i + words.len() == t.len())
-    } else {
-        kept(&now[start..now.len() - rest.len() + word_end(rest)])
+    let ((a, at_a), (b, at_b)) = (parts(now), parts(new));
+    // (A letter added counts as its whole word.)
+    let (s, e) = (at_a.partition_point(|r| r.end <= added.start), at_a.partition_point(|r| r.start < added.end));
+    // What both texts begin and end with.
+    let first = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let last = a[first..].iter().rev().zip(b[first..].iter().rev()).take_while(|(x, y)| x == y).count();
+    if e <= first && (s > 0 || e < first) || s >= a.len() - last && (e < a.len() || s > a.len() - last) {
+        return true;
+    }
+    // The rest is lined up, with the added words and their neighbours in it.
+    let (first, last) = (first.min(s.saturating_sub(1)), last.min((a.len() - e).saturating_sub(1)));
+    let (at_a, at_b) = (&at_a[first..a.len() - last], &at_b[first..b.len() - last]);
+    let (a, b) = (&a[first..a.len() - last], &b[first..b.len() - last]);
+    let (s, e, k) = (s - first, e - first, e - s);
+    if a.len().saturating_mul(b.len()) > MOST_COMPARED {
+        return false;
+    }
+    // How many words the first `i` of `a` and the first `j` of `b` have in
+    // common, in order; and the same from `i` and `j` on.
+    let mut row = vec![0; b.len() + 1];
+    let (mut to_neighbour, mut to_added) = (Vec::new(), row.clone());
+    for (i, x) in a.iter().enumerate() {
+        if i + 1 == s {
+            to_neighbour = row.clone();
+        }
+        let mut corner = 0;
+        for (j, y) in b.iter().enumerate() {
+            let up = row[j + 1];
+            row[j + 1] = if x == y { corner + 1 } else { up.max(row[j]) };
+            corner = up;
+        }
+        if i + 1 == s {
+            to_added = row.clone();
+        }
+    }
+    let most = row[b.len()];
+    let mut from_added = vec![0; b.len() + 1];
+    let mut from_neighbour = Vec::new();
+    for i in (e..a.len()).rev() {
+        if i == e {
+            from_neighbour = from_added.clone();
+        }
+        let mut corner = 0;
+        for j in (0..b.len()).rev() {
+            let down = from_added[j];
+            from_added[j] = if a[i] == b[j] { corner + 1 } else { down.max(from_added[j + 1]) };
+            corner = down;
+        }
+    }
+    if (0..=b.len()).any(|j| to_added[j] + from_added[j] == most) {
+        return false;
+    }
+    // Where a text begins or ends there is no word: whole lines there count.
+    let lines = |t: &str| -> Vec<String> { t.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect() };
+    let whole = |t: &str, r: std::ops::Range<usize>| {
+        let blank = |t: &str| t.trim_matches([' ', '\t']).to_string();
+        let (before, after) = (blank(&t[..r.start]), blank(&t[r.end..]));
+        (before.is_empty() || before.ends_with('\n')) && (after.is_empty() || after.starts_with('\n'))
     };
-    !(with_before || with_after)
+    let same_lines = |j: usize| {
+        let (x, y) = (at_a[s].start..at_a[e - 1].end, at_b[j].start..at_b[j + k - 1].end);
+        whole(now, x.clone()) && whole(new, y.clone()) && lines(&now[x]) == lines(&new[y])
+    };
+    (0..(b.len() + 1).saturating_sub(k)).filter(|&j| a[s..e] == b[j..j + k]).any(|j| {
+        let next = j + k;
+        s > 0 && j > 0 && a[s - 1] == b[j - 1] && to_neighbour[j - 1] + 1 + k + from_added[next] == most
+            || e < a.len() && next < b.len() && a[e] == b[next] && to_added[j] + k + 1 + from_neighbour[next + 1] == most
+            || s == 0 && j == 0 && k + from_added[next] == most && same_lines(j)
+            || e == a.len() && next == b.len() && to_added[j] + k == most && same_lines(j)
+    })
+}
+
+/// Where the words of `t` are, and every other sign that isn't a space.
+fn words_and_signs(t: &str) -> Vec<std::ops::Range<usize>> {
+    let mut list: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut in_word = false;
+    for (i, c) in t.char_indices().filter(|(_, c)| !c.is_whitespace()) {
+        let end = i + c.len_utf8();
+        match list.last_mut().filter(|r| in_word && c.is_alphanumeric() && r.end == i) {
+            Some(r) => r.end = end,
+            None => list.push(i..end),
+        }
+        in_word = c.is_alphanumeric();
+    }
+    list
 }
 
 /// Whether `new` looks made from what the agent remembers of an earlier
@@ -3361,6 +3443,14 @@ mod tests {
             ("", "mine\n", "other\n", true),
             ("héé\n", "héé ünd\n", "héé ünd é\n", false),
             ("a\r\n", "a\n", "b\r\n", false),
+            // The same two words, but added elsewhere.
+            ("it is here. it is there\n", "it is not here. it is there\n", "it is here. it is not there\n", true),
+            // The word added is the one next to it once more.
+            ("very good\n", "very very good\n", "very good, very\n", true),
+            // At the end of a sentence that is another now.
+            ("a cat sat\n", "a cat sat down\n", "a cat fell down\n", true),
+            // Still where it was, among other changes.
+            ("it is here. it is there\n", "it is not here. it is there\n", "it is not here. It was not there\n", false),
         ] {
             assert_eq!(drops_words(Some(known), now, new), drops, "{known:?} {now:?} {new:?}");
         }
