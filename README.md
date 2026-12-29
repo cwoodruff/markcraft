@@ -107,54 +107,89 @@ The newest release is always on the
 [Releases page](https://github.com/cwoodruff/markcraft/releases/latest).
 
 ### 1.2.7
-- **Discard** now moves new files to the Recycle Bin on Windows and to the Trash
-  on Linux, as it already did on the Mac. Until now they were deleted for good
-  there. A file that can't go there, for example on a network drive or when the
-  Recycle Bin is turned off, stays where it is, and MarkCraft says so. The
-  question before it now says what happens to renamed files too, and names every
-  open document whose unsaved changes go. What you type after you click Discard
-  is kept: for a new file, in an untitled document. While Discard runs, its
-  files aren't saved, also not by Auto Save, and quitting waits for it up to 10
-  seconds. Discard also works for files you changed after `git mv` or `git add`,
-  treats a file added with `git add -N` as new instead of deleting it, and no
-  longer overwrites a new file that has the old name of one it puts back.
-- **Discard** can't start while the assistant is working on one of the files, or
-  its change there waits for Accept or Reject: the question says which file, and
-  what to do. Reject no longer brings back a file that was discarded. While
-  Discard runs, the assistant can't change its files through MarkCraft. If
-  something else writes one of them meanwhile, MarkCraft says which. Escape now
-  closes the question.
-- After **Stop**, nothing the assistant still sends goes into your document, also
-  with *auto-accept document edits* on.
-- Assistant: **MTPLX** is now in the list, for models on your own computer. It's
-  added once to a list you already have. The **Server address** box (the panel's
-  settings) now takes a short address such as `localhost:8001`, has a **Use
-  default** button, and says why it can't use an address. https addresses don't
-  work yet, nor do servers that require an API key; MarkCraft says so. oMLX and
-  MTPLX both start at port 8000: to run them together, start one of them on
-  another port and change its address here. If the wrong one answers and says
-  what it is, MarkCraft tells you.
-- Assistant: the settings file `agents.json` can be edited by hand, also while
-  MarkCraft runs: your edits are kept, and show after a restart. If MarkCraft
-  can't use the file, it leaves it as it is, and the panel names the file and
-  says what's wrong. A change of yours that can't be saved is said there too. If
-  a conversation's assistant can't be found, nothing is sent until you choose
-  one; that includes conversations from earlier versions.
-- Assistant: a damaged file with your conversations (`agent-sessions.json`) is
-  left as it is too, and the panel says so.
-- Assistant, local models: when a document or a conversation is too long for the
-  model, MarkCraft says so in plain words, with the model's limit if the server
-  gives it. The conversation then goes on: a message that failed or that you
-  stopped still shows, but isn't sent to the model again, so repeat it if it
-  still matters. An answer cut off at the model's limit is marked. Quitting while
-  a question of the assistant waits no longer sends one more request.
-- On the Mac, the question whether MarkCraft may connect to devices in your
-  network now says what it's for: a model server on another computer. If that
-  server can't be reached, MarkCraft names the setting to check.
+**If you use Discard on Windows or Linux, or the assistant with a model on your
+own computer, please update.** Earlier versions could lose text there.
+
+New:
+- **MTPLX** is in the list of assistants, next to Ollama and oMLX, for models on
+  your own computer. If you already have a list, it's added once at the end.
+- You can change the address of a model server more easily: the **Server
+  address** box in the panel's settings takes a short one such as
+  `localhost:8001`, has a **Use default** button, and says why it can't use an
+  address. oMLX and MTPLX both start at port 8000. To run them together, start
+  one on another port and change its address here. If the wrong one answers and
+  says what it is, MarkCraft tells you.
 - Equations are drawn about four times as fast, and the first one in a document
   appears sooner, measured on one Mac. They look the same. Deeply nested ones
-  that used to fail are drawn now. A message about a mistake in an equation no
-  longer ends in "(unknown at ...)".
+  that used to fail are drawn now, and a message about a mistake in an equation
+  no longer ends in "(unknown at ...)".
+
+Fixed in Discard:
+- New files now go to the Recycle Bin on Windows and to the Trash on Linux, as
+  they already did on the Mac. Before, they were deleted for good. A file that
+  can't go there, for example on a network drive, stays where it is, and
+  MarkCraft says so.
+- The question before it says what happens to renamed files, and names every
+  open document whose unsaved changes go. Escape closes it.
+- What you type after you click Discard is kept: for a new file, in an untitled
+  document. Until it's done, its files aren't saved, also not by Auto Save, and
+  quitting waits up to 10 seconds for it.
+- It waits for the assistant. If the assistant is working on one of the files,
+  or its change there waits for Accept or Reject, the question says which file
+  and what to do. While Discard runs, the assistant can't change those files
+  through MarkCraft, and Reject no longer brings a discarded file back. If
+  another program writes to one of them meanwhile, MarkCraft names it.
+- It also works for files you changed after `git mv` or `git add`, no longer
+  deletes a file added with `git add -N` for good, and no longer overwrites a
+  new file that has the old name of one it puts back.
+
+Fixed in the assistant:
+- A change from a local model that arrives cut off or garbled isn't made any
+  more. Before, it could empty your document or delete a passage. The step now
+  shows as failed, and the model can try again.
+- When a document or a conversation is too long for a local model, MarkCraft
+  says so in plain words, with the model's limit if the server gives it. You can
+  then go on in the same conversation; before, every later message failed too. A
+  message that failed or that you stopped still shows, but the model doesn't
+  see it again, so repeat it if it still matters. An answer cut off at the
+  model's limit is marked.
+- After **Stop**, nothing the assistant still sends goes into your document, also
+  with *auto-accept document edits* on. Quitting while it waits for your answer
+  no longer sends one more request to a local model.
+- Settings you edit by hand in `agents.json` are kept, also while MarkCraft runs,
+  and show after a restart. If MarkCraft can't use that file, or the one with
+  your conversations (`agent-sessions.json`), it leaves it as it is, and the
+  panel says so. It also says when it can't save a setting.
+- If a conversation's assistant can't be found, nothing is sent until you choose
+  one, also in conversations from earlier versions.
+- On the Mac, the question whether MarkCraft may connect to devices in your
+  network says what it's for: a model server on another computer. If that server
+  can't be reached, MarkCraft names the setting to check.
+
+Known issues:
+- Servers with an https address, or that require an API key, don't work yet.
+  MarkCraft says so.
+- If you go back to 1.2.6 and edit the list of assistants by hand there, a
+  conversation can have a different assistant once you return to 1.2.7, so check
+  its name before you send.
+- These are still open from 1.2.6, where you'll find the details:
+  - On Windows, signing out, restarting or shutting down closes MarkCraft without
+    asking and without saving. Your text is offered at the next start, but we've
+    never tried this with a real sign-out: save first.
+  - The assistant can still replace something you typed without asking, for
+    example when you use **Save As** while it works. Save before you ask, and
+    wait until it finishes before you type.
+  - After **Save As**, accepting a change to the old file puts it in the new
+    document.
+  - A change another program makes to a file the assistant is working on is taken
+    for the assistant's, and your older text can replace it.
+  - Letters typed in the same instant as a click can be lost, and a click on a
+    tab's × can miss.
+  - On Windows, Git's own window can open for a moment and take what you type.
+- The installers aren't signed. macOS warns you the first time you open each new
+  version, and Windows when you run the installer. [INSTALLERS.md](INSTALLERS.md),
+  section 5, says what to do; on your own Macs, `tools/trust-on-this-mac.sh`
+  stops the warning.
 
 ### 1.2.6
 - Assistant: closing or quitting MarkCraft now says so when the assistant has
@@ -246,9 +281,9 @@ Known issues:
   push, clone, discard changes or switch branches, because Git may ask for a
   password there. Wait until it's gone before you type.
 - (Fixed in 1.2.7.) On Windows and Linux, **Discard** deletes new files for
-  good, although its question says they go to the Trash. Only the Mac moves them there. If Git
-  lists a file as renamed (R), its renamed copy is deleted too, and the old one
-  comes back as it was in the last commit. A file renamed outside Git usually
+  good, although its question says they go to the Trash. Only the Mac moves them
+  there. If Git lists a file as renamed (R), its renamed copy is deleted too, and
+  the old one comes back as it was in the last commit. A file renamed outside Git usually
   shows as one new and one deleted file: discarding only the new one doesn't
   bring the old one back.
 
@@ -493,7 +528,15 @@ Known issues:
 
 ## Build it yourself
 
-You need Rust 1.95 or later (from https://rustup.rs). Then, in this folder:
+You need Rust 1.95 or later (from https://rustup.rs) and, new in 1.2.7, a C
+compiler. If you can already build Rust programs, you probably have one:
+
+- **Mac:** Apple's Command Line Tools (`xcode-select --install`).
+- **Windows:** Visual Studio 2022 (17.5 or later) or its Build Tools, with
+  "Desktop development with C++".
+- **Linux:** gcc or clang (on Ubuntu: `sudo apt install build-essential`).
+
+Then, in this folder:
 
 ```
 cargo run --release
