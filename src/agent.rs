@@ -4,7 +4,7 @@
 //! - **ACP** (Agent Client Protocol): the app starts an agent program (Claude
 //!   Code's ACP adapter, `copilot --acp`) and talks JSON-RPC to it over its
 //!   stdin/stdout. The agent signs itself in; the app never holds a key.
-//! - **Local model servers** (Ollama, oMLX): their OpenAI-style
+//! - **Local model servers** (Ollama, oMLX, MTPLX): their OpenAI-style
 //!   `/chat/completions` endpoint, streamed, with a few tools so the model can
 //!   read and edit the open document.
 //!
@@ -14,8 +14,8 @@
 
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -45,7 +45,7 @@ pub struct AgentDef {
     pub model: String,
 }
 
-/// The four agents the panel starts with.
+/// The five agents the panel starts with.
 pub fn default_agents() -> Vec<AgentDef> {
     let acp = |name: &str, command: &str, args: &[&str]| AgentDef {
         name: name.into(),
@@ -68,7 +68,57 @@ pub fn default_agents() -> Vec<AgentDef> {
         acp("GitHub Copilot", "copilot", &["--acp"]),
         local("Ollama", "http://localhost:11434/v1"),
         local("oMLX", "http://localhost:8000/v1"),
+        local(MTPLX, "http://localhost:8000/v1"),
     ]
+}
+
+const MTPLX: &str = "MTPLX";
+
+/// The address a local server's entry starts with, if it's one of ours.
+pub fn default_url(name: &str) -> Option<String> {
+    default_agents().into_iter().find(|a| a.kind == Kind::Local && a.name.eq_ignore_ascii_case(name)).map(|a| a.url)
+}
+
+/// A typed server address as MarkCraft uses it: with http:// and, if it has no
+/// path, /v1. Otherwise why it can't be used.
+pub fn normalize(typed: &str) -> Result<String, String> {
+    let typed = typed.trim();
+    let unclear = || "This isn't an address MarkCraft can use. Type it like this: http://localhost:8000/v1".to_string();
+    let lower = typed.to_ascii_lowercase();
+    if lower.starts_with("https:") {
+        return Err("MarkCraft can't use https addresses yet. Use one that starts with http://".into());
+    }
+    // (Without "://", `localhost:8001` would be read as a scheme. A port alone
+    // would be read as an IP address.)
+    let full = match typed.contains("://") {
+        true => typed.to_string(),
+        false if typed.is_empty() || lower.starts_with("http:") || typed.bytes().all(|b| b.is_ascii_digit()) => return Err(unclear()),
+        false => format!("http://{typed}"),
+    };
+    let mut url = url::Url::parse(&full).map_err(|_| unclear())?;
+    if url.scheme() != "http" {
+        return Err("MarkCraft can only use addresses that start with http://".into());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("Leave out the user name and password: MarkCraft can't use them in an address.".into());
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("Leave out the part from ? or # on: MarkCraft can't use it in an address.".into());
+    }
+    let path = url.path().trim_end_matches('/').to_string();
+    url.set_path(if path.is_empty() { "/v1" } else { &path });
+    Ok(url.to_string())
+}
+
+/// True when the address is on another computer, as far as it can be told.
+pub fn on_another_computer(address: &str) -> bool {
+    match url::Url::parse(address).ok().as_ref().and_then(url::Url::host) {
+        Some(url::Host::Domain(d)) => d != "localhost" && !d.ends_with(".localhost"),
+        // (0.0.0.0 and :: also reach this computer.)
+        Some(url::Host::Ipv4(ip)) => !ip.is_loopback() && !ip.is_unspecified(),
+        Some(url::Host::Ipv6(ip)) => !ip.is_loopback() && !ip.is_unspecified(),
+        None => false,
+    }
 }
 
 /// What the panel sends along with a message.
@@ -90,11 +140,25 @@ pub struct Settings {
     pub open: bool,
     pub scope: Scope,
     pub width: f32,
+    /// Agents added to a saved list since it was made, so that each is added
+    /// once and stays away if it's taken out.
+    offered: Vec<String>,
+    /// agents.json is there but can't be used: the usual agents are shown
+    /// instead, and it's left as it is.
+    pub unreadable: Option<PathBuf>,
+    /// The names of the file's list when this version first read it: earlier
+    /// versions' conversations know their agent only by its position in that.
+    earlier_order: Vec<String>,
+    /// Why changes aren't saved, for the panel ("" = they are).
+    pub trouble: String,
+    /// The settings as they were last read from the file or written to it:
+    /// only what's different since then is written.
+    saved: Value,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings {
+        let mut s = Settings {
             agents: default_agents(),
             selected: 0,
             auto_edits: false,
@@ -102,7 +166,14 @@ impl Default for Settings {
             open: false,
             scope: Scope::Document,
             width: 380.0,
-        }
+            offered: vec![MTPLX.into()],
+            unreadable: None,
+            earlier_order: Vec::new(),
+            trouble: String::new(),
+            saved: Value::Null,
+        };
+        s.saved = s.json();
+        s
     }
 }
 
@@ -118,10 +189,22 @@ fn settings_path() -> Option<PathBuf> {
 
 impl Settings {
     pub fn load() -> Settings {
+        settings_path().map(|p| Settings::load_from(&p)).unwrap_or_default()
+    }
+
+    fn load_from(path: &Path) -> Settings {
         let mut s = Settings::default();
-        let Some(v) = settings_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        else {
-            return s;
+        let mut v = match read_settings(path) {
+            Ok(Some(v)) => v,
+            Ok(None) => return s,
+            Err(why) => {
+                s.trouble = format!(
+                    "MarkCraft can't use its assistant settings file: {why}. The usual assistants are shown instead, and changes to these settings aren't saved. Repair this file or move it away, then restart MarkCraft: {}",
+                    path.display()
+                );
+                s.unreadable = Some(path.into());
+                return s;
+            }
         };
         let b = |k: &str, d: bool| v.get(k).and_then(Value::as_bool).unwrap_or(d);
         s.auto_edits = b("auto_edits", false);
@@ -137,11 +220,10 @@ impl Settings {
         if let Some(list) = v.get("agents").and_then(Value::as_array) {
             let parsed: Vec<AgentDef> = list
                 .iter()
-                .filter_map(|a| {
+                .map(|a| {
                     let st = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-                    let name = st("name");
-                    (!name.is_empty()).then(|| AgentDef {
-                        name,
+                    AgentDef {
+                        name: st("name"),
                         kind: if st("kind") == "local" { Kind::Local } else { Kind::Acp },
                         command: st("command"),
                         args: a
@@ -151,44 +233,240 @@ impl Settings {
                             .unwrap_or_default(),
                         url: st("url"),
                         model: st("model"),
-                    })
+                    }
                 })
                 .collect();
             if !parsed.is_empty() {
                 s.agents = parsed;
+                // Kept before anyone edits the list by hand: afterwards, a
+                // position could mean another agent.
+                let new_order = v.get(EARLIER_ORDER).is_none();
+                s.earlier_order = match v[EARLIER_ORDER].as_array() {
+                    Some(o) => o.iter().map(|n| n.as_str().unwrap_or("").to_string()).collect(),
+                    None if new_order => s.agents.iter().map(|a| a.name.clone()).collect(),
+                    None => Vec::new(),
+                };
+                if new_order {
+                    v[EARLIER_ORDER] = json!(s.earlier_order);
+                }
+                let offered = v.get("offered").and_then(Value::as_array);
+                s.offered = offered.map(|o| o.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+                let new_offer = !s.offered.iter().any(|o| o == MTPLX);
+                if new_offer {
+                    s.offered.push(MTPLX.into());
+                    // At the end: older conversations know their agent by its position.
+                    let new = default_agents().into_iter().find(|a| a.name == MTPLX);
+                    if let Some(new) = new.filter(|_| !s.agents.iter().any(|a| a.name.to_lowercase().contains("mtplx"))) {
+                        if let Some(list) = v["agents"].as_array_mut() {
+                            list.push(agent_json(&new));
+                        }
+                        s.agents.push(new);
+                    }
+                    v["offered"] = json!(s.offered);
+                }
+                // Only this goes into the file, which is otherwise left as it is.
+                if new_offer || new_order {
+                    if let Err(e) = crate::safe_write::write_if_changed(path, serde_json::to_string_pretty(&v).unwrap_or_default()) {
+                        s.trouble = not_saved(path, &e);
+                    }
+                }
             }
         }
         s.selected = s.selected.min(s.agents.len().saturating_sub(1));
+        s.saved = s.json();
         s
     }
 
-    pub fn save(&self) {
-        let Some(p) = settings_path() else { return };
-        let agents: Vec<Value> = self
-            .agents
-            .iter()
-            .map(|a| {
-                json!({
-                    "name": a.name,
-                    "kind": if a.kind == Kind::Local { "local" } else { "acp" },
-                    "command": a.command, "args": a.args, "url": a.url, "model": a.model,
-                })
-            })
-            .collect();
-        let v = json!({
+    /// The agent a conversation was with, from its saved position and name.
+    /// Otherwise the name it had, if that's known, and the person has to choose:
+    /// a guess could send text meant for this computer to a cloud service.
+    pub fn whose(&self, at: usize, name: Option<&str>) -> Result<usize, Option<String>> {
+        // (An earlier version kept only the position. It may have run before the
+        // list was edited or, after going back to it, since then: only a name
+        // that's there in both lists is certain.)
+        let now = self.agents.get(at).map(|a| a.name.as_str());
+        let name = name.or_else(|| self.earlier_order.get(at).map(String::as_str).filter(|n| now == Some(*n)));
+        let found = match name {
+            Some(n) if self.unreadable.is_none() => match self.agents.get(at) {
+                Some(a) if a.name == n => Some(at),
+                _ => only(self.agents.iter().map(|a| a.name.as_str()), n),
+            },
+            _ => None,
+        };
+        found.ok_or_else(|| name.map(String::from))
+    }
+
+    /// The app picked a model itself. That's no change of the person's to save.
+    pub fn use_model(&mut self, k: usize, model: String) {
+        if let Some(a) = self.saved["agents"].get_mut(k) {
+            a["model"] = json!(model);
+        }
+        self.agents[k].model = model;
+    }
+
+    pub fn save(&mut self) {
+        if let Some(p) = settings_path() {
+            self.save_to(&p);
+        }
+    }
+
+    /// Puts what the person changed here into the file as it is now, which may
+    /// be edited by hand or by another MarkCraft window meanwhile. A file that
+    /// can't be understood is left alone.
+    fn save_to(&mut self, p: &Path) {
+        let now = self.json();
+        let mut missing = None;
+        let file = match read_settings(p) {
+            Ok(None) => {
+                let mut new = now.clone();
+                new[EARLIER_ORDER] = json!(self.earlier_order);
+                new
+            }
+            _ if self.unreadable.is_some() => return,
+            Ok(Some(there)) => {
+                let (new, gone) = with_changes(&there, &self.saved, &now);
+                missing = gone;
+                new
+            }
+            Err(why) => {
+                self.trouble = format!(
+                    "MarkCraft can't save its assistant settings: the file was changed, and {why}. It's left as it is. Repair it or move it away; what you changed here is then saved with your next change. The file: {}",
+                    p.display()
+                );
+                return;
+            }
+        };
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        // (Compared as settings: a file laid out by hand stays as it is.)
+        let same = matches!(read_settings(p), Ok(Some(there)) if there == file);
+        match if same { Ok(()) } else { crate::safe_write::write_if_changed(p, serde_json::to_string_pretty(&file).unwrap_or_default()) } {
+            Ok(()) => {
+                self.saved = now;
+                self.unreadable = None;
+                self.trouble = missing.map_or(String::new(), |name| {
+                    format!("What you changed for {name} isn't saved: the settings file no longer has it under that name. Restart MarkCraft to see the assistants in the file: {}", p.display())
+                });
+            }
+            Err(e) => self.trouble = not_saved(p, &e),
+        }
+    }
+
+    fn json(&self) -> Value {
+        json!({
             "auto_edits": self.auto_edits,
             "auto_commands": self.auto_commands,
             "open": self.open,
             "selected": self.selected,
             "width": self.width,
             "scope": match self.scope { Scope::Selection => "selection", Scope::Section => "section", Scope::Document => "document" },
-            "agents": agents,
-        });
-        if let Some(d) = p.parent() {
-            let _ = std::fs::create_dir_all(d);
-        }
-        let _ = crate::safe_write::write_if_changed(&p, serde_json::to_string_pretty(&v).unwrap_or_default());
+            "agents": self.agents.iter().map(agent_json).collect::<Vec<_>>(),
+            "offered": self.offered,
+        })
     }
+}
+
+/// Where agents.json keeps [`Settings::earlier_order`].
+const EARLIER_ORDER: &str = "earlier_order";
+
+fn not_saved(p: &Path, e: &std::io::Error) -> String {
+    format!("MarkCraft can't save its assistant settings ({e}). The file: {}", p.display())
+}
+
+/// agents.json, if it's there and all of it can be used. Otherwise why not: one
+/// entry left out would move the others up, and be gone with the next save.
+fn read_settings(p: &Path) -> Result<Option<Value>, String> {
+    let Some(v) = read_json(p)? else { return Ok(None) };
+    let list = |k: &str| match v.get(k) {
+        None => Ok(&[][..]),
+        Some(Value::Array(a)) => Ok(&a[..]),
+        Some(_) => Err(format!("\"{k}\" isn't a list in [ ]")),
+    };
+    if let Some(k) = list("agents")?.iter().position(|a| a["name"].as_str().is_none_or(str::is_empty)) {
+        return Err(format!("assistant number {} in its list has no \"name\"", k + 1));
+    }
+    if !list("offered")?.iter().all(Value::is_string) {
+        return Err("\"offered\" has something other than names in it".into());
+    }
+    Ok(Some(v))
+}
+
+/// A settings file's `{ }`, if it's there. Otherwise why it can't be used.
+pub fn read_json(p: &Path) -> Result<Option<Value>, String> {
+    let text = match std::fs::read_to_string(p) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => return Err("it isn't plain text".into()),
+        Err(e) => return Err(format!("it can't be read ({e})")),
+    };
+    let v: Value = serde_json::from_str(&text).map_err(|e| format!("it has a mistake at line {}, column {}", e.line(), e.column()))?;
+    if !v.is_object() {
+        return Err("it isn't a list of settings in { }".into());
+    }
+    Ok(Some(v))
+}
+
+/// Where `name` is in `names`, if it's there once.
+fn only<'a>(names: impl Iterator<Item = &'a str>, name: &str) -> Option<usize> {
+    let mut at = names.enumerate().filter(|(_, n)| *n == name).map(|(k, _)| k);
+    at.next().filter(|_| at.next().is_none())
+}
+
+/// The settings file `there` with what changed from `was` to `now`. The rest of
+/// it stays, also what MarkCraft doesn't know. And the name of a changed agent
+/// that isn't there any more.
+fn with_changes(there: &Value, was: &Value, now: &Value) -> (Value, Option<String>) {
+    fn names(v: &Value) -> Vec<&str> {
+        v["agents"].as_array().map(|l| l.iter().map(|a| a["name"].as_str().unwrap_or("")).collect()).unwrap_or_default()
+    }
+    let mut new = there.clone();
+    for k in ["auto_edits", "auto_commands", "open", "width", "scope", "offered"] {
+        if now[k] != was[k] {
+            new[k] = now[k].clone();
+        }
+    }
+    let mine = names(now);
+    let whole = names(there).is_empty() || (names(was) != mine && names(was) == names(there));
+    if whole && now["agents"] != was["agents"] {
+        new["agents"] = now["agents"].clone();
+        new["offered"] = now["offered"].clone();
+        if names(there).is_empty() {
+            new[EARLIER_ORDER] = json!([]); // no position was one in this list
+        }
+    }
+    // Agents may have been added, moved or taken out in the file: one that's no
+    // longer there (or not clearly the same) doesn't come back.
+    let file = new.clone();
+    let place = |k: usize| match names(&file) == mine {
+        true => Some(k),
+        false => only(mine.iter().copied(), mine[k]).and_then(|_| only(names(&file).into_iter(), mine[k])),
+    };
+    let mut missing = None;
+    for k in 0..mine.len() {
+        for f in ["command", "args", "url", "model"] {
+            if names(was) == mine && now["agents"][k][f] != was["agents"][k][f] {
+                match place(k) {
+                    Some(at) => new["agents"][at][f] = now["agents"][k][f].clone(),
+                    None => missing = Some(mine[k].to_string()),
+                }
+            }
+        }
+    }
+    if now["selected"] != was["selected"] {
+        if let Some(at) = now["selected"].as_u64().map(|k| k as usize).filter(|k| *k < mine.len()).and_then(place) {
+            new["selected"] = json!(at);
+        }
+    }
+    (new, missing)
+}
+
+fn agent_json(a: &AgentDef) -> Value {
+    json!({
+        "name": a.name,
+        "kind": if a.kind == Kind::Local { "local" } else { "acp" },
+        "command": a.command, "args": a.args, "url": a.url, "model": a.model,
+    })
 }
 
 // ------------------------------------------------------------------ events
@@ -741,32 +1019,109 @@ fn http_agent() -> ureq::Agent {
     ureq::AgentBuilder::new().timeout_connect(std::time::Duration::from_secs(3)).build()
 }
 
-/// The models a local server offers.
-pub fn local_models(url: &str) -> Result<Vec<String>, String> {
-    let r = http_agent().get(&format!("{}/models", url.trim_end_matches('/'))).call().map_err(|e| e.to_string())?;
-    let v: Value = serde_json::from_reader(r.into_reader()).map_err(|e| e.to_string())?;
-    Ok(v["data"].as_array().map(|a| a.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect()).unwrap_or_default())
+/// Why a local server gave no list of models.
+enum Trouble {
+    /// Nothing answers there.
+    Down,
+    /// Something answers, but not with a list of models.
+    Odd(String),
+    /// It wants an API key. With the product it says it is, if it does.
+    Key(Option<&'static str>),
+}
+
+/// The models a local server offers, and the product it says it is. (That's a
+/// hint for the person, not proof: any server can say so.)
+fn local_models(url: &str) -> Result<(Vec<String>, Option<&'static str>), Trouble> {
+    let r = match http_agent().get(&format!("{url}/models")).call() {
+        Ok(r) => r,
+        Err(ureq::Error::Status(401 | 403, r)) => {
+            let mtplx = r.header("X-MTPLX-Server").is_some() || r.header("WWW-Authenticate").is_some_and(|h| h.contains("realm=\"mtplx\""));
+            return Err(Trouble::Key(if mtplx { Some(MTPLX) } else { omlx_health(url) }));
+        }
+        Err(ureq::Error::Status(code, _)) => return Err(Trouble::Odd(format!("error {code}"))),
+        Err(_) => return Err(Trouble::Down),
+    };
+    let v: Value = serde_json::from_reader(r.into_reader()).map_err(|_| Trouble::Odd("no list of models".into()))?;
+    let Some(list) = v["data"].as_array() else { return Err(Trouble::Odd("no list of models".into())) };
+    let by = list.iter().find_map(|m| match m["owned_by"].as_str() {
+        Some("mtplx") => Some(MTPLX),
+        Some("omlx") => Some("oMLX"),
+        _ => None,
+    });
+    Ok((list.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect(), by))
+}
+
+/// oMLX's `/health` answers without a key.
+fn omlx_health(url: &str) -> Option<&'static str> {
+    let health = url::Url::parse(url).ok()?.join("/health").ok()?;
+    let r = http_agent().get(health.as_str()).timeout(std::time::Duration::from_secs(3)).call().ok()?;
+    let v: Value = serde_json::from_reader(r.into_reader().take(1 << 20)).ok()?;
+    v.get("engine_pool").map(|_| "oMLX")
+}
+
+/// Says that another product answers than the one `name` stands for.
+fn other_answers(name: &str, url: &str, by: Option<&str>) -> Option<String> {
+    let (name_low, by) = (name.to_lowercase(), by?);
+    let known = ["mtplx", "omlx", "ollama"].iter().any(|k| name_low.contains(k));
+    (known && !name_low.contains(&by.to_lowercase())).then(|| format!("{by} is answering at {url}, not {name}."))
+}
+
+/// Asks a local server for its models and picks one, if `model` isn't there.
+/// Gives what to say when another product answers, or what went wrong.
+fn look_for(name: &str, url: &str, model: &mut String, w: &Waker) -> Result<Option<String>, String> {
+    match local_models(url) {
+        Ok((models, by)) if !models.is_empty() => {
+            if !models.contains(model) {
+                *model = models[0].clone();
+            }
+            let other = other_answers(name, url, by);
+            w.send(Ev::Models(models));
+            w.status(true, connected_note(name, model, &other));
+            Ok(other)
+        }
+        Ok(_) => Err(format!("{name} is running at {url} but has no models. Download one first.")),
+        Err(Trouble::Key(by)) => Err(match other_answers(name, url, by) {
+            Some(other) => format!("{other} It requires an API key, and MarkCraft can't send one yet."),
+            None => format!("{name} at {url} requires an API key, and MarkCraft can't send one yet."),
+        }),
+        Err(Trouble::Odd(what)) => Err(format!("The server at {url} didn't answer as {name} should ({what}). Check the address.")),
+        Err(Trouble::Down) => {
+            let hint = if name.to_lowercase().contains("ollama") { "Start it with the Ollama app or `ollama serve`." } else { "Start its server first." };
+            Err(format!("{name} isn't running at {url}. {hint}"))
+        }
+    }
+}
+
+fn connected_note(name: &str, model: &str, other: &Option<String>) -> String {
+    match other {
+        Some(other) => format!("{other} Connected · {model}"),
+        None => format!("Connected to {name} · {model}"),
+    }
 }
 
 fn local_run(def: AgentDef, rx: Receiver<Cmd>, w: Waker, cancel: Arc<AtomicBool>) {
-    let url = def.url.trim_end_matches('/').to_string();
+    // A saved http:// address is used as it is.
+    let saved = def.url.trim();
+    let url = if saved.to_ascii_lowercase().starts_with("http://") { Ok(saved.trim_end_matches('/').to_string()) } else { normalize(saved) };
+    let url = match url {
+        Ok(url) => url,
+        Err(why) => {
+            let why = format!("Change the server address of {} in the panel's settings. {why}", def.name);
+            w.status(false, why.clone());
+            while let Ok(cmd) = rx.recv() {
+                if let Cmd::Prompt(_) = cmd {
+                    w.send(Ev::Error(why.clone()));
+                }
+            }
+            return;
+        }
+    };
     w.status(false, format!("Looking for {} at {url}…", def.name));
     let mut model = def.model.clone();
-    match local_models(&url) {
-        Ok(models) if !models.is_empty() => {
-            if model.is_empty() || !models.contains(&model) {
-                model = models[0].clone();
-            }
-            w.send(Ev::Models(models));
-            w.status(true, format!("Connected to {} · {model}", def.name));
-        }
-        Ok(_) => {
-            w.status(false, format!("{} is running but has no models. Download one first.", def.name));
-        }
-        Err(_) => {
-            let hint = if def.name.to_lowercase().contains("ollama") { " Start it with the Ollama app or `ollama serve`." } else { " Start its server first." };
-            w.status(false, format!("{} isn't running at {url}.{hint}", def.name));
-        }
+    let mut other = None;
+    match look_for(&def.name, &url, &mut model, &w) {
+        Ok(o) => other = o,
+        Err(why) => w.status(false, why),
     }
     let mut history: Vec<Value> = vec![json!({ "role": "system", "content": LOCAL_SYSTEM })];
     let mut tools_ok = true;
@@ -774,21 +1129,17 @@ fn local_run(def: AgentDef, rx: Receiver<Cmd>, w: Waker, cancel: Arc<AtomicBool>
         match cmd {
             Cmd::Model(m) => {
                 model = m;
-                w.status(true, format!("Connected to {} · {model}", def.name));
+                w.status(true, connected_note(&def.name, &model, &other));
             }
             // (Stop sets `cancel`, which the running turn watches.)
             Cmd::Stop => {}
             Cmd::Prompt(text) => {
                 cancel.store(false, Ordering::Relaxed);
                 if model.is_empty() {
-                    match local_models(&url) {
-                        Ok(m) if !m.is_empty() => {
-                            model = m[0].clone();
-                            w.send(Ev::Models(m));
-                            w.status(true, format!("Connected to {} · {model}", def.name));
-                        }
-                        _ => {
-                            w.send(Ev::Error(format!("{} isn't running at {url}.", def.name)));
+                    match look_for(&def.name, &url, &mut model, &w) {
+                        Ok(o) => other = o,
+                        Err(why) => {
+                            w.send(Ev::Error(why));
                             continue;
                         }
                     }
@@ -815,6 +1166,7 @@ fn local_turn(url: &str, model: &str, history: &mut Vec<Value>, tools_ok: &mut b
         let resp = http_agent().post(&format!("{url}/chat/completions")).set("Content-Type", "application/json").send_string(&body.to_string());
         let resp = match resp {
             Ok(r) => r,
+            Err(ureq::Error::Status(401 | 403, _)) => return Err(format!("The server at {url} requires an API key, and MarkCraft can't send one yet.")),
             Err(ureq::Error::Status(_, r)) => {
                 let msg = r.into_string().unwrap_or_default();
                 if *tools_ok && msg.to_lowercase().contains("tool") {
@@ -823,9 +1175,9 @@ fn local_turn(url: &str, model: &str, history: &mut Vec<Value>, tools_ok: &mut b
                     w.send(Ev::Thought("This model can't use tools, so it can answer but can't edit the document.\n".into()));
                     continue;
                 }
-                return Err(format!("The model refused: {}", short(&msg)));
+                return Err(format!("The model at {url} refused: {}", short(&msg)));
             }
-            Err(e) => return Err(format!("Couldn't reach the model: {e}")),
+            Err(e) => return Err(format!("Couldn't reach the model at {url}: {}", e.kind())),
         };
         let mut content = String::new();
         let mut think = ThinkSplit::default();
@@ -1163,12 +1515,365 @@ mod tests {
     }
 
     #[test]
-    fn settings_start_with_the_four_agents_and_both_switches_off() {
+    fn settings_start_with_the_five_agents_and_both_switches_off() {
         let s = Settings::default();
         let names: Vec<&str> = s.agents.iter().map(|a| a.name.as_str()).collect();
-        assert_eq!(names, ["Claude Code", "GitHub Copilot", "Ollama", "oMLX"]);
+        assert_eq!(names, ["Claude Code", "GitHub Copilot", "Ollama", "oMLX", "MTPLX"]);
         assert!(!s.auto_edits && !s.auto_commands);
         assert_eq!(s.agents[1].args, ["--acp"]);
+        assert_eq!(s.agents[4].url, "http://localhost:8000/v1");
+    }
+
+    /// An agents.json in a folder of its own.
+    fn settings_file(name: &str, text: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("markcraft-agents-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("agents.json"), text).unwrap();
+        dir.join("agents.json")
+    }
+
+    fn names(s: &Settings) -> Vec<&str> {
+        s.agents.iter().map(|a| a.name.as_str()).collect()
+    }
+
+    #[test]
+    fn mtplx_is_added_once_at_the_end_of_a_saved_list() {
+        let old = json!({ "selected": 2, "auto_edits": true, "agents": [
+            { "name": "Mine", "kind": "local", "url": "http://10.0.0.5:9/v1", "model": "m", "note": "kept" },
+            { "name": "Claude Code", "kind": "acp", "command": "npx", "args": ["-y", "x"] },
+            { "name": "oMLX", "kind": "local", "url": "http://localhost:8010/v1", "model": "" },
+        ] });
+        let p = settings_file("once", &old.to_string());
+        let s = Settings::load_from(&p);
+        assert_eq!(names(&s), ["Mine", "Claude Code", "oMLX", "MTPLX"]);
+        assert_eq!((s.selected, s.auto_edits, s.agents[2].url.as_str()), (2, true, "http://localhost:8010/v1"));
+        // It's in the file at once, and nothing else there changed.
+        let mut file: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(file["agents"].as_array_mut().unwrap().pop().unwrap()["name"], "MTPLX");
+        assert_eq!(file.as_object_mut().unwrap().remove("offered"), Some(json!(["MTPLX"])));
+        assert_eq!(file.as_object_mut().unwrap().remove("earlier_order"), Some(json!(["Mine", "Claude Code", "oMLX"])));
+        assert_eq!(file, old);
+        assert_eq!(names(&Settings::load_from(&p)), ["Mine", "Claude Code", "oMLX", "MTPLX"]);
+
+        // Taken out, it stays out, also after MarkCraft saves its settings.
+        let mut s = Settings::load_from(&p);
+        s.agents.pop();
+        s.save_to(&p);
+        let mut s = Settings::load_from(&p);
+        s.save_to(&p);
+        assert_eq!(names(&Settings::load_from(&p)), ["Mine", "Claude Code", "oMLX"]);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn an_mtplx_of_the_persons_own_is_enough() {
+        let p = settings_file("own", r#"{"agents":[{"name":"My mtplx box","kind":"local","url":"http://10.0.0.5:8000/v1"}]}"#);
+        assert_eq!(names(&Settings::load_from(&p)), ["My mtplx box"]);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn a_damaged_settings_file_is_left_alone() {
+        for text in ["{\"agents\": [", "", "[]", "{\"agents\": {}}", "{\"agents\": [{\"nme\": \"x\"}]}"] {
+            let p = settings_file("damaged", text);
+            let mut s = Settings::load_from(&p);
+            assert_eq!(s.unreadable.as_deref(), Some(&*p), "{text}");
+            assert_eq!(s.agents, default_agents());
+            s.save_to(&p);
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), text);
+            // Once it's out of the way, settings are saved again.
+            std::fs::remove_file(&p).unwrap();
+            s.save_to(&p);
+            assert!(Settings::load_from(&p).unreadable.is_none());
+        }
+        let p = settings_file("damaged", "");
+        std::fs::write(&p, b"\xff\xfe").unwrap();
+        Settings::load_from(&p).save_to(&p);
+        assert_eq!(std::fs::read(&p).unwrap(), b"\xff\xfe");
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn one_entry_that_cant_be_used_leaves_the_whole_file_alone() {
+        let text = r#"{"agents":[{"name":"Claude Code","kind":"acp","command":"npx"},{"nme":"My box","kind":"local","url":"http://10.0.0.5:9/v1"},{"name":"oMLX","kind":"local"}]}"#;
+        for (text, why) in [(text, "number 2"), (r#"{"offered":"MTPLX","agents":[{"name":"oMLX"}]}"#, "offered")] {
+            let p = settings_file("one-bad", text);
+            let mut s = Settings::load_from(&p);
+            s.open = true;
+            s.save_to(&p);
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), text);
+            assert_eq!(s.agents, default_agents());
+            // It says which file, what's wrong with it and what to do.
+            for say in [&*p.to_string_lossy(), why, "Repair"] {
+                assert!(s.trouble.contains(say), "{say}: {}", s.trouble);
+            }
+            let _ = std::fs::remove_dir_all(p.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn a_settings_file_damaged_while_markcraft_runs_is_left_alone() {
+        let p = settings_file("damaged-later", &json!({ "agents": [{ "name": "My box", "kind": "local", "url": "http://10.0.0.5:9/v1" }] }).to_string());
+        let good = std::fs::read_to_string(&p).unwrap();
+        for bad in ["{\"agents\": [{\"name\": \"My box\"", "", "{\"agents\": [{\"name\": \"My box\"}, {\"nme\": \"Other\"}]}"] {
+            std::fs::write(&p, &good).unwrap();
+            let mut s = Settings::load_from(&p);
+            std::fs::write(&p, bad).unwrap();
+            s.auto_edits = true;
+            s.save_to(&p);
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), bad);
+            assert!(s.trouble.contains(&*p.to_string_lossy()) && s.trouble.contains("Repair"), "{}", s.trouble);
+            // Repaired, it gets the change that waited with the next one.
+            std::fs::write(&p, &good).unwrap();
+            s.open = true;
+            s.save_to(&p);
+            assert_eq!(s.trouble, "");
+            let s = Settings::load_from(&p);
+            assert!(s.auto_edits && s.open && s.agents[0].name == "My box");
+        }
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn an_edit_by_hand_while_markcraft_runs_is_kept() {
+        let p = settings_file("by-hand", "");
+        std::fs::remove_file(&p).unwrap();
+        let mut s = Settings::load_from(&p);
+        s.save_to(&p);
+        // MTPLX and Claude Code are taken out, one is added, and notes are made.
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        let list = v["agents"].as_array_mut().unwrap();
+        list.pop();
+        list.remove(0);
+        list.insert(0, json!({ "name": "My box", "kind": "local", "url": "http://10.0.0.5:9/v1", "note": "mine" }));
+        v["note"] = json!("also mine");
+        let by_hand = v.to_string();
+        std::fs::write(&p, &by_hand).unwrap();
+        // With nothing changed here, the file isn't written at all.
+        s.save_to(&p);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), by_hand);
+        // What's changed here goes to the same assistant, wherever it is now.
+        s.open = true;
+        s.selected = 3;
+        s.agents[3].url = "http://localhost:8010/v1".into();
+        s.agents[4].url = "http://localhost:8011/v1".into(); // MTPLX: it stays out
+        s.save_to(&p);
+        v["open"] = json!(true);
+        v["selected"] = json!(3);
+        v["agents"][3]["url"] = json!("http://localhost:8010/v1");
+        assert_eq!(v["agents"][3]["name"], "oMLX");
+        assert_eq!(serde_json::from_str::<Value>(&std::fs::read_to_string(&p).unwrap()).unwrap(), v);
+        assert_eq!(names(&Settings::load_from(&p)), ["My box", "GitHub Copilot", "Ollama", "oMLX"]);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn two_windows_keep_each_others_settings() {
+        let p = settings_file("two-windows", "");
+        std::fs::remove_file(&p).unwrap();
+        let (mut a, mut b) = (Settings::load_from(&p), Settings::load_from(&p));
+        a.width = 500.0;
+        a.agents[2].url = "http://localhost:1/v1".into();
+        a.save_to(&p);
+        b.auto_edits = true;
+        b.agents[2].model = "q".into();
+        b.agents[3].url = "http://localhost:2/v1".into();
+        b.save_to(&p);
+        a.open = true;
+        a.save_to(&p);
+        b.scope = Scope::Section;
+        b.save_to(&p);
+        // Neither is held up, and both changes are there.
+        assert_eq!((&*a.trouble, &*b.trouble), ("", ""));
+        let s = Settings::load_from(&p);
+        assert!((s.width, s.auto_edits, s.open, s.scope) == (500.0, true, true, Scope::Section));
+        assert_eq!((&*s.agents[2].url, &*s.agents[2].model, &*s.agents[3].url), ("http://localhost:1/v1", "q", "http://localhost:2/v1"));
+        // Of the same setting, the last change counts.
+        a.width = 400.0;
+        a.save_to(&p);
+        b.width = 450.0;
+        b.save_to(&p);
+        assert_eq!(Settings::load_from(&p).width, 450.0);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn a_change_that_isnt_stored_is_said() {
+        let p = settings_file("not-stored", r#"{"agents":[{"name":"My box","kind":"local","url":"http://10.0.0.5:9/v1"},{"name":"oMLX","kind":"local"}]}"#);
+        let mut s = Settings::load_from(&p);
+        crate::lock_file(&p, true);
+        s.auto_edits = true;
+        s.save_to(&p);
+        let said = s.trouble.clone();
+        crate::lock_file(&p, false);
+        assert!(said.contains("can't save") && said.contains(&*p.to_string_lossy()), "{said}");
+        s.save_to(&p);
+        assert_eq!(s.trouble, "");
+        assert!(Settings::load_from(&p).auto_edits);
+        // Renamed by hand meanwhile.
+        let by_hand = std::fs::read_to_string(&p).unwrap().replace("My box", "My other box");
+        std::fs::write(&p, &by_hand).unwrap();
+        s.agents[0].url = "http://10.0.0.6:9/v1".into();
+        s.save_to(&p);
+        assert!(s.trouble.contains("My box") && s.trouble.contains("Restart"), "{}", s.trouble);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), by_hand);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn a_model_the_app_picked_doesnt_replace_one_set_by_hand() {
+        let p = settings_file("picked", r#"{"agents":[{"name":"MTPLX","kind":"local","model":""}]}"#);
+        let mut s = Settings::load_from(&p);
+        s.use_model(0, "first".into());
+        std::fs::write(&p, r#"{"agents":[{"name":"MTPLX","kind":"local","model":"mine"}]}"#).unwrap();
+        s.open = true;
+        s.save_to(&p);
+        assert_eq!(Settings::load_from(&p).agents[0].model, "mine");
+        // One the person picks is saved.
+        s.agents[0].model = "second".into();
+        s.save_to(&p);
+        assert_eq!(Settings::load_from(&p).agents[0].model, "second");
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn typed_addresses_are_completed_or_refused() {
+        for (typed, want) in [
+            ("localhost:8001", "http://localhost:8001/v1"),
+            (" http://localhost:8001/ ", "http://localhost:8001/v1"),
+            ("HTTP://LocalHost:8001/v1//", "http://localhost:8001/v1"),
+            ("localhost:8001/api/v2/", "http://localhost:8001/api/v2"),
+            ("192.168.1.20:8000", "http://192.168.1.20:8000/v1"),
+            ("studio.local", "http://studio.local/v1"),
+            ("[::1]:8000", "http://[::1]:8000/v1"),
+            ("http://[fe80::1]:8000/v1", "http://[fe80::1]:8000/v1"),
+        ] {
+            assert_eq!(normalize(typed).as_deref(), Ok(want), "{typed}");
+        }
+        for (typed, why) in [
+            ("https://localhost:8000/v1", "https"),
+            ("HTTPS://example.com", "https"),
+            ("https:localhost", "https"),
+            ("ftp://localhost/v1", "http://"),
+            ("file:///v1", "http://"),
+            ("http://me:secret@localhost:8000/v1", "password"),
+            ("me@localhost:8000", "password"),
+            ("localhost:8000/v1?key=secret", "?"),
+            ("localhost:8000/v1#top", "#"),
+            ("", "Type it"),
+            ("8001", "Type it"),
+            ("http:/localhost", "Type it"),
+            ("http://", "Type it"),
+            ("::1", "Type it"),
+            ("localhost:99999", "Type it"),
+            ("local host:8000", "Type it"),
+        ] {
+            let e = normalize(typed).expect_err(typed);
+            assert!(e.contains(why) && !e.contains("secret"), "{typed}: {e}");
+        }
+        for (address, other) in [
+            ("http://localhost:1/v1", false),
+            ("http://127.0.0.2/v1", false),
+            ("http://[::1]:8000/v1", false),
+            ("http://192.168.1.20/v1", true),
+            ("http://localhost.example.com/v1", true),
+        ] {
+            assert_eq!(on_another_computer(address), other, "{address}");
+        }
+    }
+
+    /// A server on this computer that answers each path with a status line and
+    /// the rest of the reply, 404 otherwise. Gives its address.
+    fn server(replies: &'static [(&'static str, &'static str, &'static str, &'static str)]) -> String {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let mut s = s.unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut lines = r.by_ref().lines().map_while(Result::ok);
+                let first = lines.next().unwrap_or_default();
+                // (All of the request is read, or closing would cut the reply off.)
+                let head: Vec<String> = lines.by_ref().take_while(|l| !l.is_empty()).collect();
+                let len = head.iter().find_map(|l| l.to_lowercase().strip_prefix("content-length:").map(|n| n.trim().parse::<usize>().unwrap()));
+                let _ = r.read_exact(&mut vec![0; len.unwrap_or(0)]);
+                let path = first.split(' ').nth(1).unwrap_or("");
+                let (_, status, headers, body) = replies.iter().find(|r| r.0 == path).copied().unwrap_or(("", "404 Not Found", "", ""));
+                let _ = write!(s, "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        url
+    }
+
+    /// What the panel says after connecting to `url` as `name`.
+    fn said(name: &str, url: &str) -> (bool, String) {
+        let def = AgentDef { name: name.into(), url: url.into(), ..default_agents().pop().unwrap() };
+        let conn = connect(&def, PathBuf::new(), DocInfo { path: PathBuf::new() }, Default::default());
+        loop {
+            match conn.rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap() {
+                Ev::Status { note, .. } if note.starts_with("Looking") => assert!(note.contains(url), "{note}"),
+                Ev::Status { connected, note } => return (connected, note),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn the_product_that_answers_is_named_only_if_it_says_so() {
+        let mtplx = server(&[("/v1/models", "200 OK", "", r#"{"data":[{"id":"q","owned_by":"mtplx"}]}"#)]);
+        let omlx = server(&[("/v1/models", "200 OK", "", r#"{"data":[{"id":"q","owned_by":"omlx"}]}"#)]);
+        let plain = server(&[("/v1/models", "200 OK", "", r#"{"data":[{"id":"q","owned_by":"library"}]}"#)]);
+        assert_eq!(said("MTPLX", &mtplx), (true, "Connected to MTPLX · q".into()));
+        assert_eq!(said("oMLX", &omlx), (true, "Connected to oMLX · q".into()));
+        assert_eq!(said("MTPLX", &omlx), (true, format!("oMLX is answering at {omlx}, not MTPLX. Connected · q")));
+        assert_eq!(said("oMLX", &mtplx), (true, format!("MTPLX is answering at {mtplx}, not oMLX. Connected · q")));
+        for name in ["MTPLX", "oMLX", "Ollama"] {
+            assert_eq!(said(name, &plain), (true, format!("Connected to {name} · q")));
+        }
+        // A server of the person's own naming can be any product.
+        assert_eq!(said("Mine", &omlx), (true, "Connected to Mine · q".into()));
+    }
+
+    #[test]
+    fn a_server_that_wants_a_key_is_said_plainly() {
+        const NO: &str = "401 Unauthorized";
+        let header = server(&[("/v1/models", NO, "X-MTPLX-Server: 1\r\n", "SECRET")]);
+        let realm = server(&[("/v1/models", NO, "WWW-Authenticate: Bearer realm=\"mtplx\"\r\n", "SECRET")]);
+        let omlx = server(&[("/v1/models", NO, "", "SECRET"), ("/health", "200 OK", "", r#"{"engine_pool":{}}"#)]);
+        let plain = server(&[("/v1/models", "403 Forbidden", "", "SECRET"), ("/health", "200 OK", "", r#"{"status":"ok"}"#)]);
+        let key = "requires an API key, and MarkCraft can't send one yet.";
+        for url in [&header, &realm] {
+            assert_eq!(said("MTPLX", url), (false, format!("MTPLX at {url} {key}")));
+            assert_eq!(said("oMLX", url), (false, format!("MTPLX is answering at {url}, not oMLX. It {key}")));
+        }
+        assert_eq!(said("MTPLX", &omlx), (false, format!("oMLX is answering at {omlx}, not MTPLX. It {key}")));
+        assert_eq!(said("oMLX", &omlx), (false, format!("oMLX at {omlx} {key}")));
+        assert_eq!(said("MTPLX", &plain), (false, format!("MTPLX at {plain} {key}")));
+    }
+
+    #[test]
+    fn errors_name_the_address_that_was_tried() {
+        let none = server(&[("/v1/models", "200 OK", "", r#"{"data":[]}"#)]);
+        let page = server(&[("/v1/models", "200 OK", "", "<html>")]);
+        let missing = server(&[]);
+        // (Nothing listens there once the listener is gone.)
+        let down = format!("http://{}/v1", std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap());
+        for (url, what) in [(&none, "has no models"), (&page, "no list of models"), (&missing, "error 404"), (&down, "isn't running")] {
+            let (connected, note) = said("MTPLX", url);
+            assert!(!connected && note.contains(url.as_str()) && note.contains(what), "{note}");
+        }
+        for url in [&missing, &down] {
+            let (tx, _rx) = mpsc::channel();
+            let e = local_turn(url, "q", &mut Vec::new(), &mut false, &Waker { tx, ctx: Default::default() }, &AtomicBool::new(false)).unwrap_err();
+            assert!(e.contains(url.as_str()), "{e}");
+        }
+        // A saved address MarkCraft can't use says why.
+        let def = AgentDef { url: "https://localhost:8000/v1".into(), ..default_agents().pop().unwrap() };
+        let conn = connect(&def, PathBuf::new(), DocInfo { path: PathBuf::new() }, Default::default());
+        assert!(matches!(conn.rx.recv().unwrap(), Ev::Status { connected: false, note } if note.contains("https")));
+        conn.tx.send(Cmd::Prompt("x".into())).unwrap();
+        assert!(matches!(conn.rx.recv().unwrap(), Ev::Error(e) if e.contains("https")));
     }
 }
 

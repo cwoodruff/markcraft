@@ -12,8 +12,8 @@ It's built for real documents: a sidebar shows a whole folder of articles with
 previews, tables wrap neatly however wide they are, Mermaid diagrams (C4
 included) draw right in the page, and you can export to PDF, Word and HTML or
 print. An optional AI assistant sits beside your document and works with the
-agents you already use (Claude Code, GitHub Copilot, and local models in Ollama
-or oMLX). Unless you turn on automatic edits, each change waits for your Accept
+agents you already use (Claude Code, GitHub Copilot, and local models in Ollama,
+oMLX or MTPLX). Unless you turn on automatic edits, each change waits for your Accept
 or Reject.
 
 MarkCraft is written in Rust with [eframe/egui](https://github.com/emilk/egui).
@@ -93,8 +93,8 @@ including the "Open Anyway" step macOS asks for with each new version.
   text. File ▸ Print uses the system print dialog on the Mac; on Windows and
   Linux it opens the pages in your PDF viewer, to print from there.
 - **AI assistant (optional).** A panel on the right (⌘J) for Claude Code and
-  GitHub Copilot (through the Agent Client Protocol) and local models in Ollama
-  and oMLX. Send it your selection, the current section or the whole document.
+  GitHub Copilot (through the Agent Client Protocol) and local models in Ollama,
+  oMLX and MTPLX. Send it your selection, the current section or the whole document.
   Two switches decide how much it can do alone, both off at first:
   *auto-accept document edits* (otherwise each change is a before-and-after card
   with Accept and Reject) and *auto-accept commands*. If a change is already in
@@ -118,6 +118,22 @@ The newest release is always on the
   seconds. Discard also works for files you changed after `git mv` or `git add`,
   treats a file added with `git add -N` as new instead of deleting it, and no
   longer overwrites a new file that has the old name of one it puts back.
+- Assistant: **MTPLX** is now in the list, for models on your own computer. It's
+  added once to a list you already have. The **Server address** box (the panel's
+  settings) now takes a short address such as `localhost:8001`, has a **Use
+  default** button, and says why it can't use an address. https addresses don't
+  work yet, nor do servers that require an API key; MarkCraft says so. oMLX and
+  MTPLX both start at port 8000: to run them together, start one of them on
+  another port and change its address here. If the wrong one answers and says
+  what it is, MarkCraft tells you.
+- Assistant: the settings file `agents.json` can be edited by hand, also while
+  MarkCraft runs: your edits are kept, and show after a restart. If MarkCraft
+  can't use the file, it leaves it as it is, and the panel names the file and
+  says what's wrong. A change of yours that can't be saved is said there too. If
+  a conversation's assistant can't be found, nothing is sent until you choose
+  one; that includes conversations from earlier versions.
+- Assistant: a damaged file with your conversations (`agent-sessions.json`) is
+  left as it is too, and the panel says so.
 
 ### 1.2.6
 - Assistant: closing or quitting MarkCraft now says so when the assistant has
@@ -470,8 +486,11 @@ On Linux, first install the packages listed under "System libraries" in
 
 The assistant is optional and uses the agents you install yourself: Claude Code
 through `npx @agentclientprotocol/claude-agent-acp`, GitHub Copilot through
-`copilot --acp`, or a local [Ollama](https://ollama.com) or oMLX server. Each
-signs itself in; MarkCraft never sees a key.
+`copilot --acp`, or a local [Ollama](https://ollama.com), oMLX or MTPLX server. The first two
+sign themselves in; MarkCraft never sees a key, and can't use a local server that
+requires one. oMLX and MTPLX both use port 8000 at first, so running both at once
+means starting one on another port and changing its Server address in the panel's
+settings.
 
 ## What's where
 
@@ -481,7 +500,7 @@ signs itself in; MarkCraft never sees a key.
 | `src/live.rs` | The formatted (live) view: Markdown styling that stays editable |
 | `src/highlight.rs` | Syntax colours for code blocks (127+ languages) |
 | `src/diagram.rs` | Mermaid diagrams (C4 too), drawn with the merman library |
-| `src/agent.rs`, `src/agent_panel.rs` | The AI assistant panel: Claude Code and Copilot over ACP, Ollama and oMLX over their local servers |
+| `src/agent.rs`, `src/agent_panel.rs` | The AI assistant panel: Claude Code and Copilot over ACP, Ollama, oMLX and MTPLX over their local servers |
 | `src/trash.rs` | Moves a file to the Trash or the Recycle Bin, or says why it can't |
 | `src/git.rs` | Git: branch, changed files, a file's history and older versions, commit, pull, push, discard, branches, init and clone |
 | `src/print.rs` | File ▸ Print: the system print dialog on the Mac, the PDF viewer on Windows and Linux |
