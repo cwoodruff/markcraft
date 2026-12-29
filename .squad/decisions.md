@@ -4,7 +4,7 @@
 
 ### 2026-12-28: Lasting rules (summary)
 
-The entries below give the detail and the reasons. **Look here first:** "1.2.6: what is final and what isn't", "1.2.7 list, in order" and "1.2.6 retrospective: action items", all dated 2026-12-29.
+The entries below give the detail and the reasons. **Look here first:** "User decision: 1.2.7: scope, and approval to merge and publish when ready", the other 1.2.7 entries after it, "1.2.8 list", "1.2.7 list, in order" and "1.2.6 retrospective: action items", all dated 2026-12-29.
 
 - Documents, recovery drafts, settings and (since 1.2.6) exports are saved through `src/safe_write.rs`, never with a bare `std::fs::write`.
 - A save never drops or widens a file's access rules. If they can't be kept exactly, the file is written in place.
@@ -108,13 +108,15 @@ The assistant can still drop words without asking in two cases, both in the rele
 
 **By:** Inara; revised by Kaylee. **Final verdict (Mal):** APPROVE for 1.2.4.
 
+**Update 2026-12-29:** since 1.2.7 the engine is QuickJS (`rquickjs`), not Boa; see "1.2.7: MathJax runs in QuickJS instead of Boa". The points below are corrected for that.
+
 #### Rule
 
-- MathJax's npm sources stay unmodified. `build.mjs` applies the edits in `vendor/mathjax/build/faster.mjs` while bundling, replacing JavaScript that is slow in Boa with equivalent plain code.
+- MathJax's npm sources stay unmodified. `build.mjs` applies the edits in `vendor/mathjax/build/faster.mjs` while bundling, replacing JavaScript that is slow in QuickJS with equivalent plain code. The edits were chosen for Boa, the engine until 1.2.6. A few more edits tell `src/math.rs` what an equation defines.
 - Never hand-edit `mathjax.js.gz`. Change `faster.mjs` and rebuild.
 - The build stops when a listed edit or a general rewrite doesn't match the expected number of times, or when a constructor could take more than three arguments.
 - `math::tests::faster_mathjax_draws_the_same` holds hashes of SVG drawn by the unedited bundle. A new MathJax version may change them; `faster.mjs` may not.
-- `src/math.rs` gives Boa's collector about 4 MB more headroom at start, for about 10 MB more peak memory.
+- Until 1.2.6, `src/math.rs` gave Boa's collector about 4 MB more headroom at start. That no longer applies.
 - When MathJax is upgraded, check that no base class has moved outside the rewritten files and `core/Tree/`; the argument check wouldn't see it.
 
 #### Rejected and fixed
@@ -354,6 +356,8 @@ The assistant can still drop words without asking in two cases, both in the rele
 
 #### Still open
 
+**Update 2026-12-29:** both points are closed; see "1.2.6: merged and published".
+
 - The pull request's three-system tests must pass on its final commit.
 - Merging, tagging and publishing 1.2.6. These are the user's decision.
 
@@ -587,6 +591,8 @@ Accepted differences: sent messages instead of a real sign-out; results 5 and 7 
 
 **By:** Mal, with the coordinator's changes of 2026-12-29: F moved up to second because it can lose text, the put-back key list item removed because 939f9f0 already does it, and items 14, 16, 17 and 18 added. Replaces the open lists in the session handoff. Items 1 to 12 are the proposed core. The user wants small scope, so "Carried over" needs his choice before it's started.
 
+**Update 2026-12-29:** the order is replaced by "User decision: 1.2.7: scope, and approval to merge and publish when ready". Discard and MTPLX come first and the rest of this list moves behind them. MTPLX is no longer "Carried over". For item 12, see "1.2.7: the timing test blocks on all three systems".
+
 #### Fixes
 
 1. Letters that arrive in the same frame as the first click into the editor are dropped.
@@ -632,6 +638,112 @@ Not re-checked; confirm that each is still open.
 #### Stays a stated limit, not on the list
 
 Line endings with a dialog open at sign-out; a very crowded sign-out (more than 5+5 frames); letters typed with a mouse button held; another program's change during a turn counting as the assistant's; later letters misplaced in the draft behind a queued arrow, shortcut or click.
+
+### 2026-12-29: 1.2.6: merged and published
+
+**By:** squad (coordinator), at the user's request.
+
+- User's words, 2026-12-29: "merge and publish 1.2.6". PR #14 was merged as 9297362 (same content as the tested 55527a5) and tagged v1.2.6. Run 52525247794 passed on all three systems. The release is public and marked Latest, with the same four installers as 1.2.5, unsigned.
+- Still for the user: a Dock quit, a Mac logout and a real Windows sign-out with unsaved text.
+- The unmerged 1.2.6 test branches (`try/*-126-*`) have since been deleted on GitHub, with the user's yes.
+- Finished worktrees can go; keep `.claude/worktrees/saved-work`.
+
+### 2026-12-29: 1.2.6 docs approved; bugs found while reviewing them
+
+**By:** squad (coordinator). **Docs verdict (Zoe):** APPROVE 6de1796 (docs/1.2.6), after rejecting Wash's and Inara's versions; Kaylee made the last fix.
+
+The bugs were found by reading the code and running git by hand, not by running Discard in the app. Line numbers are those of 1.2.6.
+
+1. Loses files: on Windows and Linux, Discard deletes new files, and files Git lists as renamed, for good (`move_to_trash`, src/git.rs:493-496), while the question says "goes to the Trash" (src/main.rs:4825-4828). Since 1.2.0. First in 1.2.7, by the user's decision in the next entry.
+2. After `git mv` plus an edit (RM), `git rm --cached` fails and the error is ignored (src/git.rs:455), so the file still shows as changed after Discard.
+3. HTML export (and so probably EPUB) leaves a diagram inside a block quote as text; PDF, Word and RTF draw it. A diagram inside a footnote stays as text in PDF, Word and RTF.
+
+### 2026-12-29: User decision: 1.2.7: scope, and approval to merge and publish when ready
+
+**By:** Chris Woody Woodruff, recorded by squad (coordinator). **Status:** binding; carried out, see "1.2.7: merged and published".
+
+#### Scope
+
+- The user said yes to a small 1.2.7 that starts with the Discard bug and then adds MTPLX to the assistant list with an editable server address. He had asked why MTPLX wasn't in 1.2.6; the coordinator had moved it to 1.2.7 without making that clear.
+- The scope recorded with the later approval: Discard, MTPLX with an editable address, readable handling of too-long documents, and faster equations.
+- The API key for MTPLX, Ollama and oMLX waits for Mac signing. The rest of the earlier 1.2.7 list moves behind these.
+- He also said yes to merging PR #15 (the 1.2.6 docs) once its tests passed.
+
+#### Merging and publishing
+
+- User's words, 2026-12-29: "merge and publish 1.2.7 when it's ready". This replaces the coordinator's earlier note of the same day that merging and publishing weren't approved yet.
+- Ready means: every part approved by a reviewer who isn't an author, the version bumped, and the tests, the equation timing test included, passing on macOS, Windows and Linux for the same commit, with no check changed to get there.
+- If the equations can't be made reliably fast enough, stop and ask him.
+- It's released unsigned, like 1.2.6.
+
+### 2026-12-29: 1.2.7: Discard and MTPLX approved, with one known limit
+
+**By:** squad (coordinator). **Verdicts:** Discard a2c1d1e (`r127/discard-fix`) APPROVE by Zoe; MTPLX a0caa65 (`r127/mtplx-done`) APPROVE by Mal. These verdicts cover those commits only. The two are combined on `release/1.2.7` and tested together.
+
+- Known limit, accepted by Mal: if the assistant list is edited by hand after 1.2.6 last saved, a conversation it saved can open with another assistant. It takes an upgrade, a hand edit, a downgrade, a chat there, a second hand edit and another upgrade. 1.2.6 itself does the same.
+- Never tried: a real MTPLX or oMLX server, USB drives, real network shares, the desktop Trash windows.
+- Small item left: the panel says nothing when `agent-sessions.json` can't be written.
+- When this was recorded, the version was to stay 1.2.6 until the equation timing test was settled.
+
+### 2026-12-29: 1.2.7: MathJax runs in QuickJS instead of Boa
+
+**By:** Inara (aa26158); revision by Kaylee. **Final verdict (Mal):** APPROVE for 1.2.7, after rejecting aa26158.
+
+- MathJax runs in QuickJS (`rquickjs`) instead of Boa, about five times faster.
+- Why aa26158 was rejected: the app could crash when an equation ran out of memory or was nested deeply, and macros were lost.
+- Kaylee's revision had to fix these and also draw whatever nesting 1.2.6 drew on each system.
+- Her tests could not be loosened to pass.
+
+### 2026-12-29: 1.2.7: the timing test blocks on all three systems
+
+**By:** squad (coordinator).
+
+- The exception for Windows and Linux, which was for 1.2.6 only, is removed in 1.2.7. `math::tests::twenty_inline_equations_are_quick` blocks on macOS, Windows and Linux.
+- This carries out what the 1.2.6 decision already said. The test must pass before 1.2.7 is released, or the user is asked.
+
+### 2026-12-29: 1.2.7: chemistry reactions with an arrow are a known issue
+
+**By:** squad (coordinator).
+
+- `\ce{A -> B}` fails with "console is not defined", and text over the arrow gives a "?" box. 1.2.6 fails too, so 1.2.7 didn't cause it.
+- It goes in the 1.2.7 notes as a known issue. The fix is planned for 1.2.8; see "1.2.8 list".
+
+### 2026-12-29: Open question for the user: third-party licence notices
+
+**By:** squad (coordinator). **Status:** not decided.
+
+- Should third-party licence notices ship with the app? QuickJS and `rquickjs` are MIT.
+- A page of these notices is suggested for 1.2.8. The user hasn't decided.
+
+### 2026-12-29: User decision: 1.2.7: the duplicated-draft run is the last test before release
+
+**By:** Chris Woody Woodruff, recorded by squad (coordinator). **Status:** for 1.2.7 only; carried out.
+
+- User's words, 2026-12-29: "this is the last test. If it fails we will release 1.2.7". The test is Kaylee's duplicated-draft run (PR #16).
+- It covers the intermittent Linux failure of `extras::tests::interrupted_saves_are_cleared_at_start_up_and_after_a_save` (installer run 52607055095, commit cbca40d), where a recovered draft was listed twice.
+- The release candidate dd7b85b passed all tests on macOS, Windows and Linux in runs 52607425491 and 52607420256.
+- The test is not changed. Any fix goes to 1.2.8; see "1.2.8 list".
+
+### 2026-12-29: 1.2.7: merged and published
+
+**By:** squad (coordinator), under "User decision: 1.2.7: scope, and approval to merge and publish when ready".
+
+- PR #16 was merged as 90f5b05 (content identical to dd7b85b) and tagged v1.2.7. Installer run 52624270717 passed on macOS, Windows and Linux.
+- Published 2026-12-29 with four installers, unsigned (ad hoc) like 1.2.6.
+- Verdicts, beyond those in "1.2.7: Discard and MTPLX approved, with one known limit": release candidate dd7b85b APPROVE by Zoe; equations APPROVE by Mal; Discard with an assistant (5161755) APPROVE by Mal; long documents (2194094) APPROVE by Zoe.
+
+### 2026-12-29: 1.2.8 list
+
+**By:** squad (coordinator). Not in order of priority. This doesn't say what happens to the unfinished items of "1.2.7 list, in order".
+
+1. A recovered draft is listed twice when two windows clear the same leftover at once. An app bug, also in 1.2.5 to 1.2.7; no text is lost. Kaylee's fix is 955882b (`r127/leftover-twice`): CI green, **not yet reviewed**.
+2. Chemistry reactions with an arrow; see "1.2.7: chemistry reactions with an arrow are a known issue".
+3. Mermaid diagrams exported as text: in block quotes (HTML and EPUB) and in footnotes (PDF, Word and RTF).
+4. An equation with `\label` fails when it's drawn a second time.
+5. A macro copied with `\let` is lost after 256 or more definitions plus running out of memory.
+6. The "Stopped after 10 steps" note.
+7. API key and https for model servers. Waits for Mac signing.
+8. Suggested, not decided by the user: a page of third-party licence notices; see "Open question for the user: third-party licence notices".
 
 ## Governance
 
