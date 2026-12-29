@@ -826,7 +826,11 @@ pub struct Drafts {
     /// What was last written for each draft id, and if an assistant could
     /// change (or had changed) its file then.
     written: HashMap<u64, (u64, bool)>,
-    last_tick: f64,
+    pub last_tick: f64,
+    /// Documents that were closed while an assistant was at work on their file,
+    /// with the file's text from before. Until its turn is over and no change
+    /// of it waits, they keep their draft, and closing MarkCraft asks about them.
+    pub closed: Vec<crate::Doc>,
     /// The text's fingerprint last frame and when it last changed (Auto Save waits for a pause).
     last_hash: u64,
     pub last_edit: f64,
@@ -1230,6 +1234,9 @@ impl App {
                 self.draft_gone(i);
             }
         }
+        for d in std::mem::take(&mut self.drafts.closed) {
+            self.draft_remove(d.draft_id);
+        }
         if drafts_off(self) {
             return;
         }
@@ -1325,7 +1332,11 @@ impl App {
             self.drafts.last_hash = h;
             self.drafts.last_edit = now;
         }
-        if self.drafts_kept_in().is_none() {
+        // (Without a folder for drafts, Auto Save still runs.)
+        let off = drafts_off(self);
+        #[cfg(test)]
+        let off = off && self.drafts.dir.is_none();
+        if off {
             return;
         }
         if self.drafts.found.swap(0, std::sync::atomic::Ordering::Relaxed) > 0 {
@@ -1333,7 +1344,8 @@ impl App {
         }
         // Auto Save: documents that have a file are saved shortly after typing stops.
         if self.auto_save && now - self.drafts.last_edit >= AUTO_SAVE_AFTER {
-            let failed = self.auto_save_now();
+            // About to close: a change nobody decided on is asked about first.
+            let failed = if self.about_to_close(ctx) { self.auto_save_docs(true) } else { self.auto_save_now() };
             if !failed.is_empty() {
                 let _ = rfd::MessageDialog::new()
                     .set_level(rfd::MessageLevel::Error)
@@ -1367,7 +1379,10 @@ impl App {
     /// Tab `i`'s text needs no draft any more: it's saved, or was given up.
     /// (The id is this document's own: no other window's draft has it.)
     pub(crate) fn draft_gone(&mut self, i: usize) {
-        let id = if i == self.active { self.draft_id } else { self.docs[i].draft_id };
+        self.draft_remove(if i == self.active { self.draft_id } else { self.docs[i].draft_id });
+    }
+
+    fn draft_remove(&mut self, id: u64) {
         self.drafts.written.remove(&id);
         if let Some(dir) = self.drafts_kept_in().filter(|_| id != 0) {
             remove_draft(&dir.join(format!("{id:016x}.md")));
@@ -1377,11 +1392,94 @@ impl App {
     /// Tab `i` was saved. While an assistant is at work on its file, the
     /// draft stays, with the text just saved: that may be changed next.
     pub(crate) fn draft_saved(&mut self, i: usize) {
+        // (It was closed and opened again: this text is what counts now.)
+        if let Some(k) = self.agent_file(i).and_then(|p| self.closed_at(p)) {
+            self.drafts.closed[k].text = if i == self.active { self.text.clone() } else { self.docs[i].text.clone() };
+        }
         if self.agent_at_file(i) {
             self.write_drafts();
         } else {
             self.draft_gone(i);
         }
+    }
+
+    fn closed_at(&self, path: &Path) -> Option<usize> {
+        self.drafts.closed.iter().position(|d| d.path.as_ref().is_some_and(|p| crate::same_file(p, path)))
+    }
+
+    /// Tab `i` goes, or gets another document, and the person had their say.
+    /// While an assistant is at work on its file, the text it has now stays in
+    /// a draft: closing the document doesn't stop the turn.
+    pub(crate) fn draft_leaves(&mut self, i: usize) {
+        let front = i == self.active;
+        let undecided = self.agent_undecided(i);
+        let declined = undecided && if front { self.dirty() } else { self.docs[i].dirty() };
+        let before = self.agent_file(i).and_then(|p| self.closed_at(p));
+        // Closed before, and its change still waits: the text from then counts.
+        if let Some(k) = before.filter(|_| declined || !undecided) {
+            let d = self.drafts.closed.remove(k);
+            self.draft_remove(d.draft_id);
+        } else if before.is_some() {
+            return self.draft_gone(i);
+        }
+        if declined || !self.agent_at_file(i) {
+            return self.draft_gone(i);
+        }
+        // What was declined isn't in the file, and isn't kept.
+        let doc = if front {
+            self.text = self.saved_text.clone();
+            self.write_drafts();
+            crate::Doc { text: self.text.clone(), saved_text: self.text.clone(), path: self.path.clone(), cursor: 0, draft_id: self.draft_id }
+        } else {
+            self.docs[i].text = self.docs[i].saved_text.clone();
+            self.write_drafts();
+            self.docs[i].clone()
+        };
+        self.drafts.closed.push(doc);
+    }
+
+    /// The id for a document opened from `path` with `text`: its earlier one if
+    /// it was closed in the middle of a turn that hasn't changed it.
+    pub(crate) fn draft_id_again(&mut self, path: &Path, text: &str) -> u64 {
+        match self.closed_at(path).filter(|&k| self.drafts.closed[k].text == text) {
+            Some(k) => self.drafts.closed.remove(k).draft_id,
+            None => 0,
+        }
+    }
+
+    /// Before closing asks anything: looks at what assistants changed, and
+    /// opens the documents again that were closed before a change to their
+    /// file that still waits. They're asked about like any other.
+    pub(crate) fn closed_come_back(&mut self, ctx: &egui::Context) {
+        self.agent_notice(ctx);
+        for mut d in std::mem::take(&mut self.drafts.closed) {
+            let path = d.path.clone().unwrap_or_default();
+            d.saved_text = std::fs::read_to_string(&path).map(|raw| crate::line_endings::plain(&raw).into_owned()).unwrap_or_default();
+            let open = (0..self.docs.len()).find(|&i| self.agent_file(i).is_some_and(|p| crate::same_file(p, &path)));
+            let edited = open.is_some_and(|i| if i == self.active { self.dirty() } else { self.docs[i].dirty() });
+            if !d.dirty() || edited || !self.agent_change_waits(&path) {
+                self.drafts.closed.push(d);
+            } else if let Some(i) = open {
+                // Opened again since, and it shows the assistant's version.
+                self.draft_gone(i);
+                self.docs[i] = d;
+                if i == self.active {
+                    self.activate(i);
+                }
+            } else {
+                self.docs.push(d);
+            }
+        }
+    }
+
+    /// Whether the window was asked to close, or MarkCraft to quit, and
+    /// `closing` comes next.
+    fn about_to_close(&self, ctx: &egui::Context) -> bool {
+        #[cfg(target_os = "macos")]
+        if crate::macos_open::quit_waits() {
+            return true;
+        }
+        self.close_waits.is_some() || ctx.input(|i| i.viewport().close_requested())
     }
 
     /// Whether an assistant may change the file of tab `i`, or did and that
@@ -1407,6 +1505,15 @@ impl App {
     pub(crate) fn write_drafts(&mut self) {
         if self.allow_close {
             return;
+        }
+        for d in std::mem::take(&mut self.drafts.closed) {
+            // (An agent that was lost may have left a change nobody noticed yet.)
+            let differs = |p: &Path| std::fs::read_to_string(p).map_or(true, |raw| crate::line_endings::plain(&raw) != d.text);
+            if d.path.as_ref().is_some_and(|p| self.agent_works_on(p) || self.agent_change_waits(p) || self.agent_watches(p) && differs(p)) {
+                self.drafts.closed.push(d);
+            } else {
+                self.draft_remove(d.draft_id);
+            }
         }
         let Some(dir) = self.drafts_kept_in() else { return };
         let file = |id: u64| dir.join(format!("{id:016x}.md"));
@@ -2159,6 +2266,36 @@ mod tests {
 
     fn days_ago(n: u64) -> std::time::SystemTime {
         std::time::SystemTime::now() - std::time::Duration::from_secs(n * 86_400)
+    }
+
+    /// In a process without a home folder.
+    #[test]
+    fn auto_save_works_without_a_settings_folder() {
+        const FILE: &str = "MARKCRAFT_TEST_NO_SETTINGS";
+        let Some(file) = std::env::var_os(FILE).map(PathBuf::from) else {
+            let file = std::env::temp_dir().join(format!("markcraft-no-settings-{}.md", std::process::id()));
+            std::fs::write(&file, "one\n").unwrap();
+            let mut test = std::process::Command::new(std::env::current_exe().unwrap());
+            for v in ["HOME", "APPDATA", "XDG_CONFIG_HOME", "MW_DRAFTS_DIR"] {
+                test.env_remove(v);
+            }
+            let out = test.args(["--exact", "extras::tests::auto_save_works_without_a_settings_folder"]).env(FILE, &file).output().unwrap();
+            let _ = std::fs::remove_file(&file);
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        };
+        assert_eq!(drafts_dir(), None);
+        let (mut app, _) = start();
+        app.load(&file);
+        app.auto_save = true;
+        app.text.push_str("two\n");
+        let ctx = egui::Context::default();
+        for time in [1.0, 10.0] {
+            let raw = egui::RawInput { time: Some(time), ..Default::default() };
+            ctx.run_ui(raw, |ui| app.drafts_tick(&ui.ctx().clone())).textures_delta.clear();
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\ntwo\n");
     }
 
     /// A draft last written so many days ago, with this note.

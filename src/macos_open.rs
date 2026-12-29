@@ -178,6 +178,15 @@ pub fn take_quit() -> bool {
     QUIT.lock().unwrap().put_off.take().is_some()
 }
 
+/// Whether a quit was put off, and the window hasn't taken it up yet.
+pub fn quit_waits() -> bool {
+    #[cfg(test)]
+    if !my_turn(false) {
+        return false;
+    }
+    QUIT.lock().unwrap().put_off.is_some()
+}
+
 /// True once when a quit goes through without the window having asked: it is
 /// certain, and what has to be done before the end is done now.
 pub fn take_forced() -> bool {

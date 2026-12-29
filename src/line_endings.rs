@@ -97,9 +97,10 @@ impl App {
             *id = crate::extras::new_draft_id();
         }
         self.endings.insert(*id, endings);
-        // Those of documents that have been closed aren't needed any more.
+        // Those of documents that have been closed aren't needed any more
+        // (but for those that may come back: see `closed_come_back`).
         let (active, front) = (self.active, self.draft_id);
-        let open: Vec<u64> = self.docs.iter().enumerate().map(|(i, d)| if i == active { front } else { d.draft_id }).collect();
+        let open: Vec<u64> = self.docs.iter().enumerate().map(|(i, d)| if i == active { front } else { d.draft_id }).chain(self.drafts.closed.iter().map(|d| d.draft_id)).collect();
         self.endings.retain(|id, e| *e != Endings::Lf && open.contains(id));
     }
 

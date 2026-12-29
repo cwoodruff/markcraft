@@ -1560,14 +1560,29 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
     /// Whether an assistant's change to the file of tab `i` still waits for an
     /// answer, and the file hasn't been saved over since.
     pub(crate) fn agent_undecided(&self, i: usize) -> bool {
-        let Some(path) = self.agent_file(i) else { return false };
+        self.agent_file(i).is_some_and(|p| self.agent_change_waits(p))
+    }
+
+    /// The same for a file, whether it's open or not.
+    pub(crate) fn agent_change_waits(&self, path: &Path) -> bool {
         let a = &self.agent;
         a.sessions.iter().map(|s| (&s.items, &s.aim)).chain([(&a.items, &a.aim)]).any(|(items, aim)| change_waits(items, aim, path))
     }
 
+    /// Whether this file hasn't had its last look yet: an agent is at work on
+    /// it, or was lost in the middle of its turn.
+    pub(crate) fn agent_watches(&self, path: &Path) -> bool {
+        let a = &self.agent;
+        a.sessions.iter().map(|s| &s.watch).chain([&a.watch]).flatten().any(|w| agent::same_file(&w.path, path))
+    }
+
     /// Whether an assistant is at work on the file of tab `i`, and may write it.
     pub(crate) fn agent_at_file(&self, i: usize) -> bool {
-        let Some(path) = self.agent_file(i) else { return false };
+        self.agent_file(i).is_some_and(|p| self.agent_works_on(p))
+    }
+
+    /// The same for a file, whether it's open or not.
+    pub(crate) fn agent_works_on(&self, path: &Path) -> bool {
         let a = &self.agent;
         let shown = (&a.conn, a.connected, &a.status, &a.watch);
         a.sessions
@@ -1578,7 +1593,7 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
     }
 
     /// The file of tab `i`.
-    fn agent_file(&self, i: usize) -> Option<&Path> {
+    pub(crate) fn agent_file(&self, i: usize) -> Option<&Path> {
         if i == self.active { self.path.as_deref() } else { self.docs.get(i)?.path.as_deref() }
     }
 
