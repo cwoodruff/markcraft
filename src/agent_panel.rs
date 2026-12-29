@@ -1805,7 +1805,7 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
             for k in 0..t.items.len() {
                 let Some(files) = self.agent_card_files(&t, k) else { continue };
                 if matches!(t.items[k], Item::Ask(_)) && files.is_empty() {
-                    said.push(format!("An assistant wants to edit a file and doesn't say which (conversation “{talk}”). Answer it in the assistant panel first."));
+                    said.push(format!("An assistant wants to edit a file and doesn't say which (conversation “{talk}”), so nothing can be discarded yet. Answer it in the assistant panel first."));
                 }
                 for p in files.into_iter().filter(|p| hit(p)) {
                     let mut line = format!("An assistant's change to “{}” waits for your answer (conversation “{talk}”). Choose Accept or Reject in the assistant panel first.", name(p));
@@ -6605,7 +6605,7 @@ read -r l; printf '%s\n' '{{"id":101,"method":"fs/write_text_file","params":{{"p
                 assert_eq!(app.text, if new { EDITED } else { "committed\n" });
             } else {
                 assert!(bad && !said.contains("Changes discarded"), "{said}");
-                assert!(said.contains(if new { "“a.md” is there again" } else { "“a.md” isn't as it was in the last commit" }), "{said}");
+                assert!(said.contains(if new { "“a.md” is there again" } else { "“a.md” may not be as it was in the last commit" }), "{said}");
                 assert_eq!((app.text.as_str(), has(&a).as_str()), (THEIRS, THEIRS), "the tab shows what the file has");
             }
             let _ = std::fs::remove_dir_all(&dir);

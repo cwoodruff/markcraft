@@ -4312,7 +4312,7 @@ impl App {
                 let name = f.name(&d.what.changes);
                 match f.fate {
                     Fate::Leaves => format!("“{name}” is there again: an assistant or another program made it after it was discarded. Choose Discard again if you don't want it."),
-                    _ => format!("“{name}” isn't as it was in the last commit: an assistant or another program changed it during the discard. Choose Discard again if you don't want what it has now."),
+                    _ => format!("“{name}” may not be as it was in the last commit: an assistant or another program wrote it during the discard, or git's line-ending settings make it show as changed. Look at it before you choose Discard again."),
                 }
             }).collect();
             if again.len() > 5 {
