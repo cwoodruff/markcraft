@@ -17,6 +17,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::time::Duration;
 
 /// Whether the person is signing out of Windows, or shutting it down.
@@ -51,22 +52,126 @@ pub fn sign_out_for_test(how: SignOut) {
     SIGN_OUT.set(how);
 }
 
-/// What a key types that winit is still at work on. It comes to the document
-/// later, the usual way; until then a draft has to have it.
+/// What was typed that winit hasn't passed on yet: a key it's still at work on,
+/// and those behind it. It comes to the document later, the usual way; until
+/// then a draft has to have it.
 pub fn typed_ahead() -> String {
     AHEAD.with_borrow(String::clone)
 }
 
-/// From the key's characters, as Windows gives them. Those that only do
-/// something, such as Backspace, have nothing to keep.
-fn set_typed_ahead(utf16: &[u16]) {
-    let text = char::decode_utf16(utf16.iter().copied()).flatten();
-    AHEAD.set(text.map(|c| if c == '\r' { '\n' } else { c }).filter(|&c| c == '\n' || !c.is_control()).collect());
-}
-
 #[cfg(test)]
 pub fn typed_ahead_for_test(text: &str) {
-    set_typed_ahead(&text.encode_utf16().collect::<Vec<_>>());
+    AHEAD.set(typed(&text.encode_utf16().map(|c| (WM_CHAR, c.into())).collect::<Vec<_>>()));
+}
+
+const WM_KEYDOWN: u32 = 0x0100;
+const WM_KEYUP: u32 = 0x0101;
+const WM_CHAR: u32 = 0x0102;
+const WM_DEADCHAR: u32 = 0x0103;
+const WM_SYSKEYDOWN: u32 = 0x0104;
+
+/// The text of these messages (what and wparam), up to the first key that does
+/// something else: where the letters after an arrow key or a shortcut go can't
+/// be known here. Backspace and Tab are passed over.
+fn typed(keys: &[(u32, usize)]) -> String {
+    let mut text = Vec::new();
+    for (i, &(message, w)) in keys.iter().enumerate() {
+        match message {
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                let types = matches!(keys.get(i + 1), Some((WM_CHAR | WM_DEADCHAR, _)));
+                // Shift, Ctrl, Alt (also left and right), Caps Lock, Num Lock.
+                if !types && !matches!(w, 0x10..=0x12 | 0x14 | 0x90 | 0xA0..=0xA5) {
+                    break;
+                }
+            }
+            WM_CHAR => match u16::try_from(w) {
+                Ok(0x0D) => text.push(0x0A),
+                Ok(0x08 | 0x09) => {}
+                Ok(c) if c >= 0x20 && !(0x7F..0xA0).contains(&c) => text.push(c),
+                _ => break,
+            },
+            _ => {}
+        }
+    }
+    char::decode_utf16(text).flatten().collect()
+}
+
+type KeyState = [u8; 256];
+
+/// A key's message, and which keys were down when it was taken.
+#[derive(Clone)]
+struct Key {
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    state: KeyState,
+}
+
+/// Windows' queue of messages for the window, as far as keys go.
+trait Queue {
+    /// Takes the next one out. (Its `state` isn't filled in.)
+    fn take(&self) -> Option<Key>;
+    /// Puts one behind those put before, and before any the person presses.
+    fn post(&self, key: &Key) -> bool;
+    /// Makes a key's characters, which come next.
+    fn translate(&self, key: &Key);
+    fn dispatch(&self, key: &Key);
+    fn state(&self) -> KeyState;
+    fn set_state(&self, state: &KeyState);
+}
+
+/// The keys that were taken out only to read them, and are in the queue again.
+/// They have their characters already, and need the state they had.
+struct PutBack(RefCell<VecDeque<Key>>);
+
+impl PutBack {
+    /// No more than this at once, but always all that were put back.
+    const MOST: usize = 1000;
+
+    const fn new() -> PutBack {
+        PutBack(RefCell::new(VecDeque::new()))
+    }
+
+    fn next(&self, queue: &impl Queue) -> Option<Key> {
+        let mut key = queue.take()?;
+        let again = self.0.borrow_mut().pop_front_if(|b| (b.message, b.wparam, b.lparam) == (key.message, key.wparam, key.lparam));
+        if let Some(again) = again {
+            queue.set_state(&again.state);
+            return Some(again);
+        }
+        queue.translate(&key);
+        key.state = queue.state();
+        Some(key)
+    }
+
+    /// Hands winit all that were pressed.
+    fn hand_over(&self, queue: &impl Queue) {
+        let mut n = 0;
+        while n < Self::MOST || !self.0.borrow().is_empty() {
+            let Some(key) = self.next(queue) else { break };
+            queue.dispatch(&key);
+            n += 1;
+        }
+    }
+
+    /// What `current`, the key winit is at work on, and those behind it type.
+    /// They all stay in the queue, in their order.
+    fn read(&self, queue: &impl Queue, current: &[(u32, usize)]) -> String {
+        let before = queue.state();
+        let mut keys = Vec::new();
+        while keys.len() < Self::MOST || !self.0.borrow().is_empty() {
+            let Some(key) = self.next(queue) else { break };
+            keys.push(key);
+        }
+        queue.set_state(&before);
+        let all: Vec<_> = current.iter().copied().chain(keys.iter().map(|k| (k.message, k.wparam))).collect();
+        for key in keys {
+            if queue.post(&key) {
+                self.0.borrow_mut().push_back(key);
+            }
+        }
+        typed(&all)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -190,7 +295,7 @@ pub use win::{Running, watch};
 
 #[cfg(windows)]
 mod win {
-    use super::{Keys, Order, SIGN_OUT, SignOut, WAITING, set_typed_ahead};
+    use super::{AHEAD, Key, KeyState, Keys, Order, PutBack, Queue, SIGN_OUT, SignOut, WAITING, WM_CHAR, WM_DEADCHAR, WM_KEYDOWN, WM_KEYUP};
     use eframe::egui;
     use eframe::wgpu::rwh;
     use std::cell::{Cell, RefCell};
@@ -218,14 +323,9 @@ mod win {
     const WM_QUIT: u32 = 0x0012;
     const WM_ENDSESSION: u32 = 0x0016;
     const WM_KEYFIRST: u32 = 0x0100;
-    const WM_KEYDOWN: u32 = 0x0100;
-    const WM_CHAR: u32 = 0x0102;
-    const WM_DEADCHAR: u32 = 0x0103;
-    const WM_KEYUP: u32 = 0x0101;
     const WM_SYSKEYUP: u32 = 0x0105;
     const WM_KEYLAST: u32 = 0x0109;
     const WM_LBUTTONDOWN: u32 = 0x0201;
-    const PM_NOREMOVE: u32 = 0;
     const PM_REMOVE: u32 = 1;
     const SW_SHOWNOACTIVATE: i32 = 4;
     const SW_SHOWMINNOACTIVE: i32 = 7;
@@ -253,12 +353,15 @@ mod win {
         fn DispatchMessageW(msg: *const Msg) -> isize;
         fn GetAncestor(hwnd: Hwnd, what: u32) -> Hwnd;
         fn GetClassNameW(hwnd: Hwnd, name: *mut u16, len: i32) -> i32;
+        fn GetKeyboardState(state: *mut u8) -> i32;
         fn GetWindowPlacement(hwnd: Hwnd, placement: *mut Placement) -> i32;
         fn IsIconic(hwnd: Hwnd) -> i32;
         fn IsWindowVisible(hwnd: Hwnd) -> i32;
         fn PeekMessageW(msg: *mut Msg, hwnd: Hwnd, first: u32, last: u32, how: u32) -> i32;
+        fn PostMessageW(hwnd: Hwnd, message: u32, wparam: usize, lparam: isize) -> i32;
         fn PostQuitMessage(code: i32);
         fn RedrawWindow(hwnd: Hwnd, rect: *const c_void, region: *mut c_void, how: u32) -> i32;
+        fn SetKeyboardState(state: *const u8) -> i32;
         fn SetWindowLongPtrW(hwnd: Hwnd, what: i32, value: isize) -> isize;
         fn SetWindowPlacement(hwnd: Hwnd, placement: *const Placement) -> i32;
         fn SetWindowsHookExW(what: i32, hook: unsafe extern "system" fn(i32, usize, isize) -> isize, module: *mut c_void, thread: u32) -> *mut c_void;
@@ -282,8 +385,9 @@ mod win {
         /// `take_in` is at work.
         static TAKING_IN: Cell<bool> = const { Cell::new(false) };
         static ORDER: Order = const { Order::new() };
-        /// The characters winit was given for the last key.
-        static CHARS: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
+        static PUT_BACK: PutBack = const { PutBack::new() };
+        /// What winit was given for the last key: the key, then its characters.
+        static CURRENT: RefCell<Vec<(u32, usize)>> = const { RefCell::new(Vec::new()) };
         static KEYS: RefCell<Option<(Instant, Keys)>> = const { RefCell::new(None) };
     }
 
@@ -335,7 +439,6 @@ mod win {
             WM_ENDSESSION => {
                 SIGN_OUT.set(if wparam != 0 { SignOut::Certain } else { SignOut::No });
                 if wparam == 0 {
-                    ORDER.with(|o| o.later.set(false));
                     // Commands that waited can run now.
                     // SAFETY: only asks for a repaint.
                     unsafe { RedrawWindow(hwnd, std::ptr::null(), null_mut(), RDW_INTERNALPAINT) };
@@ -353,9 +456,11 @@ mod win {
         if !(WM_KEYFIRST..=WM_KEYLAST).contains(&message) {
             return winits();
         }
-        CHARS.with_borrow_mut(|c| match message {
-            WM_CHAR => c.extend(u16::try_from(wparam)),
-            _ => c.clear(),
+        CURRENT.with_borrow_mut(|c| {
+            if !matches!(message, WM_CHAR | WM_DEADCHAR) {
+                c.clear();
+            }
+            c.push((message, wparam));
         });
         ORDER.with(|o| o.key(winits, || take_in(hwnd)))
     }
@@ -372,47 +477,73 @@ mod win {
     /// Runs the window's next frames right now, until all that was typed is in
     /// the document, and the document in its draft (`App::logic` writes those,
     /// at the start of a frame). Never while MarkCraft's code runs. In the middle
-    /// of a key only the draft gets that key's letter now, and the rest is taken
-    /// in as soon as winit has finished the key.
+    /// of a key only the draft gets what was typed now, and the document as soon
+    /// as winit has finished the key.
     fn take_in(hwnd: Hwnd) {
         let before = TAKING_IN.replace(true);
-        ORDER.with(|o| o.sign_out(|| take_keys(hwnd), |unfinished| run_frames(hwnd, unfinished)));
+        ORDER.with(|o| o.sign_out(|| PUT_BACK.with(|p| p.hand_over(&Waiting(hwnd))), |unfinished| run_frames(hwnd, unfinished)));
         TAKING_IN.set(before);
     }
 
-    /// Windows delivers a sign-out before keys that were pressed earlier.
+    /// The keys waiting for the window: Windows delivers a sign-out before them.
     /// (Without those pressed with Alt, which can open a menu.)
-    fn take_keys(hwnd: Hwnd) {
-        // SAFETY: the window is this thread's, and winit isn't at work (see
-        // `Order`). Keys go the way they always do.
-        unsafe {
-            let mut msg: Msg = std::mem::zeroed();
-            for _ in 0..1000 {
-                if PeekMessageW(&mut msg, hwnd, WM_KEYDOWN, WM_DEADCHAR, PM_REMOVE) == 0 {
-                    break;
-                }
-                if msg.message == WM_QUIT {
-                    PostQuitMessage(msg.wparam as i32);
-                    break;
-                }
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+    struct Waiting(Hwnd);
+
+    impl Waiting {
+        fn msg(&self, key: &Key) -> Msg {
+            Msg { hwnd: self.0, message: key.message, wparam: key.wparam, lparam: key.lparam, time: 0, pt: [0; 2] }
+        }
+    }
+
+    // SAFETY, for all of these: the window is this thread's, and what they're
+    // given is as large as they take it to be.
+    impl Queue for Waiting {
+        fn take(&self) -> Option<Key> {
+            let mut msg = self.msg(&Key { message: WM_NULL, wparam: 0, lparam: 0, state: [0; 256] });
+            if unsafe { PeekMessageW(&mut msg, self.0, WM_KEYDOWN, WM_DEADCHAR, PM_REMOVE) } == 0 {
+                return None;
             }
+            if msg.message == WM_QUIT {
+                unsafe { PostQuitMessage(msg.wparam as i32) };
+                return None;
+            }
+            Some(Key { message: msg.message, wparam: msg.wparam, lparam: msg.lparam, state: [0; 256] })
+        }
+
+        fn post(&self, key: &Key) -> bool {
+            unsafe { PostMessageW(self.0, key.message, key.wparam, key.lparam) != 0 }
+        }
+
+        fn translate(&self, key: &Key) {
+            unsafe { TranslateMessage(&self.msg(key)) };
+        }
+
+        fn dispatch(&self, key: &Key) {
+            unsafe { DispatchMessageW(&self.msg(key)) };
+        }
+
+        fn state(&self) -> KeyState {
+            let mut state = [0; 256];
+            unsafe { GetKeyboardState(state.as_mut_ptr()) };
+            state
+        }
+
+        fn set_state(&self, state: &KeyState) {
+            unsafe { SetKeyboardState(state.as_ptr()) };
         }
     }
 
     fn run_frames(hwnd: Hwnd, unfinished: bool) {
         // SAFETY: the window is this thread's, and winit draws no other frame now.
         unsafe {
+            // Cancelled meanwhile: the next frame comes as always.
+            if SIGN_OUT.get() == SignOut::No {
+                RedrawWindow(hwnd, std::ptr::null(), null_mut(), RDW_INTERNALPAINT);
+                return;
+            }
             if unfinished {
-                let mut chars = CHARS.with_borrow(Vec::clone);
-                // The next one is this key's too: Windows makes a key's
-                // characters when it's taken. It stays for winit.
-                let mut msg: Msg = std::mem::zeroed();
-                if PeekMessageW(&mut msg, hwnd, WM_CHAR, WM_CHAR, PM_NOREMOVE) != 0 && msg.message == WM_CHAR {
-                    chars.extend(u16::try_from(msg.wparam));
-                }
-                set_typed_ahead(&chars);
+                let current = CURRENT.with_borrow(Vec::clone);
+                AHEAD.set(PUT_BACK.with(|p| p.read(&Waiting(hwnd), &current)));
             }
             let frames = || {
                 for n in 1..=5 {
@@ -436,7 +567,7 @@ mod win {
                     SetWindowPlacement(hwnd, &before);
                 }
             }
-            set_typed_ahead(&[]);
+            AHEAD.set(String::new());
         }
     }
 
@@ -524,126 +655,208 @@ mod tests {
         Duration::from_millis(n)
     }
 
-    /// winit's window procedure as far as keys go (its keyboard.rs), and a
-    /// queue of messages. Windows asks to sign out at one look at it, and says
-    /// that it's certain at a later one.
+    /// winit's window procedure as far as keys go (its keyboard.rs), and
+    /// Windows' queue, which gives what was posted before what was pressed.
+    /// Windows asks to sign out at one look at it, and says that it's certain at
+    /// a later one, once it has its answer.
     struct Winit {
         order: Order,
-        queue: RefCell<std::collections::VecDeque<Message>>,
+        put_back: PutBack,
+        current: RefCell<Vec<(u32, usize)>>,
+        posted: RefCell<VecDeque<Key>>,
+        pressed: RefCell<VecDeque<Key>>,
+        /// What each key types; a key's `lparam` is its place here.
+        texts: Vec<Vec<u16>>,
+        state: Cell<KeyState>,
         /// The characters of a key that waits for more.
         key: RefCell<Option<Vec<u16>>>,
-        chars: RefCell<Vec<u16>>,
         document: RefCell<String>,
-        /// The keys taken from the queue so far.
-        typed: RefCell<Vec<Vec<u16>>>,
-        /// For each answer to Windows: what the drafts had, and `typed`.
-        answers: RefCell<Vec<(String, Vec<Vec<u16>>)>>,
+        /// What the drafts had at each answer to Windows.
+        answers: RefCell<Vec<String>>,
         looks: Cell<usize>,
         asks: [usize; 2],
+        /// How many of those have come.
+        asked: Cell<usize>,
     }
 
-    #[derive(Clone)]
-    enum Message {
-        Down(Vec<u16>),
-        Char(u16),
-    }
+    const CTRL: usize = 0x11;
 
     impl Winit {
+        fn new(keys: &[(usize, &str)], asks: [usize; 2]) -> Winit {
+            let key = |message, wparam, i: usize| Key { message, wparam, lparam: i as isize, state: [0; 256] };
+            // Ctrl stays down for the key after it.
+            let mut pressed = VecDeque::new();
+            for (i, &(vk, _)) in keys.iter().enumerate() {
+                pressed.push_back(key(WM_KEYDOWN, vk, i));
+                if vk != CTRL {
+                    pressed.push_back(key(WM_KEYUP, vk, i));
+                }
+                if i > 0 && keys[i - 1].0 == CTRL {
+                    pressed.push_back(key(WM_KEYUP, CTRL, i - 1));
+                }
+            }
+            Winit {
+                order: Order::new(),
+                put_back: PutBack::new(),
+                current: RefCell::default(),
+                posted: RefCell::default(),
+                pressed: RefCell::new(pressed),
+                texts: keys.iter().map(|k| k.1.encode_utf16().collect()).collect(),
+                state: Cell::new([0; 256]),
+                key: RefCell::default(),
+                document: RefCell::default(),
+                answers: RefCell::default(),
+                looks: Cell::new(0),
+                asks,
+                asked: Cell::new(0),
+            }
+        }
+
         /// Looks at the next message, which delivers the sign-out first.
-        fn look(&self) -> Option<Message> {
+        fn look(&self) -> Option<u32> {
             self.looks.set(self.looks.get() + 1);
-            if self.asks.contains(&self.looks.get()) {
+            let asked = self.asked.get();
+            if asked == self.answers.borrow().len() && self.asks.get(asked).is_some_and(|&a| a <= self.looks.get()) {
+                self.asked.set(asked + 1);
                 let draft = RefCell::default();
                 self.sign_out(&draft);
-                self.answers.borrow_mut().push((draft.take(), self.typed.borrow().clone()));
+                self.answers.borrow_mut().push(draft.take());
             }
-            self.queue.borrow().front().cloned()
+            self.posted.borrow().front().or(self.pressed.borrow().front()).map(|k| k.message)
         }
 
         fn sign_out(&self, draft: &RefCell<String>) {
-            let keys = || while self.take() {};
             let frames = |unfinished: bool| {
-                let mut chars = self.chars.borrow().clone();
-                if let Some(Message::Char(c)) = self.queue.borrow().front() {
-                    chars.push(*c);
-                }
-                set_typed_ahead(if unfinished { &chars } else { &[] });
-                draft.replace(self.document.borrow().clone() + &typed_ahead());
-                set_typed_ahead(&[]);
+                let ahead = if unfinished { self.put_back.read(self, &self.current.borrow().clone()) } else { String::new() };
+                draft.replace(self.document.borrow().clone() + &ahead);
             };
-            self.order.sign_out(keys, frames);
+            self.order.sign_out(|| self.put_back.hand_over(self), frames);
         }
 
-        fn take(&self) -> bool {
-            self.look();
-            let Some(message) = self.queue.borrow_mut().pop_front() else { return false };
-            if let Message::Down(chars) = &message {
-                self.typed.borrow_mut().push(chars.clone());
-                chars.iter().rev().for_each(|&c| self.queue.borrow_mut().push_front(Message::Char(c)));
+        /// All that waits, the way winit's own loop takes it.
+        fn run(&self) {
+            while let Some(key) = self.take() {
+                self.translate(&key);
+                self.dispatch(&key);
+                let waits = self.posted.borrow().len() + self.pressed.borrow().len();
+                assert!(self.answers.borrow().is_empty() || waits == 0, "{:?}: keys still wait after the one at work", self.asks);
             }
+        }
+
+        fn handle(&self, message: u32, wparam: usize) {
             match message {
-                Message::Down(_) => self.chars.borrow_mut().clear(),
-                Message::Char(c) => self.chars.borrow_mut().push(c),
+                WM_KEYDOWN => {
+                    let more = self.look() == Some(WM_CHAR);
+                    self.key.replace(more.then(Vec::new));
+                }
+                WM_CHAR => {
+                    let Some(()) = self.key.borrow_mut().as_mut().map(|k| k.push(wparam as u16)) else { return };
+                    if self.look() != Some(WM_CHAR) {
+                        let text = String::from_utf16_lossy(&self.key.take().unwrap_or_default());
+                        let ctrl = self.state.get()[CTRL] != 0;
+                        self.document.borrow_mut().push_str(if ctrl { "<shortcut>" } else { &text });
+                    }
+                }
+                _ => {
+                    self.look();
+                }
             }
-            self.order.key(|| self.handle(message), || self.sign_out(&RefCell::default()));
+        }
+    }
+
+    impl Queue for Winit {
+        fn take(&self) -> Option<Key> {
+            self.look();
+            let posted = self.posted.borrow_mut().pop_front();
+            posted.or_else(|| {
+                let key = self.pressed.borrow_mut().pop_front()?;
+                let mut state = self.state.get();
+                state[key.wparam] = u8::from(key.message == WM_KEYDOWN) << 7;
+                self.state.set(state);
+                Some(key)
+            })
+        }
+
+        fn post(&self, key: &Key) -> bool {
+            self.posted.borrow_mut().push_back(Key { state: [0; 256], ..key.clone() });
             true
         }
 
-        fn handle(&self, message: Message) {
-            match message {
-                Message::Down(_) => {
-                    let more = matches!(self.look(), Some(Message::Char(_)));
-                    self.key.replace(more.then(Vec::new));
-                }
-                Message::Char(c) => {
-                    let Some(()) = self.key.borrow_mut().as_mut().map(|k| k.push(c)) else { return };
-                    if !matches!(self.look(), Some(Message::Char(_))) {
-                        let chars = self.key.take().unwrap_or_default();
-                        self.document.borrow_mut().push_str(&String::from_utf16_lossy(&chars));
-                    }
+        fn translate(&self, key: &Key) {
+            if key.message == WM_KEYDOWN {
+                for &c in &self.texts[key.lparam as usize] {
+                    self.post(&Key { message: WM_CHAR, wparam: c.into(), ..key.clone() });
                 }
             }
+        }
+
+        fn dispatch(&self, key: &Key) {
+            if key.message != WM_CHAR {
+                self.current.borrow_mut().clear();
+            }
+            self.current.borrow_mut().push((key.message, key.wparam));
+            self.order.key(|| self.handle(key.message, key.wparam), || self.sign_out(&RefCell::default()));
+        }
+
+        fn state(&self) -> KeyState {
+            self.state.get()
+        }
+
+        fn set_state(&self, state: &KeyState) {
+            self.state.set(*state);
         }
     }
 
     #[test]
     fn a_sign_out_in_the_middle_of_a_key_loses_and_doubles_nothing() {
+        const LETTER: usize = 0x41;
+        let letters = |t: &[&'static str]| t.iter().map(|&t| (LETTER, t)).collect::<Vec<_>>();
         let mut wrong = Vec::new();
-        // One key can type several characters, or one that takes two units.
-        for keys in [&["a", "z", "z", "b"][..], &["a", "\u{1F600}", "b"], &["´x", "é", "", "a"]] {
-            let all = keys.concat();
-            for asks in (1..30).flat_map(|a| (a..30).map(move |b| [a, b])) {
-                let w = Winit {
-                    order: Order::new(),
-                    queue: RefCell::new(keys.iter().map(|k| Message::Down(k.encode_utf16().collect())).collect()),
-                    key: RefCell::default(),
-                    chars: RefCell::default(),
-                    document: RefCell::default(),
-                    typed: RefCell::default(),
-                    answers: RefCell::default(),
-                    looks: Cell::new(0),
-                    asks,
-                };
-                while w.take() {
-                    if !w.answers.borrow().is_empty() && !w.queue.borrow().is_empty() {
-                        wrong.push(format!("{keys:?}, {asks:?}: keys still wait after the one that was at work"));
-                    }
+        for (keys, document, draft) in [
+            (letters(&["a", "b", "c", "d"]), "abcd", "abcd"),
+            (letters(&["a", "z", "z", "b"]), "azzb", "azzb"),
+            // One key can type several characters, or one that takes two units.
+            (letters(&["a", "\u{1F600}", "b", "\u{1F600}"]), "a\u{1F600}b\u{1F600}", "a\u{1F600}b\u{1F600}"),
+            (letters(&["´x", "é", "a"]), "´xéa", "´xéa"),
+            // What's after a shortcut can't be told: the draft has what's before.
+            (vec![(LETTER, "a"), (CTRL, ""), (LETTER, "\u{13}"), (LETTER, "b")], "a<shortcut>b", "a"),
+        ] {
+            for asks in (1..60).flat_map(|a| (a..60).map(move |b| [a, b])) {
+                let w = Winit::new(&keys, asks);
+                w.run();
+                if *w.document.borrow() != document {
+                    wrong.push(format!("{asks:?}: the document has {:?}, not {document:?}", w.document.borrow()));
                 }
-                if *w.document.borrow() != all {
-                    wrong.push(format!("{keys:?}, {asks:?}: the document has {:?}", w.document.borrow()));
+                if w.state.get() != [0; 256] {
+                    wrong.push(format!("{document:?}, {asks:?}: a key stays down"));
                 }
-                for (draft, typed) in w.answers.take() {
-                    // Of a key that types two, the second can't be seen before winit has the first.
-                    let short = typed.last().map_or(0, |k| k.len().saturating_sub(1));
-                    let typed = typed.concat();
-                    let is = |n: usize| draft == char::decode_utf16(typed[..typed.len() - n].iter().copied()).flatten().collect::<String>();
-                    if !is(0) && !(short > 0 && is(short)) {
-                        wrong.push(format!("{keys:?}, {asks:?}: the draft has {draft:?} of {:?}", String::from_utf16_lossy(&typed)));
+                for has in w.answers.take() {
+                    // (Winit may have passed on more than can be told ahead.)
+                    if has != draft && !(draft != document && document.starts_with(&has) && has.starts_with(draft)) {
+                        wrong.push(format!("{asks:?}: the draft has {has:?} of {document:?}"));
                     }
                 }
             }
         }
-        assert!(wrong.is_empty(), "{wrong:#?}");
+        assert!(wrong.is_empty(), "{} wrong: {:#?}", wrong.len(), &wrong[..wrong.len().min(12)]);
+    }
+
+    #[test]
+    fn what_unfinished_keys_type_ends_at_a_key_that_does_something_else() {
+        let (down, up, chr, dead) = (WM_KEYDOWN, WM_KEYUP, WM_CHAR, WM_DEADCHAR);
+        let (a, b) = ([(down, 0x41), (chr, 0x61), (up, 0x41)], [(down, 0x42), (chr, 0x62), (up, 0x42)]);
+        let between = |k: &[(u32, usize)]| typed(&[&a[..], k, &b[..]].concat());
+        for (what, keys, text) in [
+            ("Shift", vec![(down, 0x10)], "ab"),
+            ("Enter", vec![(down, 0x0D), (chr, 0x0D)], "a\nb"),
+            ("Backspace", vec![(down, 0x08), (chr, 0x08)], "ab"),
+            ("a dead key and its letter", vec![(down, 0xDD), (dead, 0xB4), (down, 0x45), (chr, 0xE9)], "aéb"),
+            ("an arrow", vec![(down, 0x25), (up, 0x25)], "a"),
+            ("a shortcut", vec![(down, 0x11), (down, 0x5A), (chr, 0x1A)], "a"),
+            ("an input method", vec![(down, 0xE5)], "a"),
+        ] {
+            assert_eq!(between(&keys), text, "{what}");
+        }
     }
 
     #[test]
