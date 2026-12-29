@@ -590,6 +590,9 @@ fn only_short_names_fit(folder: &Path) -> bool {
 
 /// Moves one leftover to Drafts (true) or deletes it (false). After an error it's still where it was.
 fn clear(path: &Path, found: &std::fs::Metadata, written: SystemTime, holds: Holds, drafts: &Path, steps: &Steps) -> Result<bool> {
+    // Until the end, so that no other window copies it too. One that waited
+    // here finds it gone.
+    let _turn = Turn::wait(drafts);
     let mut file = open_found(path, found)?;
     if !(steps.ours)(&file, path)? {
         return Err(ErrorKind::PermissionDenied.into());
@@ -626,8 +629,8 @@ fn clear(path: &Path, found: &std::fs::Metadata, written: SystemTime, holds: Hol
         .and_then(|_| (steps.settle)(drafts));
     let r = match copied {
         // An error doesn't always mean that nothing was deleted, and another
-        // window can have been first: the copy only goes if the original is
-        // surely still there.
+        // window can have been first (if there was no taking turns): the copy
+        // only goes if the original is surely still there.
         Ok(()) => (steps.remove)(path).or_else(|e| if still_holds(path, found, &bytes) { Err(e) } else { Ok(()) }),
         Err(e) => Err(e),
     };
@@ -637,6 +640,50 @@ fn clear(path: &Path, found: &std::fs::Metadata, written: SystemTime, holds: Hol
         return Err(e);
     }
     Ok(true)
+}
+
+/// One window's turn to clear a leftover into this Drafts folder, until it's
+/// dropped. It also ends with the program, however that stops.
+struct Turn {
+    #[cfg(unix)]
+    folder: File,
+    #[cfg(windows)]
+    _turn: win::Turn,
+}
+
+impl Turn {
+    /// Waits for the others. None where the system can't do this: clearing goes
+    /// on all the same, since text that's kept twice is better than text that's lost.
+    fn wait(drafts: &Path) -> Option<Turn> {
+        #[cfg(unix)]
+        {
+            // The folder itself is locked: no file is needed for it.
+            let folder = File::open(drafts).ok()?;
+            while let Err(e) = folder.lock() {
+                if e.kind() != ErrorKind::Interrupted {
+                    return None;
+                }
+            }
+            Some(Turn { folder })
+        }
+        #[cfg(windows)]
+        {
+            win::Turn::wait(drafts).ok().map(|t| Turn { _turn: t })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = drafts;
+            None
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Turn {
+    fn drop(&mut self) {
+        // (Outright: a program that's just being started can have the folder open too.)
+        let _ = self.folder.unlock();
+    }
 }
 
 /// Whether the file that was found is still there, with this in it.
@@ -1195,9 +1242,56 @@ mod win {
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
+        fn CreateMutexW(rules: *const c_void, mine: i32, name: *const u16) -> *mut c_void;
+        fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+        fn ReleaseMutex(handle: *mut c_void) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
         fn GetVolumePathNameW(path: *const u16, root: *mut u16, len: u32) -> i32;
         fn GetDriveTypeW(root: *const u16) -> u32;
         fn GetVolumeInformationW(root: *const u16, name: *mut u16, name_len: u32, serial: *mut u32, longest: *mut u32, flags: *mut u32, kind: *mut u16, kind_len: u32) -> i32;
+    }
+
+    /// See `super::Turn`. Windows doesn't lock folders, so this is a mutex named
+    /// after the folder. Only the thread that waited may end it, so it can't be
+    /// sent to another (nor can its pointer).
+    pub struct Turn(*mut c_void);
+
+    impl Turn {
+        pub fn wait(drafts: &Path) -> Result<Turn> {
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            const INFINITE: u32 = u32::MAX;
+            const WAIT_OBJECT_0: u32 = 0;
+            // The one before stopped in the middle, and it's our turn.
+            const WAIT_ABANDONED: u32 = 0x80;
+            let mut hash = DefaultHasher::new();
+            std::fs::canonicalize(drafts)?.hash(&mut hash);
+            // Global: for all of a person's sessions on this computer.
+            let name: Vec<u16> = format!("Global\\MarkCraft-clearing-{:016x}", hash.finish()).encode_utf16().chain([0]).collect();
+            // SAFETY: the name ends with a zero, and null stands for the usual access rules.
+            let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+            if mutex.is_null() {
+                return Err(Error::last_os_error());
+            }
+            // SAFETY: the handle is open, and closed once: here or when the turn ends.
+            unsafe {
+                if !matches!(WaitForSingleObject(mutex, INFINITE), WAIT_OBJECT_0 | WAIT_ABANDONED) {
+                    let e = Error::last_os_error();
+                    CloseHandle(mutex);
+                    return Err(e);
+                }
+            }
+            Ok(Turn(mutex))
+        }
+    }
+
+    impl Drop for Turn {
+        fn drop(&mut self) {
+            // SAFETY: this thread has the mutex, and the handle is still open.
+            unsafe {
+                ReleaseMutex(self.0);
+                CloseHandle(self.0);
+            }
+        }
     }
 
     /// Only a drive that's built in (not a network or removable one) and has access rules.
@@ -2841,6 +2935,62 @@ pub(crate) mod tests {
         let p = l.leave("my words");
         assert_eq!(clear_steps(&l, true, &|_| Ok(()), &|_| Err(ErrorKind::TimedOut.into())), 0);
         assert_eq!((read(&p).as_str(), l.drafts().len()), ("my words", 0));
+    }
+
+    /// Clears as one of two that are at it together: with its copy made, each
+    /// gives the other a second to get as far, before the original goes.
+    fn clear_beside_another(l: &Left, me: usize) -> usize {
+        let settle = |d: &Path| {
+            std::fs::write(l.dir.0.join(format!("copied-{me}")), "").unwrap();
+            let start = std::time::Instant::now();
+            while !l.dir.0.join(format!("copied-{}", 1 - me)).exists() && start.elapsed() < Duration::from_secs(1) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            sync_folder(d)
+        };
+        clear_steps(l, true, &settle, &|p| std::fs::remove_file(p))
+    }
+
+    #[test]
+    fn two_that_clear_together_keep_a_leftover_once() {
+        let l = Left::new("left-together");
+        let p = l.leave("my words");
+        let moved: usize = std::thread::scope(|s| {
+            let both = [0, 1].map(|me| {
+                let l = &l;
+                s.spawn(move || clear_beside_another(l, me))
+            });
+            both.map(|t| t.join().unwrap()).iter().sum()
+        });
+        assert_eq!((p.exists(), l.drafts(), moved), (false, vec!["my words".to_string()], 1));
+    }
+
+    /// As two windows do, which are programs of their own.
+    #[test]
+    fn two_windows_that_clear_together_keep_a_leftover_once() {
+        const WHERE: &str = "MARKCRAFT_TEST_TOGETHER";
+        const ME: &str = "MARKCRAFT_TEST_TOGETHER_ME";
+        if let Some(dir) = std::env::var_os(WHERE).map(PathBuf::from) {
+            let l = std::mem::ManuallyDrop::new(Left { folder: dir.join("docs"), drafts: dir.join("drafts"), dir: Dir(dir) });
+            clear_beside_another(&l, std::env::var(ME).unwrap().parse().unwrap());
+            return;
+        }
+        let l = Left::new("left-windows");
+        let p = l.leave("my words");
+        let both = ["0", "1"].map(|me| {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "safe_write::tests::two_windows_that_clear_together_keep_a_leftover_once"])
+                .envs([(WHERE, l.dir.0.as_os_str()), (ME, me.as_ref())])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        });
+        for window in both {
+            let out = window.wait_with_output().unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{said}");
+        }
+        assert_eq!((p.exists(), l.drafts()), (false, vec!["my words".to_string()]));
     }
 
     #[test]
