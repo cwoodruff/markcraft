@@ -283,7 +283,10 @@ impl Settings {
     pub fn whose(&self, at: usize, name: Option<&str>) -> Result<usize, Option<String>> {
         // (An earlier version kept only the position. It may have run before the
         // list was edited or, after going back to it, since then: only a name
-        // that's there in both lists is certain.)
+        // that's there in both lists counts. Even that isn't quite certain: if
+        // the list was edited by hand after 1.2.6 last saved the conversation,
+        // `earlier_order` has the edited list, and the position may have meant
+        // another assistant.)
         let now = self.agents.get(at).map(|a| a.name.as_str());
         let name = name.or_else(|| self.earlier_order.get(at).map(String::as_str).filter(|n| now == Some(*n)));
         let found = match name {

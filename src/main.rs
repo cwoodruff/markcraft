@@ -4152,8 +4152,9 @@ impl ToDiscard {
 struct Discard {
     what: ToDiscard,
     /// The open documents of its files when the person agreed: draft id and
-    /// path, the file, and the unsaved text they agreed to throw away.
-    open: Vec<(u64, PathBuf, Touched, Option<String>)>,
+    /// path, the file, the text, and whether that was unsaved: then they agreed
+    /// to throw it away.
+    open: Vec<(u64, PathBuf, Touched, String, bool)>,
     /// The changes that were discarded, once it's done (not those it left alone).
     done: Mutex<Vec<PathBuf>>,
 }
@@ -4253,7 +4254,7 @@ impl App {
             let Some(p) = self.agent_file(i).map(Path::to_path_buf) else { continue };
             let front = i == self.active;
             let (dirty, id) = if front { (self.dirty(), self.draft_id) } else { (self.docs[i].dirty(), self.docs[i].draft_id) };
-            let (mut agreed, mut fate) = (!dirty, None);
+            let (mut agreed, mut fate, mut before) = (!dirty, None, None);
             if let Some(d) = discard {
                 let open = d.open.iter().find(|o| o.0 == id && o.1 == p);
                 let Some(f) = open.map(|o| &o.2).or_else(|| d.what.file_at(&p)) else { continue };
@@ -4262,9 +4263,9 @@ impl App {
                         continue;
                     }
                     let text = if front { &self.text } else { &self.docs[i].text };
-                    agreed |= open.is_some_and(|o| o.3.as_ref() == Some(text));
+                    agreed |= open.is_some_and(|o| o.4 && o.3 == *text);
                 }
-                fate = Some(f.fate);
+                (fate, before) = (Some(f.fate), open.map(|o| o.3.clone()));
             } else if dirty {
                 continue;
             }
@@ -4284,6 +4285,8 @@ impl App {
                 let d = &mut self.docs[i];
                 (&mut d.text, &mut d.saved_text)
             };
+            // (Opened since: what its file had then.)
+            let before = before.unwrap_or_else(|| saved.clone());
             if let Some(raw) = now {
                 *saved = line_endings::plain(&raw).into_owned();
             }
@@ -4294,7 +4297,13 @@ impl App {
                 }
                 text.clone_from(saved);
             } else if text != saved && fate == Some(Fate::Reset) {
-                kept.push(format!("“{}” was changed meanwhile, so its tab keeps that text.", names[i]));
+                let and = match self.auto_save {
+                    // Not in the tab: a deleted file has come back, say.
+                    _ if before == *saved => "keeps that text.",
+                    true => "still has the discarded changes too. Auto Save puts them back in the file.",
+                    false => "still has the discarded changes too. Saving it puts them back in the file.",
+                };
+                kept.push(format!("“{}” was changed meanwhile, so its tab {and}", names[i]));
             }
         }
         if self.folder.is_some() {
@@ -4333,12 +4342,12 @@ impl App {
             let Some(p) = self.agent_file(i).map(Path::to_path_buf) else { continue };
             let Some(file) = what.file_at(&p).cloned() else { continue };
             let (text, dirty) = if i == self.active { (&self.text, self.dirty()) } else { (&self.docs[i].text, self.docs[i].dirty()) };
-            let drops = dirty.then(|| text.clone());
+            let text = text.clone();
             let id = if i == self.active { &mut self.draft_id } else { &mut self.docs[i].draft_id };
             if *id == 0 {
                 *id = extras::new_draft_id();
             }
-            open.push((*id, p, file, drops));
+            open.push((*id, p, file, text, dirty));
         }
         let job = Arc::new(Discard { what, open, done: Mutex::default() });
         self.git_start(ctx, "Discarding…", GitJob::Discard(Arc::clone(&job)), move || {
@@ -7554,6 +7563,7 @@ mod tests {
             if on_disk() != halfway {
                 wrong.push(format!("{what}: saved meanwhile"));
             }
+            app.auto_save = auto;
             finish(&mut app, &ctx, go_on);
             if auto {
                 assert!(app.auto_save_now().is_empty(), "{what}");
@@ -7572,11 +7582,50 @@ mod tests {
             if got != want {
                 wrong.push(format!("{what}: {got:?}, wanted {want:?}"));
             }
-            let said = app.git_ui.status.as_ref().unwrap().0.contains("a.md");
-            assert_eq!(said, after && !stays, "{what}: {:?}", app.git_ui.status);
+            let said = match (stays, after, new, auto) {
+                (true, ..) => "some stay",
+                (_, false, ..) => "Changes discarded.",
+                (_, _, true, _) => "Changes discarded.\nWhat was typed in “a.md” meanwhile is kept in an untitled document.",
+                (.., true) => "Changes discarded.\n“a.md” was changed meanwhile, so its tab still has the discarded changes too. Auto Save puts them back in the file.",
+                (.., false) => "Changes discarded.\n“a.md” was changed meanwhile, so its tab still has the discarded changes too. Saving it puts them back in the file.",
+            };
+            assert_eq!(app.git_ui.status.as_ref().unwrap().0, said, "{what}");
         }
         let _ = std::fs::remove_dir_all(&dir);
         assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    /// Each file typed in meanwhile gets its own line, which says that the
+    /// discarded changes are in its tab only if they are.
+    #[test]
+    fn a_discard_says_which_tabs_still_have_the_discarded_changes() {
+        let dir = std::env::temp_dir().join(format!("markcraft-discard-says-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::for_test();
+        let files = ["a.md", "b.md", "quiet.md", "deleted.md"].map(|f| dir.join(f));
+        for (f, text) in files.iter().zip(["edited", "edited", "edited", "committed"]) {
+            std::fs::write(f, text).unwrap();
+            app.open_file(&ctx, f);
+        }
+        std::fs::remove_file(&files[3]).unwrap();
+        let mut list: Vec<_> = files.iter().map(|f| change(f, git::Kind::Modified)).collect();
+        list[3].kind = git::Kind::Deleted;
+        let all = files.clone();
+        let go_on = half_discarded(&mut app, &ctx, list, move || all.iter().for_each(|f| std::fs::write(f, "committed").unwrap()), vec![]);
+        app.docs[0].text.push('!');
+        app.docs[1].text.push('!');
+        app.text.push('!'); // deleted.md, in front
+        finish(&mut app, &ctx, go_on);
+        assert_eq!(
+            app.git_ui.status.as_ref().unwrap().0,
+            "Changes to 4 files discarded.\n\
+             “a.md” was changed meanwhile, so its tab still has the discarded changes too. Saving it puts them back in the file.\n\
+             “b.md” was changed meanwhile, so its tab still has the discarded changes too. Saving it puts them back in the file.\n\
+             “deleted.md” was changed meanwhile, so its tab keeps that text."
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The other files a discard touches or doesn't: the old name of a renamed
