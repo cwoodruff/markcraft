@@ -1090,9 +1090,23 @@ fn look_for(name: &str, url: &str, model: &mut String, w: &Waker) -> Result<Opti
         Err(Trouble::Odd(what)) => Err(format!("The server at {url} didn't answer as {name} should ({what}). Check the address.")),
         Err(Trouble::Down) => {
             let hint = if name.to_lowercase().contains("ollama") { "Start it with the Ollama app or `ollama serve`." } else { "Start its server first." };
-            Err(format!("{name} isn't running at {url}. {hint}"))
+            Err(format!("{name} isn't running at {url}. {hint}{}", local_network_hint(url)))
         }
     }
+}
+
+/// What else can be wrong when a server in the person's own network doesn't
+/// answer: macOS (from 15 on) asks before an app may connect to one, and
+/// connections just fail until that's allowed. "" for other addresses and systems.
+fn local_network_hint(url: &str) -> &'static str {
+    let near = match url::Url::parse(url).ok().as_ref().and_then(url::Url::host) {
+        Some(url::Host::Domain(d)) => d.ends_with(".local") || (d != "localhost" && !d.contains('.')),
+        Some(url::Host::Ipv4(ip)) => ip.is_private() || ip.is_link_local(),
+        // (fc00::/7 and fe80::/10.)
+        Some(url::Host::Ipv6(ip)) => ip.segments()[0] & 0xfe00 == 0xfc00 || ip.segments()[0] & 0xffc0 == 0xfe80,
+        None => false,
+    };
+    if cfg!(target_os = "macos") && near { " If it is running, allow MarkCraft in System Settings > Privacy & Security > Local Network, then try again." } else { "" }
 }
 
 fn connected_note(name: &str, model: &str, other: &Option<String>) -> String {
@@ -1147,8 +1161,18 @@ fn local_run(def: AgentDef, rx: Receiver<Cmd>, w: Waker, cancel: Arc<AtomicBool>
                         }
                     }
                 }
+                let before = history.len();
                 history.push(json!({ "role": "user", "content": text }));
-                let r = local_turn(&url, &model, &mut history, &mut tools_ok, &w, &cancel);
+                let mut r = local_turn(&url, &model, &mut history, &mut tools_ok, &w, &cancel);
+                if r.is_err() && cancel.load(Ordering::Relaxed) {
+                    r = Ok("cancelled".into());
+                }
+                // A message without its answer isn't sent again with the next
+                // one. All of the turn goes, so that no tool call is left
+                // without its result.
+                if !matches!(&r, Ok(reason) if reason != "cancelled") {
+                    history.truncate(before);
+                }
                 match r {
                     Ok(reason) => w.send(Ev::Done(reason)),
                     Err(e) => w.send(Ev::Error(e)),
@@ -1161,42 +1185,61 @@ fn local_run(def: AgentDef, rx: Receiver<Cmd>, w: Waker, cancel: Arc<AtomicBool>
 /// One turn with a local model: stream its reply, run the tools it calls,
 /// and go round again until it answers without tools.
 fn local_turn(url: &str, model: &str, history: &mut Vec<Value>, tools_ok: &mut bool, w: &Waker, cancel: &AtomicBool) -> Result<String, String> {
+    // What was said before this turn (without the system message), in bytes.
+    let earlier: usize = history.iter().rev().skip(1).filter(|m| m["role"] != "system").map(|m| m.to_string().len()).sum();
     for _round in 0..10 {
+        // Stopped, or MarkCraft closed, while a tool waited for the person.
+        if cancel.load(Ordering::Relaxed) {
+            return Ok("cancelled".into());
+        }
         let mut body = json!({ "model": model, "messages": history, "stream": true });
         if *tools_ok {
             body["tools"] = local_tools();
         }
-        let resp = http_agent().post(&format!("{url}/chat/completions")).set("Content-Type", "application/json").send_string(&body.to_string());
+        let body = body.to_string();
+        let resp = http_agent().post(&format!("{url}/chat/completions")).set("Content-Type", "application/json").send_string(&body);
         let resp = match resp {
             Ok(r) => r,
             Err(ureq::Error::Status(401 | 403, _)) => return Err(format!("The server at {url} requires an API key, and MarkCraft can't send one yet.")),
-            Err(ureq::Error::Status(_, r)) => {
+            Err(ureq::Error::Status(code, r)) => {
                 let msg = r.into_string().unwrap_or_default();
-                if *tools_ok && msg.to_lowercase().contains("tool") {
+                if *tools_ok && too_long(&msg).is_none() && msg.to_lowercase().contains("tool") {
                     // This model can't use tools: answer-only from now on.
                     *tools_ok = false;
                     w.send(Ev::Thought("This model can't use tools, so it can answer but can't edit the document.\n".into()));
                     continue;
                 }
-                return Err(format!("The model at {url} refused: {}", short(&msg)));
+                return Err(refusal(url, Some(code), &msg, earlier, body.len()));
             }
-            Err(e) => return Err(format!("Couldn't reach the model at {url}: {}", e.kind())),
+            Err(e) => return Err(format!("Couldn't reach the model at {url}: {}.{}", e.kind(), local_network_hint(url))),
         };
         let mut content = String::new();
         let mut think = ThinkSplit::default();
         // Tool calls arrive in pieces, by index.
         let mut calls: Vec<(String, String, String)> = Vec::new();
+        // Why it ended, once it says so ("length": it was cut off).
+        let mut finish = String::new();
         for line in BufReader::new(resp.into_reader()).lines() {
             if cancel.load(Ordering::Relaxed) {
                 return Ok("cancelled".into());
             }
-            let Ok(line) = line else { break };
+            let line = match line {
+                Ok(line) => line,
+                Err(_) if !finish.is_empty() => break,
+                Err(_) => return Err(format!("The connection to the model at {url} broke off before its answer was complete. Send your message again.")),
+            };
             let Some(data) = line.strip_prefix("data:") else { continue };
             let data = data.trim();
             if data == "[DONE]" {
                 break;
             }
             let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
+            if !v["error"].is_null() {
+                return Err(refusal(url, None, data, earlier, body.len()));
+            }
+            if let Some(why) = v["choices"][0]["finish_reason"].as_str() {
+                finish = why.into();
+            }
             let delta = &v["choices"][0]["delta"];
             for key in ["reasoning_content", "reasoning"] {
                 if let Some(t) = delta[key].as_str() {
@@ -1227,9 +1270,10 @@ fn local_turn(url: &str, model: &str, history: &mut Vec<Value>, tools_ok: &mut b
                 }
             }
         }
-        if calls.is_empty() {
+        // (A tool call that was cut off isn't run: its text may be missing.)
+        if calls.is_empty() || finish == "length" {
             history.push(json!({ "role": "assistant", "content": content }));
-            return Ok("end_turn".into());
+            return Ok(if finish == "length" { "max_tokens" } else { "end_turn" }.into());
         }
         let tool_calls: Vec<Value> = calls
             .iter()
@@ -1241,6 +1285,9 @@ fn local_turn(url: &str, model: &str, history: &mut Vec<Value>, tools_ok: &mut b
             .collect();
         history.push(json!({ "role": "assistant", "content": content, "tool_calls": tool_calls }));
         for (k, (_, name, args)) in calls.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok("cancelled".into());
+            }
             let id = tool_calls[k]["id"].as_str().unwrap_or("").to_string();
             let a: Value = serde_json::from_str(args).unwrap_or(json!({}));
             let step = format!("t{}-{k}", history.len());
@@ -1252,6 +1299,84 @@ fn local_turn(url: &str, model: &str, history: &mut Vec<Value>, tools_ok: &mut b
         }
     }
     Ok("max_turn_requests".into())
+}
+
+/// What to say when a local server refuses a request. `earlier` and `whole`:
+/// the bytes of the conversation before this turn, and of the whole request.
+fn refusal(url: &str, code: Option<u16>, body: &str, earlier: usize, whole: usize) -> String {
+    let Some((limit, size)) = too_long(body) else {
+        return match (server_says(body), code) {
+            (Some(why), _) => format!("The model at {url} refused: {why}"),
+            (None, Some(code)) => format!("The model at {url} refused the request (error {code})."),
+            (None, None) => format!("The model at {url} refused the request."),
+        };
+    };
+    // Would the message fit without the conversation before it?
+    let own = whole.saturating_sub(earlier);
+    let new_session = match (limit, size) {
+        (Some(limit), Some(size)) => earlier > 0 && size as u128 * (own as u128) < limit as u128 * whole as u128,
+        _ => earlier > own,
+    };
+    let numbers = match (limit, size) {
+        (Some(l), Some(s)) => format!(": {} tokens, and it takes at most {} (1,000 tokens are about 750 words)", thousands(s), thousands(l)),
+        (Some(l), None) => format!(": it takes at most {} tokens (about {} words)", thousands(l), thousands(l / 4 * 3)),
+        _ => String::new(),
+    };
+    if new_session {
+        format!("This conversation has grown too long for this model{numbers}. Start a new session with New at the top of the panel, and send your message again there.")
+    } else {
+        format!("The document and conversation are too long for this model{numbers}. Send less: choose Selection or Section under the message box. Or use a model with a larger limit.")
+    }
+}
+
+/// Whether a server refused a request for its length, with the model's limit
+/// and the request's size in tokens if it says them.
+fn too_long(body: &str) -> Option<(Option<u64>, Option<u64>)> {
+    const SIGNS: [&str; 10] = [
+        "maximum context", "context length", "context_length", "context window", "context size", "context_size", "n_ctx", "prompt is too long", "prompt too long", "too many tokens",
+    ];
+    let low = body.to_lowercase();
+    SIGNS.iter().find(|s| low.contains(**s))?;
+    let v: Value = serde_json::from_str(body).unwrap_or_default();
+    if let Some(limit) = v["error"]["n_ctx"].as_u64() {
+        return Some((Some(limit), v["error"]["n_prompt_tokens"].as_u64()));
+    }
+    let text = server_says(body).unwrap_or_default().to_lowercase();
+    let number = |w: &str| w.trim_matches(|c: char| !c.is_alphanumeric()).replace(',', "").parse::<u64>().ok();
+    let numbers = |t: &str| t.split_whitespace().filter_map(number).collect::<Vec<_>>();
+    // "31204 tokens > 24576 maximum"
+    if let Some((a, b)) = text.split_once(" > ") {
+        if let (Some(size), Some(limit)) = (numbers(a).pop(), numbers(b).first()) {
+            return Some((Some(*limit), Some(size)));
+        }
+    }
+    let limit = SIGNS.iter().find_map(|s| numbers(text.split_once(s)?.1).first().copied());
+    // (Longer numbers are a date or an id.)
+    let size = limit.and_then(|l| numbers(&text).into_iter().find(|n| *n > l && *n < 100_000_000));
+    Some((limit, size))
+}
+
+/// The message in a server's refusal, as text: from the usual JSON forms, or
+/// the reply itself unless that's a web page or other JSON.
+fn server_says(body: &str) -> Option<String> {
+    let text = match serde_json::from_str::<Value>(body) {
+        Ok(Value::String(t)) => t,
+        Ok(v) => [&v["error"]["message"], &v["error"], &v["message"], &v["detail"], &v["detail"][0]["msg"]].into_iter().find_map(Value::as_str)?.to_string(),
+        Err(_) if body.trim_start().starts_with(['<', '{', '[']) => return None,
+        Err(_) => body.to_string(),
+    };
+    let one = text.split(|c: char| c.is_whitespace() || c.is_control()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+    match one.chars().count() {
+        0 => None,
+        n if n > 300 => Some(format!("{}…", one.chars().take(300).collect::<String>())),
+        _ => Some(one),
+    }
+}
+
+/// 24576 as "24,576".
+fn thousands(n: u64) -> String {
+    let d = n.to_string();
+    d.char_indices().map(|(i, c)| if i > 0 && (d.len() - i) % 3 == 0 { format!(",{c}") } else { c.to_string() }).collect()
 }
 
 fn tool_title(name: &str, a: &Value) -> String {
@@ -1421,7 +1546,7 @@ pub fn diff(old: &str, new: &str) -> Vec<DiffLine> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1853,6 +1978,198 @@ mod tests {
         assert_eq!(said("MTPLX", &omlx), (false, format!("oMLX is answering at {omlx}, not MTPLX. It {key}")));
         assert_eq!(said("oMLX", &omlx), (false, format!("oMLX at {omlx} {key}")));
         assert_eq!(said("MTPLX", &plain), (false, format!("MTPLX at {plain} {key}")));
+    }
+
+    #[test]
+    fn a_refusal_is_said_in_plain_words() {
+        let say = |body: &str| refusal("U", Some(400), body, 0, 1000);
+        let less = "Send less: choose Selection or Section under the message box. Or use a model with a larger limit.";
+        let both = format!("The document and conversation are too long for this model: 31,204 tokens, and it takes at most 24,576 (1,000 tokens are about 750 words). {less}");
+        for body in [
+            r#"{"error":{"message":"This model's maximum context length is 24576 tokens. However, you requested 31204 tokens (30180 in the messages, 1024 in the tools).","code":"context_length_exceeded"}}"#,
+            r#"{"error":{"message":"This model's maximum context length is 24,576 tokens. However, your request has 31,204 input tokens."}}"#,
+            r#"{"error":{"code":400,"message":"the request exceeds the available context size, try increasing it","n_prompt_tokens":31204,"n_ctx":24576}}"#,
+            r#"{"error":"request (31204 tokens) exceeds the available context size (24576 tokens)"}"#,
+            r#"{"detail":"Prompt too long: 31204 tokens exceeds max context window of 24576 tokens"}"#,
+            "prompt is too long: 31204 tokens > 24576 maximum",
+        ] {
+            assert_eq!(say(body), both, "{body}");
+        }
+        assert_eq!(say(r#"{"error":{"message":"This model's maximum context length is 24576 tokens."}}"#), format!("The document and conversation are too long for this model: it takes at most 24,576 tokens (about 18,432 words). {less}"));
+        assert_eq!(say(r#"{"error":{"message":"Too long","code":"context_length_exceeded"}}"#), format!("The document and conversation are too long for this model. {less}"));
+        // When the earlier conversation is what makes it too long.
+        let new = "Start a new session with New at the top of the panel, and send your message again there.";
+        let long = r#"{"error":{"message":"maximum context length is 24576 tokens, you requested 31204 tokens"}}"#;
+        assert!(refusal("U", None, long, 500, 1000).ends_with(new));
+        assert!(refusal("U", None, long, 100, 1000).ends_with(less), "it wouldn't fit there either");
+        assert!(refusal("U", None, "context_length_exceeded", 600, 1000).ends_with(new));
+        for (body, want) in [
+            (r#"{"error":{"message":"Model \"q\" isn't\nloaded."}}"#, r#"The model at U refused: Model "q" isn't loaded."#),
+            (r#"{"error":"model requires more system memory"}"#, "The model at U refused: model requires more system memory"),
+            (r#"{"object":"error","message":"no"}"#, "The model at U refused: no"),
+            (r#"{"detail":[{"msg":"Field required"}]}"#, "The model at U refused: Field required"),
+            ("Bad Request", "The model at U refused: Bad Request"),
+            ("<html>x</html>", "The model at U refused the request (error 400)."),
+            (r#"{"status":7}"#, "The model at U refused the request (error 400)."),
+            ("", "The model at U refused the request (error 400)."),
+        ] {
+            assert_eq!(say(body), want, "{body}");
+        }
+    }
+
+    #[test]
+    fn the_local_network_setting_is_only_mentioned_where_it_matters() {
+        let mac = cfg!(target_os = "macos");
+        for (host, near) in [
+            ("192.168.1.20:8000", mac), ("10.0.0.5", mac), ("169.254.3.4", mac), ("studio.local", mac), ("studio", mac), ("[fe80::1]", mac), ("[fd12::1]", mac),
+            ("localhost:8000", false), ("127.0.0.1", false), ("[::1]", false), ("8.8.8.8", false), ("example.com", false), ("[2001:db8::1]", false),
+        ] {
+            assert_eq!(local_network_hint(&format!("http://{host}/v1")).contains("Local Network"), near, "{host}");
+        }
+    }
+
+    /// A model server that gives each chat request the next of `replies` (a
+    /// status line and a body; "CUT" in the body breaks the connection there;
+    /// without a status line there's no answer), and sends on what it was asked.
+    pub(crate) fn chat_server(replies: &'static [(&'static str, &'static str)]) -> (String, Receiver<Value>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", l.local_addr().unwrap());
+        let (tx, asked) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut replies = replies.iter();
+            for s in l.incoming() {
+                let mut s = s.unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let head: Vec<String> = r.by_ref().lines().map_while(Result::ok).take_while(|l| !l.is_empty()).collect();
+                let len = head.iter().find_map(|l| l.to_lowercase().strip_prefix("content-length:").map(|n| n.trim().parse::<usize>().unwrap()));
+                let mut body = vec![0; len.unwrap_or(0)];
+                let _ = r.read_exact(&mut body);
+                let (status, reply) = if head[0].contains("/models") {
+                    ("200 OK", r#"{"data":[{"id":"q"}]}"#)
+                } else {
+                    let _ = tx.send(serde_json::from_slice(&body).unwrap());
+                    *replies.next().unwrap_or(&("500 No more replies", ""))
+                };
+                if status.is_empty() {
+                    continue;
+                }
+                let _ = write!(s, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", reply.len(), reply.split("CUT").next().unwrap());
+            }
+        });
+        (url, asked)
+    }
+
+    const OK: &str = "200 OK";
+    const HELLO: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\ndata: [DONE]\n\n";
+    const TWO_CALLS: &str = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"a\",\"function\":{\"name\":\"read_document\",\"arguments\":\"{}\"}},{\"index\":1,\"id\":\"b\",\"function\":{\"name\":\"save_document\",\"arguments\":\"{}\"}}]}}]}\n\ndata: [DONE]\n\n";
+    const TOO_LONG: (&str, &str) = ("400 Bad Request", r#"{"error":{"message":"This model's maximum context length is 24576 tokens. However, you requested 31204 tokens (1024 in the tools)."}}"#);
+
+    fn chat_with(url: &str) -> Conn {
+        let def = AgentDef { url: url.into(), model: "q".into(), ..default_agents().pop().unwrap() };
+        connect(&def, PathBuf::new(), DocInfo { path: PathBuf::new() }, Default::default())
+    }
+
+    /// Sends a message, answers the tools, and gives how the turn ended.
+    /// `stop`: the person stops it when it asks to save.
+    fn say(conn: &Conn, text: &str, stop: bool) -> Result<String, String> {
+        conn.tx.send(Cmd::Prompt(text.into())).unwrap();
+        loop {
+            match conn.rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap() {
+                Ev::ReadDoc { reply } => drop(reply.send("the document".into())),
+                Ev::Action { reply, .. } => {
+                    if stop {
+                        conn.stop();
+                    }
+                    drop(reply.send(Ok("Saved.".into())));
+                }
+                Ev::Done(r) => return Ok(r),
+                Ev::Error(e) => return Err(e),
+                _ => {}
+            }
+        }
+    }
+
+    /// Each message of a request: who said it, and what.
+    fn messages(asked: &Receiver<Value>) -> Vec<String> {
+        let v = asked.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
+        v["messages"].as_array().unwrap()[1..].iter().map(|m| format!("{}: {}", m["role"].as_str().unwrap(), m["content"].as_str().unwrap())).collect()
+    }
+
+    #[test]
+    fn what_was_never_answered_isnt_sent_again() {
+        // (the replies to the turn that fails, how it ends, whether it's stopped)
+        let cases: [(&'static [(&str, &str)], &str, bool); 9] = [
+            (&[(OK, HELLO), ("", ""), (OK, HELLO)], "Couldn't reach the model", false),
+            (&[(OK, HELLO), (OK, TWO_CALLS), ("", ""), (OK, HELLO)], "Couldn't reach the model", false),
+            (&[(OK, HELLO), TOO_LONG, (OK, HELLO)], "31,204", false),
+            (&[(OK, HELLO), (OK, TWO_CALLS), TOO_LONG, (OK, HELLO)], "24,576", false),
+            (&[(OK, HELLO), (OK, "data: {\"error\":{\"message\":\"out of memory\"}}\n\n"), (OK, HELLO)], "refused: out of memory", false),
+            (&[(OK, HELLO), (OK, "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\nCUTlo"), (OK, HELLO)], "broke off", false),
+            (&[(OK, HELLO), (OK, "CUTx"), (OK, HELLO)], "broke off", false),
+            (&[(OK, HELLO), ("401 Unauthorized", "SECRET"), (OK, HELLO)], "requires an API key", false),
+            (&[(OK, HELLO), (OK, TWO_CALLS), (OK, HELLO)], "cancelled", true),
+        ];
+        for (replies, how, stop) in cases {
+            let (url, asked) = chat_server(replies);
+            let conn = chat_with(&url);
+            assert_eq!(say(&conn, "first", false), Ok("end_turn".into()));
+            messages(&asked);
+            let end = say(&conn, "LONG", stop);
+            assert_eq!(end.is_ok(), stop, "{how}: {end:?}");
+            let end = end.unwrap_or_else(|e| e);
+            assert!(end.contains(how) && !end.contains("SECRET") && !end.contains('{'), "{how}: {end}");
+            for _ in 0..replies.len() - 2 {
+                messages(&asked);
+            }
+            assert_eq!(say(&conn, "short", false), Ok("end_turn".into()), "{how}");
+            assert_eq!(messages(&asked), ["user: first", "assistant: Hello", "user: short"], "{how}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_for_length_that_mentions_tools_doesnt_turn_them_off() {
+        let (url, asked) = chat_server(&[TOO_LONG, (OK, HELLO)]);
+        let conn = chat_with(&url);
+        assert!(say(&conn, "LONG", false).is_err());
+        assert!(say(&conn, "short", false).is_ok());
+        for _ in 0..2 {
+            assert!(asked.recv().unwrap()["tools"].is_array());
+        }
+    }
+
+    #[test]
+    fn nothing_is_sent_after_markcraft_closed() {
+        let (url, asked) = chat_server(&[(OK, TWO_CALLS), (OK, HELLO)]);
+        let conn = chat_with(&url);
+        conn.tx.send(Cmd::Prompt("x".into())).unwrap();
+        let reply = loop {
+            match conn.rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap() {
+                Ev::ReadDoc { reply } => drop(reply.send("the document".into())),
+                Ev::Action { reply, .. } => break reply,
+                _ => {}
+            }
+        };
+        messages(&asked);
+        // The app's own order: the connection goes, then the open card.
+        drop(conn);
+        drop(reply);
+        assert!(asked.recv_timeout(std::time::Duration::from_secs(1)).is_err(), "one more request");
+    }
+
+    #[test]
+    fn a_tool_call_that_was_cut_off_isnt_run() {
+        const CUT: &str = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"a\",\"function\":{\"name\":\"replace_document\",\"arguments\":\"{\\\"text\\\": \\\"# On\"}}]},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n";
+        let (url, _asked) = chat_server(&[(OK, CUT)]);
+        let conn = chat_with(&url);
+        conn.tx.send(Cmd::Prompt("x".into())).unwrap();
+        loop {
+            match conn.rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap() {
+                Ev::WriteDoc { text, .. } => panic!("it would put in {text:?}"),
+                Ev::Done(r) => break assert_eq!(r, "max_tokens"),
+                Ev::Error(e) => panic!("{e}"),
+                _ => {}
+            }
+        }
     }
 
     #[test]

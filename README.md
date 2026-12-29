@@ -137,6 +137,15 @@ The newest release is always on the
   one; that includes conversations from earlier versions.
 - Assistant: a damaged file with your conversations (`agent-sessions.json`) is
   left as it is too, and the panel says so.
+- Assistant, local models: when a document or a conversation is too long for the
+  model, MarkCraft says so in plain words, with the model's limit if the server
+  gives it. The conversation then goes on: a message that failed or that you
+  stopped still shows, but isn't sent to the model again, so repeat it if it
+  still matters. An answer cut off at the model's limit is marked. Quitting while
+  a question of the assistant waits no longer sends one more request.
+- On the Mac, the question whether MarkCraft may connect to devices in your
+  network now says what it's for: a model server on another computer. If that
+  server can't be reached, MarkCraft names the setting to check.
 
 ### 1.2.6
 - Assistant: closing or quitting MarkCraft now says so when the assistant has

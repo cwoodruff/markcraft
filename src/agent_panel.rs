@@ -1416,6 +1416,11 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
                     items.push(Item::Note("Stopped.".into()));
                 } else if reason == "refusal" {
                     items.push(Item::Note("The agent declined.".into()));
+                } else if reason == "max_tokens" {
+                    items.push(Item::Note("The answer was cut off: the model reached its length limit.".into()));
+                }
+                if reason == "cancelled" {
+                    self.agent_forgets(false);
                 }
                 self.agent_watch_end(ctx);
                 self.agent_close_waiting();
@@ -1435,9 +1440,24 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
                 self.agent_watch_end(ctx);
                 self.agent_close_waiting();
                 // The message may not have reached the agent.
-                self.agent.aim.knows.clear();
-                self.agent.aim.knew.clear();
+                self.agent_forgets(true);
             }
+        }
+    }
+
+    /// A local model no longer has what was said in a turn that failed or was
+    /// stopped (see `local_run`). It still has the turns before. Of another
+    /// agent that isn't known, so after a failure it's taken to have nothing.
+    fn agent_forgets(&mut self, failed: bool) {
+        let local = self.agent.conn.as_ref().is_some_and(|c| c.def.kind == Kind::Local);
+        let aim = &mut self.agent.aim;
+        if local {
+            for (id, text) in aim.knows.drain() {
+                aim.knew.entry(id).or_insert(text);
+            }
+        } else if failed {
+            aim.knows.clear();
+            aim.knew.clear();
         }
     }
 
@@ -4315,6 +4335,59 @@ read -r l; printf '%s\n' '{{"id":101,"method":"fs/write_text_file","params":{{"p
             assert_eq!(app.text, better);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn a_local_model_doesnt_know_a_text_from_a_turn_that_failed_or_was_stopped() {
+        for end in [Ev::Done("cancelled".into()), Ev::Error("refused".into())] {
+            let (dir, ctx, mut app) = asked_about_a("forgets", false, true);
+            let all = "first words\nlast words\n";
+            app.text = all.into();
+            app.agent_event(&ctx, Ev::Done("end_turn".into()));
+            ask(&ctx, &mut app, false, true);
+            app.agent_event(&ctx, end);
+            // The next message has only a part: a whole new text has to ask.
+            app.last_selection = Some((app.editor_ids()[0], 0, 5));
+            app.agent.settings.scope = Scope::Selection;
+            ask(&ctx, &mut app, false, true);
+            let (answer, _reply) = send(&ctx, &mut app, write("better\n", false));
+            assert_eq!((app.text.as_str(), answer), (all, None));
+            assert!(app.agent.items.iter().any(|i| matches!(i, Item::User(_))), "what the person wrote stays");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_conversation_that_was_refused_goes_on_after_a_restart() {
+        in_own_home("a_conversation_that_was_refused_goes_on_after_a_restart", |agents, sessions| {
+            const HELLO: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\ndata: [DONE]\n\n";
+            const NO: (&str, &str) = ("400 Bad Request", r#"{"error":{"message":"maximum context length is 24576 tokens, you requested 31204 tokens"}}"#);
+            let (url, asked) = agent::tests::chat_server(&[NO, ("200 OK", HELLO), ("200 OK", HELLO)]);
+            let list = serde_json::json!({ "offered": ["MTPLX"], "agents": [{ "name": "My box", "kind": "local", "url": url, "model": "q" }] });
+            std::fs::write(agents, list.to_string()).unwrap();
+            let ctx = egui::Context::default();
+            let say = |app: &mut App, text: &str| {
+                app.agent_say(&ctx, text);
+                let start = Instant::now();
+                while app.agent.busy {
+                    assert!(start.elapsed() < Duration::from_secs(30));
+                    app.agent_poll(&ctx);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                asked.recv().unwrap()["messages"].to_string()
+            };
+            let mut app = started();
+            assert!(say(&mut app, "LONG").contains("LONG"));
+            assert!(shown_words(&mut app).contains("too long for this model"));
+            // In the same run, and after a restart.
+            for app in [&mut app, &mut started()] {
+                assert!(shown_words(app).contains("LONG"), "the person still sees it");
+                let sent = say(app, "short");
+                assert!(sent.contains("short") && !sent.contains("LONG"), "{sent}");
+                assert!(matches!(app.agent.items.last(), Some(Item::Agent(t)) if t == "Hello"));
+            }
+            assert!(std::fs::read_to_string(sessions).unwrap().contains("LONG"));
+        });
     }
 
     #[test]
