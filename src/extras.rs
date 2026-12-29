@@ -1548,7 +1548,28 @@ impl App {
     /// Copies every document with unsaved changes, or with an assistant at
     /// work on its file, to its draft now. Not once closing was agreed to:
     /// what's still unsaved then was given up.
+    ///
+    /// While someone signs out of Windows in the middle of a key, the draft also
+    /// has what's typed but still on its way (`ahead`). The document doesn't, or
+    /// it would come twice; a draft that has it stays until it has come.
     pub(crate) fn write_drafts(&mut self) {
+        let Some(ahead) = self.ahead.as_mut().filter(|a| a.tab == self.active) else { return self.write_drafts_now() };
+        if self.typing_waits {
+            // What comes first isn't in the document yet.
+            if !ahead.written {
+                self.write_drafts_now();
+            }
+            return;
+        }
+        ahead.written = true;
+        let at = self.text.char_indices().nth(ahead.at).map_or(self.text.len(), |(i, _)| i);
+        let with = [&self.text[..at], &ahead.text, &self.text[at..]].concat();
+        let text = std::mem::replace(&mut self.text, with);
+        self.write_drafts_now();
+        self.text = text;
+    }
+
+    fn write_drafts_now(&mut self) {
         if self.allow_close {
             return;
         }
