@@ -196,9 +196,11 @@ Known issues:
   push, clone, discard changes or switch branches, because Git may ask for a
   password there. Wait until it's gone before you type.
 - On Windows and Linux, **Discard** deletes new files for good, although its
-  question says they go to the Trash. Only the Mac moves them there. A renamed
-  file counts as new: its renamed copy is deleted, and the old one comes back as
-  it was in the last commit.
+  question says they go to the Trash. Only the Mac moves them there. If Git
+  lists a file as renamed (R), its renamed copy is deleted too, and the old one
+  comes back as it was in the last commit. A file renamed outside Git usually
+  shows as one new and one deleted file: discarding only the new one doesn't
+  bring the old one back.
 
 ### 1.2.5
 - Windows: closing MarkCraft while it's minimized, with unsaved text to ask
