@@ -823,8 +823,9 @@ impl App {
 /// the copy is removed once the document is saved (or its changes undone).
 #[derive(Default)]
 pub struct Drafts {
-    /// What was last written for each draft id.
-    written: HashMap<u64, u64>,
+    /// What was last written for each draft id, and if an assistant could
+    /// change (or had changed) its file then.
+    written: HashMap<u64, (u64, bool)>,
     last_tick: f64,
     /// The text's fingerprint last frame and when it last changed (Auto Save waits for a pause).
     last_hash: u64,
@@ -878,6 +879,44 @@ pub struct DraftInfo {
     pub shown: Option<std::time::SystemTime>,
     /// Such text whose lines all ended with `\r\n` in its file.
     pub crlf: bool,
+    /// For a draft kept because of an assistant's work on its file: what the
+    /// file has now.
+    pub assistant: Option<FileNow>,
+}
+
+/// The file of a draft that was kept because of an assistant's work on it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FileNow {
+    /// The same text as the draft.
+    Same,
+    /// Other text, written after the draft.
+    Changed,
+    /// Other text, which may be the assistant's or just older than the draft.
+    Differs,
+}
+
+impl FileNow {
+    fn of(draft: &Path, file: &Path) -> Option<FileNow> {
+        let text = |p: &Path| std::fs::read_to_string(p).ok();
+        let time = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        let (kept, now) = (text(draft)?, text(file)?);
+        Some(if crate::line_endings::plain(&kept) == crate::line_endings::plain(&now) {
+            FileNow::Same
+        } else if time(file)? > time(draft)? {
+            FileNow::Changed
+        } else {
+            FileNow::Differs
+        })
+    }
+
+    /// What the recovery window says about it.
+    fn note(self) -> Option<&'static str> {
+        match self {
+            FileNow::Same => None,
+            FileNow::Changed => Some("The assistant changed this file after this copy was made. Recover, then save, to undo its change. Delete keeps its version."),
+            FileNow::Differs => Some("An assistant was at work on this file and may have changed it. This copy has your text: Recover, then save, to put it in the file. Delete keeps the file as it is."),
+        }
+    }
 }
 
 /// How often drafts are written (seconds), and how long Auto Save waits
@@ -935,6 +974,7 @@ pub fn list_drafts(dir: &Path) -> Vec<DraftInfo> {
         let mut path = None;
         let mut owner = None;
         let (mut left_in, mut written, mut shown) = (None, None, None);
+        let mut flagged = false;
         let time = |v: &str| v.parse().ok().and_then(|s| std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(s)));
         let named = f.file_name().is_some_and(|n| n.to_string_lossy().starts_with(LEFT));
         let unfinished = named || meta.lines().any(|l| l.starts_with("from="));
@@ -954,13 +994,16 @@ pub fn list_drafts(dir: &Path) -> Vec<DraftInfo> {
                 written = time(v);
             } else if let Some(v) = l.strip_prefix("shown=") {
                 shown = time(v);
+            } else if l == "assistant=1" {
+                flagged = true;
             }
         }
         let crlf = unfinished && meta.contains(&format!("\n{CRLF_NOTE}"));
         let text = std::fs::read_to_string(&f).unwrap_or_default();
         let preview: String = text.lines().map(str::trim).filter(|l| !l.is_empty()).take(2).collect::<Vec<_>>().join(" ").chars().take(120).collect();
         let when = e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
-        out.push(DraftInfo { file: f, title, path, when, preview, owner, unfinished, left_in, written, shown, crlf });
+        let assistant = path.as_ref().filter(|_| flagged).and_then(|p| FileNow::of(&f, p));
+        out.push(DraftInfo { file: f, title, path, when, preview, owner, unfinished, left_in, written, shown, crlf, assistant });
     }
     out.sort_by(|a, b| b.when.cmp(&a.when));
     out
@@ -1123,6 +1166,14 @@ impl App {
                 Some(o) => ended.contains(&o),
                 None => ended.contains(&0),
             })
+            .filter(|d| {
+                // An assistant was at work, and nothing came of it (or nothing that's still there).
+                let same = !d.unfinished && d.assistant == Some(FileNow::Same);
+                if same {
+                    remove_draft(&d.file);
+                }
+                !same
+            })
             .collect();
         self.drafts.crashed = drafts.iter().any(|d| !d.unfinished);
         if !drafts.is_empty() {
@@ -1194,6 +1245,12 @@ impl App {
     /// what couldn't be saved, which isn't tried (or returned) again until
     /// its text changes or the person saves it.
     pub(crate) fn auto_save_now(&mut self) -> Vec<String> {
+        self.auto_save_docs(false)
+    }
+
+    /// The same. `closing`: not those whose file has an assistant's change
+    /// that nobody decided on, which are asked about.
+    pub(crate) fn auto_save_docs(&mut self, closing: bool) -> Vec<String> {
         let mut failed = Vec::new();
         for i in 0..self.docs.len() {
             let front = i == self.active;
@@ -1203,7 +1260,7 @@ impl App {
                 self.save_worked(i);
                 continue;
             }
-            if self.save_problem(i).is_some() || self.agent_holds(i) {
+            if self.save_problem(i).is_some() || self.agent_holds(i) || closing && self.agent_undecided(i) {
                 continue;
             }
             if let Err(e) = if front { self.write_to(&p) } else { self.write_tab(i) } {
@@ -1259,12 +1316,16 @@ impl App {
             self.drafts_start();
         }
         let now = ctx.input(|i| i.time);
-        let h = text_hash(&self.text);
+        // An assistant's change that starts to wait, or its turn that ends,
+        // counts as an edit: when MarkCraft only notices because it's about to
+        // close, Auto Save mustn't write over the change before that's asked.
+        let assistants: Vec<(bool, bool)> = (0..self.docs.len()).map(|i| (self.agent_undecided(i), self.agent_at_file(i))).collect();
+        let h = text_hash(&format!("{:x}{assistants:?}", text_hash(&self.text)));
         if h != self.drafts.last_hash {
             self.drafts.last_hash = h;
             self.drafts.last_edit = now;
         }
-        if drafts_off(self) {
+        if self.drafts_kept_in().is_none() {
             return;
         }
         if self.drafts.found.swap(0, std::sync::atomic::Ordering::Relaxed) > 0 {
@@ -1313,17 +1374,36 @@ impl App {
         }
     }
 
-    /// Removes tab `i`'s draft if it has no unsaved changes. True when it hasn't.
-    fn draft_done(&mut self, i: usize, dir: &Path) -> bool {
-        let (dirty, id) = if i == self.active { (self.dirty(), self.draft_id) } else { (self.docs[i].dirty(), self.docs[i].draft_id) };
-        if !dirty && id != 0 && self.drafts.written.remove(&id).is_some() {
-            remove_draft(&dir.join(format!("{id:016x}.md")));
+    /// Tab `i` was saved. While an assistant is at work on its file, the
+    /// draft stays, with the text just saved: that may be changed next.
+    pub(crate) fn draft_saved(&mut self, i: usize) {
+        if self.agent_at_file(i) {
+            self.write_drafts();
+        } else {
+            self.draft_gone(i);
         }
-        !dirty
     }
 
-    /// Copies every document with unsaved changes to its draft now. Not once
-    /// closing was agreed to: what's still unsaved then was given up.
+    /// Whether an assistant may change the file of tab `i`, or did and that
+    /// still waits for an answer. The draft has the text from before.
+    fn draft_for_assistant(&self, i: usize) -> bool {
+        self.agent_at_file(i) || self.agent_undecided(i)
+    }
+
+    /// Removes tab `i`'s draft if it needs none: it has no unsaved changes,
+    /// and no assistant is at work on it. True when it needs none.
+    fn draft_done(&mut self, i: usize, dir: &Path) -> bool {
+        let (dirty, id) = if i == self.active { (self.dirty(), self.draft_id) } else { (self.docs[i].dirty(), self.docs[i].draft_id) };
+        let done = !dirty && !self.draft_for_assistant(i);
+        if done && id != 0 && self.drafts.written.remove(&id).is_some() {
+            remove_draft(&dir.join(format!("{id:016x}.md")));
+        }
+        done
+    }
+
+    /// Copies every document with unsaved changes, or with an assistant at
+    /// work on its file, to its draft now. Not once closing was agreed to:
+    /// what's still unsaved then was given up.
     pub(crate) fn write_drafts(&mut self) {
         if self.allow_close {
             return;
@@ -1335,6 +1415,7 @@ impl App {
                 continue;
             }
             let active = i == self.active;
+            let assistant = self.draft_for_assistant(i);
             let id = if active { self.draft_id } else { self.docs[i].draft_id };
             let id = if id != 0 {
                 id
@@ -1348,7 +1429,7 @@ impl App {
                 n
             };
             let (text, path) = if active { (&self.text, &self.path) } else { (&self.docs[i].text, &self.docs[i].path) };
-            let th = text_hash(text);
+            let th = (text_hash(text), assistant);
             if self.drafts.written.get(&id) == Some(&th) {
                 continue;
             }
@@ -1357,6 +1438,9 @@ impl App {
             let mut info = format!("title={title}\nowner={}\n", std::process::id());
             if let Some(p) = path {
                 info += &format!("path={}\n", p.display());
+            }
+            if assistant {
+                info += "assistant=1\n"; // the last line: see safe_write::is_our_own_data
             }
             // The note first: another window would offer text that has no owner.
             // (The text is kept even when its note can't be.)
@@ -1453,6 +1537,9 @@ impl App {
                             ui.add(egui::Label::new(egui::RichText::new(format!("{} · {place}", ago(d.written.unwrap_or(d.when)))).size(11.5).color(p.faint)).truncate());
                             if !d.preview.is_empty() {
                                 ui.add(egui::Label::new(egui::RichText::new(&d.preview).size(12.0).color(p.muted)).truncate());
+                            }
+                            if let Some(note) = d.assistant.and_then(FileNow::note) {
+                                ui.add(egui::Label::new(egui::RichText::new(note).size(12.0).color(p.text)).wrap());
                             }
                         });
                         // Seen, not further down the list. (The first frame of a window is only measured.)
