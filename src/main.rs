@@ -936,7 +936,7 @@ impl App {
         }
         self.closed_come_back(ctx);
         self.write_drafts();
-        if !self.drawn(ctx) && !self.last_input.1 && self.unsaved_count() == 0 && self.agent.endings_to_put_back() {
+        if !self.drawn(ctx) && !self.last_input.1 && self.unsaved_count() == 0 && !self.discarding() && self.agent.endings_to_put_back() {
             self.agent_closing();
             // Also when they couldn't be: that never holds up a quit.
             if self.native.is_some() {
@@ -4204,6 +4204,9 @@ impl App {
         let job = job.clone();
         self.git_ui.busy = None;
         self.git.refresh();
+        if let GitJob::Discard(d) = &job {
+            self.agent_discarded(d);
+        }
         // Also after an error: it may be about some of the files only.
         let kept = if let GitJob::Discard(d) = &job { self.reload_from_disk(Some(d)) } else { Vec::new() };
         match result {
@@ -4329,6 +4332,11 @@ impl App {
         let Some((_, GitJob::Discard(d), _)) = &self.git_ui.busy else { return false };
         let id = if i == self.active { self.draft_id } else { self.docs[i].draft_id };
         d.open.iter().any(|o| o.0 == id && o.1 == p) || d.what.file_at(p).is_some()
+    }
+
+    /// Whether a discard under way touches the file `p`, open or not.
+    pub(crate) fn discard_touches(&self, p: &Path) -> bool {
+        matches!(&self.git_ui.busy, Some((_, GitJob::Discard(d), _)) if d.what.file_at(p).is_some())
     }
 
     /// Discards these changes in the background, as `work` does it. The person
@@ -5001,6 +5009,7 @@ impl App {
             let names = if first.is_empty() { last.clone() } else { format!("{} and {last}", first.join(", ")) };
             also.push(format!("Unsaved changes to {names} are thrown away too."));
         }
+        let in_the_way = self.agent_in_the_way(&what);
         egui::Window::new("Discard Changes?")
             .id(Id::new("discard-window"))
             .collapsible(false)
@@ -5021,10 +5030,13 @@ impl App {
                         ui.label(egui::RichText::new(format!("  …and {} more", list.len() - 8)).size(12.0));
                     }
                 }
+                for line in &in_the_way {
+                    ui.label(egui::RichText::new(line).size(12.0).color(Color32::from_rgb(0xc2, 0x5b, 0x12)));
+                }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     let b = egui::Button::new(egui::RichText::new("Discard").color(Color32::WHITE)).fill(Color32::from_rgb(0xc0, 0x39, 0x2b));
-                    if ui.add_enabled(self.git_ui.busy.is_none(), b).clicked() {
+                    if ui.add_enabled(self.git_ui.busy.is_none() && in_the_way.is_empty(), b).clicked() {
                         choice = Some(true);
                     }
                     if ui.button("Cancel").clicked() {
@@ -5032,6 +5044,15 @@ impl App {
                     }
                 });
             });
+        if choice == Some(true) {
+            // An assistant may have changed a file since the last check. Then
+            // the question stays, and says so.
+            self.agent_notice(ctx);
+            if !self.agent_in_the_way(&what).is_empty() {
+                ctx.request_repaint();
+                return;
+            }
+        }
         if let Some(yes) = choice {
             self.git_ui.confirm_discard = None;
             if yes {
@@ -5816,7 +5837,7 @@ mod tests {
         found.expect("the text is drawn")
     }
 
-    fn frame_output(app: &mut App, ctx: &egui::Context, time: f64, events: Vec<egui::Event>, close: bool) -> egui::FullOutput {
+    pub(crate) fn frame_output(app: &mut App, ctx: &egui::Context, time: f64, events: Vec<egui::Event>, close: bool) -> egui::FullOutput {
         let mut frame = eframe::Frame::_new_kittest();
         let mut raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 900.0))),
@@ -7477,13 +7498,13 @@ mod tests {
         assert_eq!(text, "**hello** world");
     }
 
-    fn change(p: &Path, kind: git::Kind) -> git::Change {
+    pub(crate) fn change(p: &Path, kind: git::Kind) -> git::Change {
         git::Change { path: p.into(), rel: p.file_name().unwrap().to_string_lossy().into(), from: None, kind }
     }
 
     /// Starts a discard that stops halfway: `halfway` has been done to the files
     /// by the time this returns. `git_poll` takes up its end after `finish`.
-    fn half_discarded(app: &mut App, ctx: &egui::Context, list: Vec<git::Change>, halfway: impl FnOnce() + Send + 'static, kept: Vec<PathBuf>) -> std::sync::mpsc::Sender<()> {
+    pub(crate) fn half_discarded(app: &mut App, ctx: &egui::Context, list: Vec<git::Change>, halfway: impl FnOnce() + Send + 'static, kept: Vec<PathBuf>) -> std::sync::mpsc::Sender<()> {
         let ((there, is_there), (go_on, wait)) = (channel(), channel());
         app.discard_start(ctx, ToDiscard::new(list), move |_| {
             halfway();
@@ -7495,7 +7516,7 @@ mod tests {
         go_on
     }
 
-    fn finish(app: &mut App, ctx: &egui::Context, go_on: std::sync::mpsc::Sender<()>) {
+    pub(crate) fn finish(app: &mut App, ctx: &egui::Context, go_on: std::sync::mpsc::Sender<()>) {
         go_on.send(()).unwrap();
         while app.discarding() {
             app.git_poll(ctx);

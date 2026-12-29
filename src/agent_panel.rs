@@ -1070,6 +1070,11 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
         if msg.is_empty() || self.agent.busy || self.agent.lost.is_some() {
             return;
         }
+        // Its turn would begin with a file that's about to change.
+        if self.path.as_ref().is_some_and(|p| self.discard_touches(p)) {
+            self.flash(ctx, "This file's changes are being discarded. Send your message when that's done");
+            return;
+        }
         self.agent_connect(ctx);
         self.agent.watch = None; // that of a turn that never ended
         self.agent_settle(true);
@@ -1197,6 +1202,10 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
                 let front = i == self.active;
                 if if front { self.path.is_none() } else { self.docs[i].path.is_none() } {
                     return Err("The document hasn't been saved yet; the person has to choose where.".into());
+                }
+                // (Said to the assistant only: the person didn't save.)
+                if self.agent_file(i).is_some_and(|p| self.being_discarded(i, p)) {
+                    return Err("The person is discarding this file's changes right now, so it wasn't saved. Try again when that's done.".into());
                 }
                 if front {
                     return if self.save() { Ok("Saved.".into()) } else { Err("Saving failed.".into()) };
@@ -1592,6 +1601,10 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
     /// Whether `d` is still needed afterwards. `unasked`: see
     /// `agent_closing_unasked`.
     fn agent_settle_file(&mut self, d: &mut Due, unasked: bool) -> bool {
+        // What git puts back keeps its line endings (see `agent_discarded`).
+        if self.discard_touches(&d.path) {
+            return true;
+        }
         let open = self.agent_doc(d.doc).and_then(|o| o.1).is_some_and(|p| agent::same_file(p, &d.path));
         let a = &self.agent;
         let shown = (&a.conn, a.connected, &a.status, &a.watch, &a.items, &a.aim);
@@ -1658,7 +1671,77 @@ and up to four short bullet points. Don't run commands, don't edit files, and do
         self.set_endings(i, endings);
     }
 
+    /// Why these changes can't be discarded yet, a line for each file: an
+    /// assistant is at work on it, in any conversation, or its change waits.
+    /// One that was stopped or lost doesn't count, or it could be in the way
+    /// for good.
+    pub(crate) fn agent_in_the_way(&self, what: &crate::ToDiscard) -> Vec<String> {
+        let a = &self.agent;
+        let shown = (&a.name, a.busy && at_work(&a.conn, a.connected, &a.status), &a.watch, &a.items, &a.aim);
+        let all = a.sessions.iter().map(|s| (&s.name, s.busy && at_work(&s.conn, s.connected, &s.status), &s.watch, &s.items, &s.aim)).chain([shown]);
+        let mut said: Vec<String> = Vec::new();
+        for (talk, working, watch, items, aim) in all {
+            // (A local model has no watch: it's given the document.)
+            let open = self.agent_tab(aim.turn).and_then(|i| self.agent_file(i));
+            let at = watch.as_ref().map(|w| w.path.as_path()).into_iter().chain(open).filter(|_| working).map(|p| (p, true));
+            let waits = items.iter().enumerate().filter_map(|(k, i)| match i {
+                Item::Edit(e) => e.disk_before.as_ref().map(|d| d.0.as_path()).filter(|p| waits_at(k, e, aim, p)).map(|p| (p, false)),
+                _ => None,
+            });
+            for (p, at_it) in at.chain(waits).filter(|(p, _)| what.file_at(p).is_some()) {
+                let name = p.file_name().unwrap_or_default().to_string_lossy();
+                let line = match at_it {
+                    true => format!("An assistant is working on “{name}” (conversation “{talk}”). Wait until it's done, or choose Stop in the assistant panel."),
+                    false => format!("An assistant's change to “{name}” waits for your answer (conversation “{talk}”). Choose Accept or Reject in the assistant panel first."),
+                };
+                if !said.contains(&line) {
+                    said.push(line);
+                }
+            }
+        }
+        if !said.is_empty() && what.changes.len() > 1 {
+            said.push("To discard only the others, choose Cancel and untick what's named here.".into());
+        }
+        said
+    }
+
+    /// Files were discarded: what was noted about them before counts no more.
+    /// What git put back is no change of an assistant's, and nothing is put
+    /// back in its place, nor where a new file was.
+    pub(crate) fn agent_discarded(&mut self, discard: &crate::Discard) {
+        let done = discard.done.lock().unwrap_or_else(|e| e.into_inner());
+        let hit = |p: &Path| discard.what.file_at(p).is_some_and(|f| done.contains(&f.change));
+        let a = &mut self.agent;
+        a.due.retain_mut(|d| {
+            if !hit(&d.path) {
+                return true;
+            }
+            let now = std::fs::read_to_string(&d.path).ok();
+            now.map(|raw| *d = Due::new(d.path.clone(), d.doc, raw)).is_some()
+        });
+        for (watch, items) in a.sessions.iter_mut().map(|s| (&mut s.watch, &mut s.items)).chain([(&mut a.watch, &mut a.items)]) {
+            // (An assistant that was stopped may still write.)
+            if let Some(w) = watch.as_mut().filter(|w| hit(&w.path)) {
+                match std::fs::read_to_string(&w.path) {
+                    Ok(raw) => (w.text, w.modified) = (raw, None),
+                    Err(_) => *watch = None,
+                }
+            }
+            for i in items {
+                if let Item::Edit(e) = i {
+                    if e.state == EditState::Waiting && e.disk_before.as_ref().is_some_and(|d| hit(&d.0)) {
+                        e.state = EditState::Rejected;
+                    }
+                }
+            }
+        }
+    }
+
     fn agent_watch_now(&mut self, ctx: &egui::Context) {
+        // Git is changing the file, not the assistant.
+        if self.agent.watch.as_ref().is_some_and(|w| self.discard_touches(&w.path)) {
+            return;
+        }
         let Some(w) = self.agent.watch.as_mut() else { return };
         w.checked = Instant::now();
         let modified = std::fs::metadata(&w.path).and_then(|m| m.modified()).ok();
@@ -5932,6 +6015,208 @@ read -r l; printf '%s\n' '{{"id":101,"method":"fs/write_text_file","params":{{"p
             assert!(!app.asks_before_closing(), "save as: {save_as}");
             app.agent_closing();
             assert_eq!(has(&a), "a\nbetter\n", "nothing was to be put back");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// The assistant asked stays connected and at work, but does nothing.
+    fn stays_at_work(app: &mut App) -> (std::sync::mpsc::Receiver<agent::Cmd>, Sender<Ev>) {
+        let ((tx, cmds), (ev, rx)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+        let old = app.agent.conn.take().unwrap();
+        app.agent.conn = Some(agent::Conn { tx, rx, cancel: Default::default(), def: old.def.clone(), cwd: old.cwd.clone() });
+        (app.agent.connected, app.agent.busy) = (true, true);
+        (cmds, ev)
+    }
+
+    /// Clicks Discard in the question about these files. Whether it goes ahead
+    /// (without a repository here, so nothing happens), and what's said.
+    fn click_discard(app: &mut App, ctx: &egui::Context, time: &mut f64, files: &[PathBuf]) -> (bool, String) {
+        app.git_ui.confirm_discard = Some(crate::ToDiscard::new(files.iter().map(|f| crate::tests::change(f, crate::git::Kind::Modified)).collect()));
+        let mut frame = |app: &mut App, events| {
+            *time += 0.1; // (Longer, and the press is no click.)
+            let out = crate::tests::frame_output(app, ctx, *time, events, false);
+            out.shapes.into_iter().filter_map(|s| if let egui::Shape::Text(t) = s.shape { Some((t.galley.text().to_string(), t.pos + t.galley.rect.center().to_vec2())) } else { None }).collect::<Vec<_>>()
+        };
+        frame(app, vec![]);
+        frame(app, vec![]);
+        let at = frame(app, vec![]).iter().find(|t| t.0 == "Discard").unwrap().1;
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(app, vec![egui::Event::PointerMoved(at)]);
+        frame(app, vec![button(true)]);
+        frame(app, vec![button(false)]);
+        let goes = app.git_ui.confirm_discard.is_none();
+        let said = frame(app, vec![]).into_iter().map(|t| t.0 + "\n").collect();
+        app.git_ui.confirm_discard = None;
+        (goes, said)
+    }
+
+    /// A discard doesn't begin while an assistant is at work on one of its
+    /// files, or has a change there that waits. Stop, Accept and Reject always
+    /// end that, and so does a lost connection.
+    #[test]
+    fn a_discard_waits_for_an_assistant_at_one_of_its_files() {
+        for how in ["at work", "a local model", "in the background", "through a link", "waits", "waits in the background", "not noticed yet", "lost"] {
+            if how == "through a link" && cfg!(windows) {
+                continue; // (Making a link takes extra rights there.)
+            }
+            println!("{how}");
+            let (dir, _, mut app) = asked_about_a("discard-waits", how != "a local model", false);
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx, None, None, None);
+            (app.spell_on, app.auto_save, app.sidebar, app.agent.settings.open) = (false, false, false, false);
+            app.agent.name = "Tidy up".into();
+            let _keep = stays_at_work(&mut app);
+            let (a, b) = (dir.join("a.md"), dir.join("b.md"));
+            let mut there = a.clone();
+            #[cfg(unix)]
+            if how == "through a link" {
+                std::os::unix::fs::symlink(&dir, dir.join("link")).unwrap();
+                there = dir.join("link/a.md");
+            }
+            let waits = how.starts_with("waits") || how == "not noticed yet";
+            if how.starts_with("waits") {
+                write_file(&ctx, &mut app, &a, "a\nbetter\n");
+                app.agent_stop();
+            } else if how == "not noticed yet" {
+                app.agent_stop();
+                app.agent.watch.as_mut().unwrap().checked = Instant::now() + Duration::from_secs(600);
+                std::fs::write(&a, "a\nbetter\n").unwrap();
+            } else if how == "lost" {
+                app.agent.connected = false;
+                app.agent.status = "Claude Code stopped.".into();
+            }
+            if how.ends_with("in the background") {
+                app.agent.new_session();
+            }
+            let mut time = 0.0;
+            assert!(click_discard(&mut app, &ctx, &mut time, &[b.clone()]).0, "another file");
+            if how != "lost" {
+                let (goes, said) = click_discard(&mut app, &ctx, &mut time, &[there.clone(), b.clone()]);
+                assert!(!goes, "{said}");
+                let why = if waits { "waits for your answer (conversation “Tidy up”). Choose Accept or Reject" } else { "is working on “a.md” (conversation “Tidy up”). Wait until it's done, or choose Stop" };
+                assert!(said.contains(why) && said.contains("untick"), "{said}");
+                app.agent.switch_to(0);
+                if waits {
+                    let k = last_change(&app);
+                    app.agent_edit_decide(&ctx, k, false);
+                } else {
+                    app.agent_stop(); // and it never answers
+                }
+            }
+            let (goes, said) = click_discard(&mut app, &ctx, &mut time, &[there, b]);
+            assert!(goes, "{said}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// The file is looked at before the end of the discard is: what git put
+    /// back is no change of the assistant's. What that writes later is.
+    #[test]
+    fn what_a_discard_puts_back_isnt_taken_for_an_assistants_change() {
+        use crate::{git::Kind::{Modified, New}, tests::{change, finish, half_discarded}};
+        for new in [false, true] {
+            for shown in [true, false] {
+                println!("new {new}, session shown {shown}");
+                let (dir, ctx, mut app) = asked_about_a("discard-watch", true, false);
+                let a = dir.join("a.md");
+                app.agent_stop(); // its last word may still come
+                if !shown {
+                    app.agent.new_session();
+                }
+                let f = a.clone();
+                let halfway = move || if new { std::fs::remove_file(f).unwrap() } else { std::fs::write(f, "committed\n").unwrap() };
+                let go_on = half_discarded(&mut app, &ctx, vec![change(&a, if new { New } else { Modified })], halfway, vec![]);
+                app.agent_notice(&ctx);
+                finish(&mut app, &ctx, go_on);
+                app.agent_notice(&ctx);
+                app.auto_save_now();
+                app.agent.switch_to(0);
+                assert!(!app.agent.items.iter().any(|i| matches!(i, Item::Edit(_))), "no card");
+                assert_eq!((app.text.as_str(), app.dirty()), (if new { "a\n" } else { "committed\n" }, false));
+                assert_eq!(std::fs::read_to_string(&a).ok().as_deref(), (!new).then_some("committed\n"));
+                if !new {
+                    write_file(&ctx, &mut app, &a, "late\n");
+                    let k = last_change(&app);
+                    app.agent_edit_decide(&ctx, k, false);
+                    assert_eq!(has(&a), "committed\n");
+                }
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    #[test]
+    fn a_card_from_before_a_discard_doesnt_bring_the_file_back() {
+        use crate::{git::Kind::New, tests::{change, finish, half_discarded}};
+        let (dir, ctx, mut app) = asked_about_a("discard-card", true, false);
+        let a = dir.join("a.md");
+        write_file(&ctx, &mut app, &a, "a\nbetter\n");
+        let k = last_change(&app);
+        done(&ctx, &mut app);
+        let f = a.clone();
+        let go_on = half_discarded(&mut app, &ctx, vec![change(&a, New)], move || std::fs::remove_file(f).unwrap(), vec![]);
+        finish(&mut app, &ctx, go_on);
+        app.agent_edit_decide(&ctx, k, false);
+        assert!(!a.exists() && !app.agent_undecided(0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A quit that goes through in the middle of a discard, or after it.
+    #[test]
+    fn a_forced_end_leaves_the_line_endings_of_a_discarded_file() {
+        use crate::{git::Kind::Modified, tests::{change, finish, half_discarded}};
+        let (dir, ctx, mut app) = asked_about("discard-forced", "a\r\nb\r\n", true);
+        let a = dir.join("a.md");
+        app.agent_stop();
+        let f = a.clone();
+        let go_on = half_discarded(&mut app, &ctx, vec![change(&a, Modified)], move || std::fs::write(f, "a\nold\n").unwrap(), vec![]);
+        app.agent_closing_unasked();
+        assert_eq!(has(&a), "a\nold\n");
+        finish(&mut app, &ctx, go_on);
+        app.agent_closing_unasked();
+        assert_eq!((has(&a).as_str(), app.text.as_str()), ("a\nold\n", "a\nold\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The window isn't drawn, nothing is unsaved, and line endings are still
+    /// to be put back: the quit waits for the discard all the same.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_quit_of_a_hidden_window_waits_for_a_discard() {
+        use crate::{git::Kind::Modified, tests::{change, finish, half_discarded}};
+        let (dir, ctx, mut app, raw) = leaving("discard-quit", true, true);
+        let go_on = half_discarded(&mut app, &ctx, vec![change(&dir.join("b.md"), Modified)], || {}, vec![]);
+        let _ = ctx.run_logic(&raw, |ctx| app.quit_asked(ctx));
+        assert!(app.asks_before_closing());
+        assert_eq!(has(&dir.join("a.md")), "a\nbetter\n", "not on its way out yet");
+        finish(&mut app, &ctx, go_on);
+        let _ = ctx.run_logic(&raw, |ctx| app.quit_asked(ctx));
+        assert!(!app.asks_before_closing());
+        assert_eq!(has(&dir.join("a.md")), "a\r\nbetter\r\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Its own save says why it can't be, to the assistant only. And no turn
+    /// about the file begins before the discard is done.
+    #[test]
+    fn an_assistant_is_told_that_a_file_is_being_discarded() {
+        use crate::{git::Kind::Modified, tests::{change, finish, half_discarded}};
+        for front in [true, false] {
+            let (dir, ctx, mut app) = asked_about_a("discard-save", false, false);
+            let a = dir.join("a.md");
+            app.agent.busy = false;
+            let go_on = half_discarded(&mut app, &ctx, vec![change(&a, Modified)], || {}, vec![]);
+            app.agent_say(&ctx, "Go on");
+            assert_eq!((app.agent.busy, app.agent.input.as_str()), (false, "Go on"), "it stays in the box");
+            if !front {
+                app.switch_tab(&ctx, 1);
+            }
+            crate::question::count_boxes();
+            let said = app.agent_action(&ctx, "save_document", "").unwrap_err();
+            assert_eq!(crate::question::count_boxes(), 0);
+            assert!(said.contains("is discarding this file's changes right now"), "{said}");
+            finish(&mut app, &ctx, go_on);
+            assert_eq!(app.agent_action(&ctx, "save_document", ""), Ok("Saved.".into()));
             let _ = std::fs::remove_dir_all(&dir);
         }
     }

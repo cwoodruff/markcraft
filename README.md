@@ -118,6 +118,9 @@ The newest release is always on the
   seconds. Discard also works for files you changed after `git mv` or `git add`,
   treats a file added with `git add -N` as new instead of deleting it, and no
   longer overwrites a new file that has the old name of one it puts back.
+- **Discard** can't start while the assistant is working on one of the files, or
+  its change there waits for Accept or Reject: the question says which file, and
+  what to do. Reject no longer brings back a file that was discarded.
 - Assistant: **MTPLX** is now in the list, for models on your own computer. It's
   added once to a list you already have. The **Server address** box (the panel's
   settings) now takes a short address such as `localhost:8001`, has a **Use
