@@ -285,6 +285,122 @@
       ],
       "updatedAt": "2026-12-29T11:53:05.352Z",
       "successor": "zoe"
+    },
+    {
+      "subject": "docs-1.2.6",
+      "paths": [
+        "README.md",
+        "INSTALLERS.md",
+        "MECHANICS.md",
+        "tools/update-github.sh",
+        "tools/trust-on-this-mac.sh"
+      ],
+      "state": "cleared",
+      "lockedAuthors": [
+        "wash",
+        "inara"
+      ],
+      "reviewer": "zoe",
+      "reason": "Renamed-file sentence is false for files renamed outside Git. Clears when README and MECHANICS limit it to files Git lists as renamed, and re-review approves",
+      "overrides": [],
+      "updatedAt": "2026-12-29T14:57:38.992Z",
+      "successor": "kaylee"
+    },
+    {
+      "subject": "discard-trash-127",
+      "paths": [
+        "src/trash.rs",
+        "src/git.rs"
+      ],
+      "state": "cleared",
+      "lockedAuthors": [
+        "wash"
+      ],
+      "reviewer": "zoe",
+      "reason": "Typed words dropped while Discard runs; question doesn't name documents; Auto Save recreates discarded files; false error with folder-named file; Windows never-deletes promise not shown. Clears when all five are fixed, tested and re-review approves",
+      "overrides": [],
+      "updatedAt": "2026-12-29T15:40:25.192Z",
+      "successor": "kaylee"
+    },
+    {
+      "subject": "mtplx-127",
+      "paths": [
+        "src/agent.rs",
+        "src/agent_panel.rs"
+      ],
+      "state": "cleared",
+      "lockedAuthors": [
+        "wash",
+        "inara",
+        "kaylee"
+      ],
+      "reviewer": "mal",
+      "reason": "After a downgrade to 1.2.6 with a hand-edited list, a nameless position is looked up in a stale earlier_order and can reach a cloud assistant. Clears when a nameless position is used only if earlier_order and the current list agree, with a downgrade test and MECHANICS updated, and re-review approves",
+      "overrides": [],
+      "updatedAt": "2026-12-29T16:14:49.311Z",
+      "successor": "zoe"
+    },
+    {
+      "subject": "discard-assistant-127",
+      "paths": [
+        "src/agent_panel.rs",
+        "src/main.rs"
+      ],
+      "state": "cleared",
+      "lockedAuthors": [
+        "wash",
+        "kaylee"
+      ],
+      "reviewer": "mal",
+      "reason": "Wording only: written-again message blames an assistant when line-ending settings cause it; question doesn't explain an edit that names no file. Clears when Mal's exact words are in and CI passes",
+      "overrides": [],
+      "updatedAt": "2026-12-29T17:51:20.574Z",
+      "successor": "zoe"
+    },
+    {
+      "subject": "long-chats-127",
+      "paths": [
+        "src/agent.rs"
+      ],
+      "state": "cleared",
+      "lockedAuthors": [
+        "wash"
+      ],
+      "reviewer": "zoe",
+      "reason": "Malformed or cut-off tool calls still empty the document or delete a passage. Clears when calls with invalid JSON or missing required text don't run, the four cases are tested, and re-review approves",
+      "overrides": [],
+      "updatedAt": "2026-12-29T18:12:02.644Z",
+      "successor": "mal"
+    },
+    {
+      "subject": "faster-math-127",
+      "paths": [
+        "src/math.rs"
+      ],
+      "state": "cleared",
+      "lockedAuthors": [
+        "inara"
+      ],
+      "reviewer": "mal",
+      "reason": "App can abort after an equation runs out of memory; deep nesting can overflow the stack while drawing; macros lost after running out of memory. Clears when all three are fixed with tests and Mal re-reviews",
+      "overrides": [],
+      "updatedAt": "2026-12-29T20:27:18.895Z",
+      "successor": "kaylee"
+    },
+    {
+      "subject": "release-notes-127",
+      "paths": [
+        "README.md"
+      ],
+      "state": "cleared",
+      "lockedAuthors": [
+        "wash"
+      ],
+      "reviewer": "zoe",
+      "reason": "Diagrams exported as Mermaid text missing from the 1.2.7 known issues, and README line 92 contradicts it. Clears when Zoe's exact words are in",
+      "overrides": [],
+      "updatedAt": "2026-12-29T20:29:44.036Z",
+      "successor": "inara"
     }
   ]
 }
